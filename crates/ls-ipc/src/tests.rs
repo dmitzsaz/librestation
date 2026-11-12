@@ -1,0 +1,154 @@
+use super::*;
+use serde_json::json;
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn tmp_sock(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ls-ipc-test-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("s.sock")
+}
+
+#[test]
+fn request_response_and_events() {
+    let path = tmp_sock("rr");
+    let (tx, rx) = mpsc::channel::<ServerMsg>();
+    let server = Server::bind(&path, tx, |m| m).unwrap();
+
+    // Daemon loop: echo params back, emit an event after each request.
+    let s = server.clone();
+    std::thread::spawn(move || {
+        for m in rx {
+            if let ServerMsg::Request { client, req } = m {
+                if req.method == "echo" {
+                    s.reply(client, req.id, Ok(req.params.clone()));
+                    s.emit("test.echoed", req.params);
+                } else {
+                    s.reply(client, req.id, Err(RpcError::no_method(&req.method)));
+                }
+            }
+        }
+    });
+
+    let (etx, erx) = mpsc::channel();
+    let c = Client::connect(&path, move |e| etx.send(e).unwrap(), || {}).unwrap();
+    c.subscribe(&["test."]).unwrap();
+    let r = c
+        .call("echo", json!({"a": 1}), Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(r, json!({"a": 1}));
+    let ev = erx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(ev.event, "test.echoed");
+    let err = c
+        .call("nope", Value::Null, Duration::from_secs(2))
+        .unwrap_err();
+    assert_eq!(err.code, RpcError::NO_METHOD);
+    assert_eq!(
+        c.call("ping", Value::Null, Duration::from_secs(2)).unwrap(),
+        json!("pong")
+    );
+}
+
+#[test]
+fn unsubscribed_client_gets_no_events() {
+    let path = tmp_sock("unsub");
+    let (tx, rx) = mpsc::channel::<ServerMsg>();
+    let server = Server::bind(&path, tx, |m| m).unwrap();
+    let (etx, erx) = mpsc::channel();
+    let c = Client::connect(&path, move |e| etx.send(e).unwrap(), || {}).unwrap();
+    // Wait until the server registered the client.
+    while !matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(ServerMsg::Connected(_))
+    ) {}
+    server.emit("x.y", json!(1));
+    assert!(erx.recv_timeout(Duration::from_millis(200)).is_err());
+    drop(c);
+}
+
+#[test]
+fn link_reconnects() {
+    let path = tmp_sock("link");
+    let (ltx, lrx) = mpsc::channel::<LinkEvent>();
+    let link = Link::spawn("t", path.clone(), vec!["a.".into()], ltx, |e| e);
+    assert!(!link.is_connected());
+
+    let (tx, rx) = mpsc::channel::<ServerMsg>();
+    let server = Server::bind(&path, tx, |m| m).unwrap();
+    let s = server.clone();
+    std::thread::spawn(move || {
+        for m in rx {
+            if let ServerMsg::Request { client, req } = m {
+                s.reply(client, req.id, Ok(json!(req.method)));
+            }
+        }
+    });
+    loop {
+        match lrx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            LinkEvent::Connected => break,
+            _ => continue,
+        }
+    }
+    assert_eq!(link.call("hello", Value::Null).unwrap(), json!("hello"));
+    // Subscribed on connect: events with the prefix arrive.
+    std::thread::sleep(Duration::from_millis(50));
+    server.emit("a.b", json!(2));
+    loop {
+        if let LinkEvent::Event(e) = lrx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            assert_eq!(e.event, "a.b");
+            break;
+        }
+    }
+}
+
+#[test]
+fn outgoing_roundtrip() {
+    let ev = Outgoing::Event(Event {
+        event: "e".into(),
+        data: json!({"id": 3}),
+    });
+    let s = serde_json::to_string(&ev).unwrap();
+    assert_eq!(serde_json::from_str::<Outgoing>(&s).unwrap(), ev);
+    let r = Outgoing::Response {
+        id: 4,
+        result: Some(json!(null)),
+        error: None,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<Outgoing>(&s).unwrap(),
+        Outgoing::Response { id: 4, .. }
+    ));
+}
+
+#[test]
+fn slow_subscriber_never_blocks_emit_and_is_dropped() {
+    use std::io::Write;
+    let path = tmp_sock("slow");
+    let (tx, rx) = mpsc::channel::<ServerMsg>();
+    let server = Server::bind(&path, tx, |m| m).unwrap();
+    // A raw peer that subscribes and then never reads.
+    let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    peer.write_all(b"{\"id\":1,\"method\":\"subscribe\",\"params\":{\"topics\":[\"*\"]}}\n")
+        .unwrap();
+    let client = match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        ServerMsg::Connected(c) => c,
+        m => panic!("{m:?}"),
+    };
+    let t0 = std::time::Instant::now();
+    while server.is_connected(client) && t0.elapsed() < Duration::from_secs(10) {
+        let e = std::time::Instant::now();
+        server.emit("x", json!("a".repeat(4096)));
+        assert!(
+            e.elapsed() < Duration::from_millis(50),
+            "emit blocked {:?}",
+            e.elapsed()
+        );
+    }
+    // Eventually shut down (queue full or write timeout) and removed.
+    let t1 = std::time::Instant::now();
+    while server.is_connected(client) && t1.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!server.is_connected(client));
+}

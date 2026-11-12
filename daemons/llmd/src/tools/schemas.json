@@ -1,0 +1,349 @@
+[
+  {
+    "type": "function",
+    "name": "scrape_url",
+    "description": "Read up to twenty web pages using HTTP and return readable page content for each URL. For research/current-fact questions, pass all relevant URLs in a single urls array when available.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Single absolute URL to scrape. Kept for backwards compatibility; prefer urls when scraping multiple pages."
+        },
+        "urls": {
+          "type": "array",
+          "description": "One to twenty absolute URLs to scrape. Prefer all relevant URLs in one call after web search when several relevant sources are available.",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "genius_search",
+    "description": "Search songs on Genius. For albums or multiple tracks, pass up to five artist + song queries in ONE queries array; searches run concurrently and return result_sets in input order with per-query errors. Use query for a single lookup.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "queries": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Batch of up to five artist + song queries. Prefer this for albums; omit query when using queries."
+        },
+        "query": {
+          "type": "string",
+          "description": "Song, artist, or lyric lookup query"
+        },
+        "max_results": {
+          "type": "integer",
+          "description": "Maximum number of Genius results to return",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "genius_get_lyrics",
+    "description": "Read Genius song lyrics. For album analysis, pass up to five confirmed Genius URLs in ONE urls array; pages are read concurrently and return result_sets in input order with per-URL errors. Use url for a single song. Choose URLs from genius_search results.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "urls": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Batch of up to five confirmed Genius lyrics URLs. Prefer this for albums; omit url when using urls."
+        },
+        "url": {
+          "type": "string",
+          "description": "Absolute genius.com song lyrics URL"
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "curl",
+    "description": "Run direct HTTP requests in-process using a supported curl argv subset (method, headers, data, literal form fields, basic/bearer auth, cookies, timeouts, redirects, retries and -w). No shell or curl binary. Only http/https URLs; local files, config, variables, proxies and --next are refused. Pass content itself, never @file. Unsupported flags return an error.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": "array",
+          "description": "curl argv without the curl binary name, for example [\"-sS\", \"-H\", \"Accept: application/json\", \"https://example.com/api\"]. Must include at least one http/https URL.",
+          "minItems": 1,
+          "maxItems": 120,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "args"
+      ]
+    }
+  },
+  {
+    "type": "function",
+    "name": "x_get_tweet",
+    "description": "Read one X/Twitter tweet by tweet id or x.com/twitter.com URL through GetXAPI. Use after parallel_search to inspect the most relevant primary posts.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Tweet id."
+        },
+        "url": {
+          "type": "string",
+          "description": "Tweet URL, for example https://x.com/user/status/123."
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "x_user_info",
+    "description": "Read one X/Twitter user profile by username through GetXAPI. Use to verify if an account is the relevant source.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "user_name": {
+          "type": "string",
+          "description": "X username without @."
+        }
+      },
+      "required": [
+        "user_name"
+      ]
+    }
+  },
+  {
+    "type": "function",
+    "name": "x_user_tweets",
+    "description": "Read recent X/Twitter tweets from a user through GetXAPI. Use for official accounts, reporters, artists, maintainers, companies, and people likely to be primary sources. Can include replies.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "user_name": {
+          "type": "string",
+          "description": "X username without @. Required if user_id is empty."
+        },
+        "user_id": {
+          "type": "string",
+          "description": "Numeric X user id. Required if user_name is empty."
+        },
+        "include_replies": {
+          "type": "boolean",
+          "description": "Use tweets_and_replies endpoint instead of profile tweets."
+        },
+        "max_pages": {
+          "type": "integer",
+          "description": "Pages to fetch. Each page is about 20 tweets. Prefer 2-3 for research.",
+          "minimum": 1,
+          "maximum": 5
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "sefaria_search",
+    "description": "Search Jewish primary texts on Sefaria. Use corpus torah for the Five Books of Moses, halakha for halakhic works (Shulchan Arukh, Mishneh Torah, responsa), or all for Talmud, Mishnah, commentaries and the wider library. Search with English or Hebrew terms; translate Russian requests first. Returns excerpts, precise references and citation URLs. Read a source with sefaria_get_text when the excerpt is insufficient.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Focused English or Hebrew search terms."
+        },
+        "corpus": {
+          "type": "string",
+          "enum": [
+            "torah",
+            "halakha",
+            "all"
+          ],
+          "description": "Defaults to all."
+        },
+        "max_results": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "type": "function",
+    "name": "sefaria_get_text",
+    "description": "Read a specific Sefaria passage with version metadata and a citation URL. Pass a precise ref such as Genesis 1:1, Shulchan Arukh, Orach Chayim 25:1, or Mishneh Torah, Sabbath 29:1. Returns Hebrew and English by default; Russian is available only for some texts. Preserve section/segment positions in nested arrays when citing. Large passages are truncated; request smaller sections as needed.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "Exact Sefaria reference, preferably from sefaria_search."
+        },
+        "language": {
+          "type": "string",
+          "enum": [
+            "both",
+            "hebrew",
+            "english",
+            "russian"
+          ],
+          "description": "Defaults to both (Hebrew and English)."
+        }
+      },
+      "required": [
+        "ref"
+      ]
+    }
+  },
+  {
+    "type": "function",
+    "name": "duckduckgo_search",
+    "description": "Search DuckDuckGo for one focused web query. Returns titles, URLs and snippets; read relevant pages with scrape_url.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Focused web search query."
+        },
+        "max_results": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "type": "function",
+    "name": "x_search_tweets",
+    "description": "Search X/Twitter tweets through GetXAPI using advanced query syntax (from:user, exact phrases, OR, hashtags and filters). Pass query or up to five queries. Cursor pagination returns compact tweets; TwitterAPI.io retries rate limits.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Single query."
+        },
+        "queries": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": {
+            "type": "string"
+          }
+        },
+        "product": {
+          "type": "string",
+          "enum": [
+            "Latest",
+            "Top"
+          ]
+        },
+        "max_pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "type": "function",
+    "name": "x_advanced_search",
+    "description": "Search X/Twitter tweets through TwitterAPI.io using advanced query syntax (from:user, exact phrases, OR, hashtags and filters). Pass query or up to five queries. Cursor pagination returns compact tweets; TwitterAPI.io retries rate limits.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Single query."
+        },
+        "queries": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": {
+            "type": "string"
+          }
+        },
+        "query_type": {
+          "type": "string",
+          "enum": [
+            "Latest",
+            "Top"
+          ]
+        },
+        "max_pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "type": "function",
+    "name": "x_search_users",
+    "description": "Search X/Twitter user profiles through GetXAPI. Returns compact profiles with cursor pagination.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Username or profile search terms."
+        },
+        "max_pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  }
+]

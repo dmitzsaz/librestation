@@ -1,0 +1,16 @@
+[package]
+name = "bled"
+description = "BLE gateway: SSH tunnel to the local dropbear over GATT, independent of Wi-Fi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ls-bled"
+path = "src/main.rs"
+
+[dependencies]
+ls-ipc.workspace = true
+libc.workspace = true
+log.workspace = true
+zbus = "5"

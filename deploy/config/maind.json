@@ -1,0 +1,21 @@
+{
+  "hardware": {
+    "mode": "device",
+    "outputs": { "screen": true, "ring": true, "backlight": true, "mixer": true },
+    "ring_order": "bgr",
+    "blank_on_start": true
+  },
+  "display": { "animations_dir": "/system/vendor/quasar/ledpatterns/screen", "time_format": "24h" },
+  "timer": { "state_file": "/data/librestation/var/timers.json" },
+  "dnd": { "schedule": [] },
+  "geo": { "enabled": true, "cache_file": "/data/librestation/var/geo.json" },
+  "volume": { "state_file": "/data/librestation/var/maind-volume.json" },
+  "voice": {
+    "enabled": true,
+    "source": "alsa:default",
+    "engine": { "type": "yandex", "preset": "orion", "models": "/system/vendor/quasar/vqe_models", "mics": 6, "speakers": 7 },
+    "map": { "capture_channels": 13, "mics": [0, 1, 2, 3, 4, 5], "speakers": [6, 7, 8, 9, 10, 11, 12] },
+    "output": "omni",
+    "history_seconds": 10
+  }
+}

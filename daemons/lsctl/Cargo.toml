@@ -1,0 +1,10 @@
+[package]
+name = "lsctl"
+description = "Command-line client for librestation daemons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ls-ipc.workspace = true
+serde_json.workspace = true

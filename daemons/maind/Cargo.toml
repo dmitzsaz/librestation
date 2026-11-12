@@ -1,0 +1,21 @@
+[package]
+name = "maind"
+description = "librestation platform daemon: buttons, volume, screen/ring/clock, brightness, voice front-end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ls-ipc.workspace = true
+ls-hal.workspace = true
+ls-vqe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+log.workspace = true
+
+# The stock platform daemon's process is also called `maind` (`killall -9 maind` in
+# /system/vendor/quasar/q and the OTA script). A distinct name keeps both killable separately.
+[[bin]]
+name = "ls-maind"
+path = "src/main.rs"

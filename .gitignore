@@ -1,0 +1,29 @@
+/target
+/recon/
+*.wav
+!tests/fixtures/*.wav
+.DS_Store
+__pycache__/
+*.pyc
+# Vendor-derived files (Yandex Quasar configs) and local machine settings: never committed.
+/deploy/private/
+/tools/station.env
+# Docs stay local until they are reviewed for publishing.
+/docs/
+# Our own machine-specific tools stay local.
+/tools/
+# Local-only llmd code (Mac/laptop): direct tidal-connect-ng controller.
+/daemons/llmd/src/tcng.rs
+# Local-only deploy bits: laptop setup, transitional Quasar scripts, BLE helper bundle, test configs.
+/deploy/laptop/
+/deploy/quasar/
+/deploy/pub/
+/deploy/config/*-test.json
+/deploy/config/*-observe.json
+/deploy/art/
+# Local dev tools: llmd audio recordings, VQE file bench, wake word evaluation.
+/daemons/llmd/src/debug.rs
+/crates/ls-vqe/src/bin/
+/crates/ls-wake/src/bin/
+# Project notes for local use (and agents); not published yet.
+README.md

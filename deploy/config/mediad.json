@@ -1,0 +1,1 @@
+{ "mode": "device", "outputs": { "mixer": true }, "duck_fraction": 0.5, "duck_ramp_ms": 300 }

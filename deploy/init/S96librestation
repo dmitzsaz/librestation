@@ -1,0 +1,46 @@
+#!/bin/sh
+# librestation daemons. Installed to /etc/init.d once stock Quasar is off
+# (/etc/init.d/S97quasar renamed to off.S97quasar).
+# Which daemons run: /data/librestation/etc/daemons, one name per line (default: ls-maind).
+# ls-bled has its own S41ls-bled and does not depend on this script.
+#
+# Installed and kept current by deploy/install.sh (init/enable.sh); back to stock Quasar with
+# Yandex updates still blocked: deploy/rollback.sh <ssh target>.
+BASE=/data/librestation
+export LS_RUN_DIR=/run/librestation
+ALL="llmd tidal-adapter mediad ambilightd ls-maind"
+run() { start-stop-daemon -S -b -m -p "$LS_RUN_DIR/$1.pid" -x /bin/sh -- "$BASE/init/supervise.sh" "$@"; }
+start_one() {
+  case "$1" in
+    ls-maind)      run ls-maind "$BASE/bin/ls-maind" --config "$BASE/etc/maind.json" ;;
+    ambilightd)    run ambilightd "$BASE/bin/ambilightd" --config "$BASE/etc/ambilightd.json" ;;
+    mediad)        run mediad "$BASE/bin/mediad" --config "$BASE/etc/mediad.json" ;;
+    # The duck control is the softvol from deploy/alsa/tidal-duck.conf in TIDAL's asound.conf.
+    tidal-adapter) run tidal-adapter "$BASE/bin/tidal-adapter" --forward-app-volume \
+                     --duck-control "LS Duck TIDAL Playback Volume" ;;
+    llmd)          run llmd "$BASE/bin/llmd" --config "$BASE/etc/llmd.json" ;;
+    *) echo "S96librestation: unknown daemon $1" >&2 ;;
+  esac
+}
+case "$1" in
+  start)
+    mkdir -p "$LS_RUN_DIR"
+    # Without Quasar nobody ends the looping boot animation (led-play on fb1/fb2). led-play
+    # finishes its current pass after SIGUSR1 and leaves its last frame on the ring, so wait
+    # for it to exit (≤ 5 s, then kill) before ls-maind blanks the LEDs.
+    [ -x /etc/init.d/S31animation ] && /etc/init.d/S31animation stop >/dev/null 2>&1
+    i=0
+    while pidof led-play >/dev/null && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
+    pidof led-play >/dev/null && killall -9 led-play 2>/dev/null
+    list=$(cat "$BASE/etc/daemons" 2>/dev/null)
+    for n in ${list:-ls-maind}; do start_one "$n"; done
+    ;;
+  stop)
+    for n in $ALL; do
+      /bin/sh "$BASE/init/supervise.sh" --stop "$LS_RUN_DIR/$n.pid"
+      killall "$n" 2>/dev/null
+    done
+    ;;
+  restart) "$0" stop; sleep 1; "$0" start ;;
+  *) echo "usage: $0 start|stop|restart" >&2; exit 1 ;;
+esac

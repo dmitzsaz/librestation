@@ -1,0 +1,525 @@
+//! The thinking side of the assistant: when GPT-Live delegates a request, a Codex model on the
+//! same ChatGPT subscription (the Responses API behind the Codex CLI) answers it with tools —
+//! web/page, X, Genius, Sefaria and HTTP tools, plus the station itself
+//! (timers, volume, music, do-not-disturb). What it writes is
+//! handed back to the voice and spoken.
+
+use crate::auth::TokenSource;
+use crate::search::Search;
+use crate::xsearch::XSearch;
+use serde_json::{json, Value};
+use std::io::BufRead;
+use std::sync::Arc;
+use std::time::Duration;
+
+const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+const MAX_TOOL_ROUNDS: usize = 6;
+/// Characters of answer handed back to be spoken.
+const SPOKEN_MAX: usize = 1200;
+
+/// Calls into the station's daemons: `(service, method, params)`, service `maind` or `mediad`.
+pub type DeviceCall = Arc<dyn Fn(&str, &str, Value) -> Result<Value, String> + Send + Sync>;
+
+pub struct Thinker {
+    pub agent: ureq::Agent,
+    pub tokens: Arc<TokenSource>,
+    pub search: Arc<Search>,
+    pub x: Arc<XSearch>,
+    pub research: crate::tools::Tools,
+    pub device: DeviceCall,
+    pub model: String,
+    pub effort: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Turn {
+    pub user: bool,
+    pub text: String,
+}
+
+/// Most searches per `parallel_search` call.
+const MAX_SEARCHES: usize = 10;
+
+/// `parallel_search`: DuckDuckGo and X queries in one call, run concurrently.
+fn parallel_search_tool(x_tweets: bool, x_users: bool) -> Value {
+    let mut sources = vec!["duckduckgo"];
+    if x_tweets {
+        sources.push("x");
+    }
+    let mut props = json!({
+        "query": { "type": "string", "minLength": 1, "description": "Focused search query; X supports exact phrases, from:user, OR, hashtags and filters." },
+        "source": { "type": "string", "enum": sources, "description": "duckduckgo for web pages, x for X/Twitter." },
+        "max_results": { "type": "integer", "minimum": 1, "maximum": 10, "description": "DuckDuckGo results per query; default 5." },
+    });
+    if x_tweets {
+        props["query_type"] = json!({ "type": "string", "enum": ["Latest", "Top"], "description": "X tweet order; default Latest." });
+        props["max_pages"] = json!({ "type": "integer", "minimum": 1, "maximum": 5, "description": "X pages per query (~20 tweets each); default 1." });
+    }
+    if x_users {
+        props["search_type"] = json!({ "type": "string", "enum": ["tweets", "users"], "description": "X search target; default tweets." });
+    }
+    json!({
+        "type": "function", "name": "parallel_search", "strict": false,
+        "description": "Search DuckDuckGo (web) and X/Twitter concurrently in ONE call: pass a searches array, each entry with query and source. \
+                        Up to 10 searches run at once; results come back in order, each with data or an error. Batch web and X queries together.",
+        "parameters": { "type": "object", "required": ["searches"], "properties": {
+            "searches": { "type": "array", "minItems": 1, "maxItems": MAX_SEARCHES,
+                          "items": { "type": "object", "properties": props, "required": ["query", "source"] } } } },
+    })
+}
+
+fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
+    let f = |name: &str, desc: &str, props: Value, required: &[&str]| {
+        json!({ "type": "function", "name": name, "description": desc, "strict": false,
+                "parameters": { "type": "object", "properties": props, "required": required } })
+    };
+    vec![
+        parallel_search_tool(x_tweets, x_users),
+        f(
+            "timer_start",
+            "Start a countdown timer on the speaker (it rings on the speaker's screen and ring).",
+            json!({ "seconds": { "type": "integer", "minimum": 1, "maximum": 86400 }, "label": { "type": "string" } }),
+            &["seconds"],
+        ),
+        f(
+            "timer_list",
+            "List running timers with remaining time.",
+            json!({}),
+            &[],
+        ),
+        f(
+            "timer_cancel",
+            "Cancel a timer by id, or all timers when id is omitted.",
+            json!({ "id": { "type": "integer" } }),
+            &[],
+        ),
+        f(
+            "volume_get",
+            "Current speaker volume (0-100) and mute state.",
+            json!({}),
+            &[],
+        ),
+        f(
+            "volume_set",
+            "Set the speaker volume in percent.",
+            json!({ "level": { "type": "integer", "minimum": 0, "maximum": 100 } }),
+            &["level"],
+        ),
+        f(
+            "media",
+            "Control playback of whatever plays on the speaker (TIDAL from the speaker or a phone). \
+             seek: position_ms (absolute) or delta_ms (+/- relative, e.g. -10000 = back 10 s); restart: current track from \
+             the beginning (\"play it again\"); shuffle: on; repeat: mode off|all|one (\"repeat this song\" = one).",
+            json!({
+                "cmd": { "type": "string", "enum": ["play", "pause", "play_pause", "stop", "next", "previous", "seek", "restart", "shuffle", "repeat"] },
+                "position_ms": { "type": "integer", "minimum": 0 },
+                "delta_ms": { "type": "integer" },
+                "on": { "type": "boolean" },
+                "mode": { "type": "string", "enum": ["off", "all", "one"] },
+            }),
+            &["cmd"],
+        ),
+        f(
+            "music_search",
+            "Search the music service (TIDAL). Names are searched as written: when the user said a Latin-script name in \
+             Russian (\"Рэдиохэд\", \"Мьюз\"), pass the original spelling as query (\"Radiohead\") and other likely \
+             spellings in alt_queries (tried in order until something is found). Returns top_hit and per-type pages of \
+             items, each with ref (pass it to music_play / music_list) and display (say that).",
+            json!({
+                "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+                "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
+                "types": { "type": "array", "items": { "type": "string", "enum": ["track", "album", "artist", "playlist", "mix"] } },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Items per type, default 5." },
+            }),
+            &["query"],
+        ),
+        f(
+            "music_play",
+            "Play music on the speaker: builds a queue and starts it. Music the user did not name (\"put some music on\", a \
+             mood, a genre) is ref tidal:favorites:tracks or one of their mixes from tidal:my:mixes, never a query. Give either ref (from a search or list; \
+             or current / current:album / current:artist for what plays now) or query (+ kind; same transliteration \
+             rules and alt_queries as music_search). kind any (default) takes the best hit. For an artist, mode: \
+             top_tracks (default), radio (similar music), all (whole discography), latest (newest album). \
+             start: {index} (0-based) or {ref} of a track inside an album/playlist. then: stop (default) — set radio ONLY \
+             if the user asked to continue with similar music. takeover defaults to true (a phone casting gets \
+             disconnected). Returns context, now (the first track), length and up to 3 alternatives — confirm briefly \
+             with the display strings, mention an alternative only if the hit looks doubtful.",
+            json!({
+                "ref": { "type": "string" },
+                "query": { "type": "string", "maxLength": 200 },
+                "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
+                "kind": { "type": "string", "enum": ["any", "track", "album", "artist", "playlist", "mix"] },
+                "mode": { "type": "string", "enum": ["top_tracks", "radio", "all", "latest"] },
+                "start": { "type": "object", "properties": {
+                    "index": { "type": "integer", "minimum": 0 }, "ref": { "type": "string" },
+                    "position_ms": { "type": "integer", "minimum": 0 } } },
+                "shuffle": { "type": "boolean" },
+                "repeat": { "type": "string", "enum": ["off", "all", "one"] },
+                "then": { "type": "string", "enum": ["stop", "radio"] },
+                "takeover": { "type": "boolean" },
+            }),
+            &[],
+        ),
+        f(
+            "music_list",
+            "List the contents of a ref: album → tracks; artist → what: top_tracks (default) | albums (newest first) | \
+             singles | compilations | similar | radio; playlist/mix → tracks; track → radio. The user's own library: \
+             tidal:favorites:tracks|albums|artists|playlists|mixes, tidal:my:playlists, tidal:my:mixes (use these to find \
+             \"my playlist X\" by name, then music_play its ref).",
+            json!({
+                "ref": { "type": "string" },
+                "what": { "type": "string", "enum": ["tracks", "top_tracks", "albums", "singles", "compilations", "similar", "radio"] },
+                "offset": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+            }),
+            &["ref"],
+        ),
+        f(
+            "music_enqueue",
+            "Add music to the speaker's queue: at next (play after the current track) or end (default). ref or query+kind \
+             as in music_play. Fails with app_session while a phone casts its own queue.",
+            json!({
+                "ref": { "type": "string" },
+                "query": { "type": "string", "maxLength": 200 },
+                "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
+                "kind": { "type": "string", "enum": ["any", "track", "album", "artist", "playlist", "mix"] },
+                "at": { "type": "string", "enum": ["next", "end"] },
+            }),
+            &[],
+        ),
+        f(
+            "music_queue",
+            "What played before and what comes next in the speaker's queue (context, index, length, items). For \
+             \"what is playing\" prefer music_now.",
+            json!({ "before": { "type": "integer", "minimum": 0, "maximum": 20 }, "after": { "type": "integer", "minimum": 0, "maximum": 20 } }),
+            &[],
+        ),
+        f(
+            "music_now",
+            "What plays now: source (local or a phone app), context (album/playlist/artist), item (track with ref, \
+             artists, album) and queue position.",
+            json!({}),
+            &[],
+        ),
+        f(
+            "music_like",
+            "Add (on: true) or remove (on: false) a track/album/artist/playlist to the user's favorites; ref defaults to \
+             the current track.",
+            json!({ "ref": { "type": "string" }, "on": { "type": "boolean" } }),
+            &["on"],
+        ),
+        f(
+            "dnd_set",
+            "Turn do-not-disturb (all lights off) on or off.",
+            json!({ "on": { "type": "boolean" } }),
+            &["on"],
+        ),
+    ]
+}
+
+impl Thinker {
+    /// Answers one delegated request; returns the text to be spoken.
+    /// `context`: facts about the place and time for the instructions.
+    pub fn answer(&self, request: &str, recent: &[Turn], context: &str) -> Result<String, String> {
+        let mut prompt = String::new();
+        if !recent.is_empty() {
+            prompt += "<conversation>\n";
+            for t in recent {
+                prompt += &format!(
+                    "{}: {}\n",
+                    if t.user { "user" } else { "assistant" },
+                    t.text
+                );
+            }
+            prompt += "</conversation>\n";
+        }
+        prompt += &format!("<request>{request}</request>");
+        let instructions = format!(
+            "You are the thinking part of a voice assistant in a smart speaker. The voice model hands you the user's request \
+             (as it understood it) and the recent conversation; what you write is spoken to the user as the assistant's own words.\n\
+             - Answer in the language the user speaks (usually Russian), in one to three short conversational sentences.\n\
+             - Plain speech only: no markdown, lists, URLs or citations. Say numbers, times and dates the way people say them.\n\
+             - Use the tools to act on the speaker (timers, volume, music, do-not-disturb) and confirm briefly what you did.\n\
+             - Music: play with music_play (query or a ref from music_search/music_list); say what started using its display \
+             string, in one short phrase. Continue with similar music (then: radio) only when the user asked for it. On an \
+             error say plainly what happened (nothing found, TIDAL not signed in, no network).\n\
+             - Music without a named artist, album, track or playlist (\"включи музыку\", \"поставь что-нибудь\", a mood \
+             or a genre) comes only from the user's own library, never from a catalog search: their personal mixes \
+             (music_list tidal:my:mixes, play the one whose title fits; for plain \"music\" any of them) or their favorite \
+             tracks (music_play ref tidal:favorites:tracks, shuffled). Never put generic words (музыка, music, pop, хиты, \
+             что-нибудь, a genre) into a music query.\n\
+             - Use parallel_search for anything recent or any fact you are not sure of: batch the queries you need into one call \
+             (web, and X for news, opinions and what people say right now); one round is usually enough.\n\
+             - Read primary pages with scrape_url, inspect X posts with the X lookup tools, use Genius for song lyrics and Sefaria for Jewish primary texts.\n\
+             - If you cannot do the thing, say so plainly.\n{}",
+            context
+        );
+        let mut input = vec![
+            json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": prompt }] }),
+        ];
+        for round in 0.. {
+            let tools = if round < MAX_TOOL_ROUNDS {
+                tools(self.x.keys.tweets_ready(), self.x.keys.users_ready())
+            } else {
+                vec![]
+            };
+            let mut tools = tools;
+            if round < MAX_TOOL_ROUNDS {
+                tools.extend(self.research.definitions(&self.x));
+            }
+            let items = self.respond(&instructions, &input, &tools)?;
+            let mut text = String::new();
+            let mut called = false;
+            for it in items {
+                match it["type"].as_str() {
+                    Some("message") => {
+                        for p in it["content"].as_array().into_iter().flatten() {
+                            text += p["text"].as_str().unwrap_or("");
+                        }
+                    }
+                    Some("function_call") => {
+                        called = true;
+                        let (name, args, call_id) = (
+                            it["name"].as_str().unwrap_or(""),
+                            it["arguments"].as_str().unwrap_or("{}"),
+                            it["call_id"].clone(),
+                        );
+                        let args: Value = serde_json::from_str(args).unwrap_or(json!({}));
+                        let out = self
+                            .tool(name, &args)
+                            .unwrap_or_else(|e| format!("Error: {e}"));
+                        // HTTP arguments and responses may contain authorization or private content.
+                        log::info!("think tool {name} -> {} characters", out.chars().count());
+                        input.push(json!({ "type": "function_call", "call_id": call_id, "name": name, "arguments": it["arguments"] }));
+                        input.push(json!({ "type": "function_call_output", "call_id": call_id, "output": out }));
+                    }
+                    _ => {}
+                }
+            }
+            if !called {
+                let spoken: String = text.trim().chars().take(SPOKEN_MAX).collect();
+                return if spoken.is_empty() {
+                    Err("the model returned no text".into())
+                } else {
+                    Ok(spoken)
+                };
+            }
+        }
+        unreachable!()
+    }
+
+    fn tool(&self, name: &str, a: &Value) -> Result<String, String> {
+        let d = |svc: &str, m: &str, p: Value| (self.device)(svc, m, p).map(|v| v.to_string());
+        match name {
+            "parallel_search" => self.parallel_search(a),
+            "timer_start" => {
+                let mut p = json!({ "seconds": a["seconds"].as_u64().unwrap_or(0) });
+                if let Some(l) = a["label"].as_str() {
+                    p["label"] = json!(l);
+                }
+                d("maind", "timer.start", p)
+            }
+            "timer_list" => d("maind", "timer.list", Value::Null),
+            "timer_cancel" => d(
+                "maind",
+                "timer.cancel",
+                if a["id"].is_u64() {
+                    json!({ "id": a["id"] })
+                } else {
+                    json!({})
+                },
+            ),
+            "volume_get" => d("maind", "volume.get", Value::Null),
+            "volume_set" => d(
+                "maind",
+                "volume.set",
+                json!({ "level": a["level"].as_u64().unwrap_or(0).min(100) }),
+            ),
+            "media" => {
+                let mut p = json!({ "cmd": a["cmd"], "source": "assistant" });
+                for k in ["position_ms", "delta_ms", "on", "mode"] {
+                    if !a[k].is_null() {
+                        p[k] = a[k].clone();
+                    }
+                }
+                d("mediad", "media.command", p)
+            }
+            "music_search" | "music_play" | "music_list" | "music_enqueue" | "music_queue"
+            | "music_like" => {
+                let method = format!("music.{}", &name["music_".len()..]);
+                let mut p = match a {
+                    Value::Object(m) => Value::Object(m.clone()),
+                    _ => json!({}),
+                };
+                if name == "music_search" {
+                    // Speech needs only a few hits; keep the tool output small.
+                    if p["limit"].is_null() {
+                        p["limit"] = json!(5);
+                    }
+                }
+                d("mediad", &method, p)
+            }
+            "music_now" => d("mediad", "media.status", Value::Null).map(|s| {
+                let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+                json!({ "source": v["source"], "app": v["app"], "context": v["context"],
+                        "item": v["item"], "queue": v["queue"], "active": v["active"],
+                        "state": v["players"].as_array().and_then(|ps| ps.iter()
+                            .find(|p| p["id"] == v["active"])).map(|p| p["state"].clone()) })
+                .to_string()
+            }),
+            "dnd_set" => d("maind", "dnd.set", json!({ "on": a["on"] })),
+            other => self.research.call(other, a, &self.search, &self.x),
+        }
+    }
+
+    fn parallel_search(&self, a: &Value) -> Result<String, String> {
+        let list = a["searches"]
+            .as_array()
+            .ok_or("parallel_search requires a searches array")?;
+        if list.is_empty() || list.len() > MAX_SEARCHES {
+            return Err(format!("parallel_search takes 1-{MAX_SEARCHES} searches"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let searches: Vec<&Value> = list.iter().filter(|s| seen.insert(s.to_string())).collect();
+        let results: Vec<Value> = std::thread::scope(|sc| {
+            let handles: Vec<_> = searches
+                .iter()
+                .map(|s| sc.spawn(move || self.one_search(s)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| json!({ "error": "search crashed" }))
+                })
+                .collect()
+        });
+        let ok = results.iter().filter(|r| r.get("error").is_none()).count();
+        Ok(json!({ "result_sets": results, "success_count": ok, "error_count": results.len() - ok }).to_string())
+    }
+
+    fn one_search(&self, s: &Value) -> Value {
+        let query = s["query"].as_str().unwrap_or("").trim().to_string();
+        let source = match s["source"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
+            "duckduckgo" | "ddg" | "web" | "" => "duckduckgo",
+            "x" | "twitter" | "x/twitter" => "x",
+            other => {
+                return json!({ "query": query, "source": other, "error": "source must be duckduckgo or x" })
+            }
+        };
+        let mut out = json!({ "query": query, "source": source });
+        if query.is_empty() {
+            out["error"] = json!("query required");
+            return out;
+        }
+        let pages = s["max_pages"].as_u64().unwrap_or(1) as u32;
+        let res = if source == "duckduckgo" {
+            out["provider"] = json!("DuckDuckGo");
+            self.search
+                .search(&query, s["max_results"].as_u64().unwrap_or(5) as usize)
+                .map(|hits| {
+                    json!(hits
+                        .iter()
+                        .map(|h| json!({ "title": h.title, "url": h.url, "snippet": h.snippet }))
+                        .collect::<Vec<_>>())
+                })
+        } else if s["search_type"].as_str() == Some("users") {
+            out["provider"] = json!("GetXAPI");
+            out["search_type"] = json!("users");
+            self.x.users(&query, pages)
+        } else {
+            let (provider, r) =
+                self.x
+                    .tweets(&query, s["query_type"].as_str().unwrap_or("Latest"), pages);
+            out["provider"] = json!(provider);
+            r
+        };
+        match res {
+            Ok(d) => out["data"] = d,
+            Err(e) => out["error"] = json!(e),
+        }
+        out
+    }
+
+    /// One streamed Responses call; returns its finished output items.
+    fn respond(
+        &self,
+        instructions: &str,
+        input: &[Value],
+        tools: &[Value],
+    ) -> Result<Vec<Value>, String> {
+        let mut body = json!({
+            "model": self.model, "instructions": instructions, "input": input,
+            "store": false, "stream": true, "parallel_tool_calls": false,
+            "reasoning": { "effort": self.effort },
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!("auto");
+        }
+        let mut force = false;
+        loop {
+            let c = self.tokens.creds(force)?;
+            let r = self
+                .agent
+                .post(RESPONSES_URL)
+                .config()
+                .timeout_global(Some(Duration::from_secs(90)))
+                .build()
+                .header("Authorization", &format!("Bearer {}", c.token))
+                .header("ChatGPT-Account-ID", &c.account)
+                .header("Accept", "text/event-stream")
+                .header("OpenAI-Beta", "responses=experimental")
+                .header("originator", "codex_cli_rs")
+                .header("session_id", &crate::net::uuid())
+                .send_json(&body)
+                .map_err(|e| format!("{}: {e}", self.model))?;
+            let status = r.status().as_u16();
+            if status == 401 && !force {
+                force = true;
+                continue;
+            }
+            if status / 100 != 2 {
+                let mut r = r;
+                let detail = r
+                    .body_mut()
+                    .with_config()
+                    .limit(400)
+                    .read_to_string()
+                    .unwrap_or_default();
+                return Err(format!("{}: HTTP {status} {}", self.model, detail.trim()));
+            }
+            let reader = std::io::BufReader::new(r.into_body().into_reader());
+            let mut items = Vec::new();
+            for line in reader.lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else {
+                    continue;
+                };
+                match ev["type"].as_str().unwrap_or("") {
+                    "response.output_item.done" => items.push(ev["item"].clone()),
+                    "response.completed" => return Ok(items),
+                    "response.failed" | "error" => {
+                        return Err(format!(
+                            "{} failed: {}{}",
+                            self.model,
+                            ev["message"].as_str().unwrap_or(""),
+                            ev["response"]["error"]["message"].as_str().unwrap_or("")
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            return Err("the model's reply ended early".into());
+        }
+    }
+}

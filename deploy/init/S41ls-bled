@@ -1,0 +1,18 @@
+#!/bin/sh
+# BLE SSH tunnel (ls-bled) — emergency access independent of Wi-Fi, ls-maind and Quasar.
+# Starts right after bluetoothd (S40bluetoothd); supervised, restarts on crash. NOT installed:
+# copy to /etc/init.d only when agreed (rootfs is read-only, needs a remount).
+BASE=/data/librestation
+PID=/run/ls-bled.pid
+case "$1" in
+  start)
+    [ -x "$BASE/bin/ls-bled" ] || exit 0
+    start-stop-daemon -S -b -m -p "$PID" -x /bin/sh -- "$BASE/init/supervise.sh" ls-bled "$BASE/bin/ls-bled" --target 127.0.0.1:2222
+    ;;
+  stop)
+    /bin/sh "$BASE/init/supervise.sh" --stop "$PID"
+    killall ls-bled 2>/dev/null
+    ;;
+  restart) "$0" stop; sleep 1; "$0" start ;;
+  *) echo "usage: $0 start|stop|restart" >&2; exit 1 ;;
+esac

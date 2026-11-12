@@ -1,0 +1,13 @@
+[package]
+name = "ls-vqe"
+description = "Voice front-end: Yandex VQE adapter (dlopen of the firmware library), channel mapping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libloading.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ls-hal.workspace = true

@@ -1,0 +1,19 @@
+{
+  "mode": "device",
+  "outputs": { "audio": true },
+  "playback": "alsa:default",
+  "session": "gpt-live",
+  "half_duplex": false,
+  "voice": "miko",
+  "language": "Russian",
+  "idle_close_ms": 15000,
+  "think_model": "gpt-6.1-terra",
+  "think_effort": "low",
+  "preroll_ms": 800,
+  "focus_mode": "duck",
+  "wake_word": {
+    "models": ["/data/librestation/wakeword/moysha.json"],
+    "refractory_ms": 2000
+  },
+  "earcon": "/data/librestation/sounds/spotter_start.wav"
+}

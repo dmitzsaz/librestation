@@ -1,0 +1,13 @@
+[package]
+name = "ls-hal"
+description = "Replaceable hardware interfaces of Yandex Station 3 (Orion) with simulators"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+libloading.workspace = true
+log.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "tidal-adapter"
+description = "Bridges the TIDAL Connect receiver (tidal-connect-ng spkcon socket) to mediad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ls-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true

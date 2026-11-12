@@ -1,0 +1,36 @@
+[package]
+name = "llmd"
+description = "librestation assistant: wake word, live voice session, playback; restartable on its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Local runs only (Mac/laptop): llmd drives a tidal-connect-ng socket itself, without mediad.
+# Needs src/tcng.rs, which is kept out of git. Never enabled for the station build.
+tcng-direct = []
+# Local runs only: WAV recordings of the microphone, wake word input and what goes to GPT-Live
+# (`audio_debug_dir`). Needs src/debug.rs, kept out of git. Never enabled for the station build.
+audio-debug = []
+
+[dependencies]
+ls-ipc.workspace = true
+ls-hal.workspace = true
+ls-wake.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+libc.workspace = true
+# GPT-Live: WebRTC (sans-IO, pure-Rust crypto so it cross-compiles without C), HTTPS and
+# the control WebSocket over rustls.
+str0m = { version = "0.25", default-features = false, features = ["rust-crypto"] }
+ureq = { version = "3", features = ["json", "socks-proxy"] }
+tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+base64 = "0.22"
+# libopus, built from source (cmake) and linked statically.
+opus = "0.4"
+scraper = "0.24"
+# Pure Rust URL/charset handling for the in-process research tools.
+url = "2"
+encoding_rs = "0.8"
+humantime = "2"

@@ -1,0 +1,491 @@
+//! Voice input from maind and answer playback.
+
+use ls_hal::alsa::{Direction, Pcm};
+use ls_hal::wav::{self, SampleFormat, WavSpec};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Where captured audio goes besides the main loop: the wake word (straight from the capture
+/// thread, so a busy main loop never delays or drops it) and optional debug recordings.
+#[derive(Clone, Default)]
+pub struct Tap {
+    pub wake: Option<SyncSender<Vec<i16>>>,
+    pub debug: Option<crate::debug::Debug>,
+    /// Blocks the wake-word thread could not take (it fell behind).
+    pub wake_dropped: Arc<AtomicU64>,
+}
+
+impl Tap {
+    fn feed(&self, pcm: &[i16]) {
+        if let Some(d) = &self.debug {
+            d.write(crate::debug::Stream::Mic, pcm);
+        }
+        if let Some(w) = &self.wake {
+            if w.try_send(pcm.to_vec()).is_err() {
+                self.wake_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The stream has a hole (overrun, reconnect): the detector must not join the two sides.
+    fn gap(&self) {
+        if let Some(w) = &self.wake {
+            let _ = w.try_send(Vec::new());
+        }
+    }
+}
+
+/// Connects to maind's voice socket and forwards 20 ms blocks (16 kHz); reconnects forever.
+pub fn spawn_voice_reader<T: Send + 'static>(
+    path: PathBuf,
+    tx: Sender<T>,
+    wrap: fn(Vec<i16>) -> T,
+    connected: fn(bool) -> T,
+    tap: Tap,
+) {
+    std::thread::Builder::new()
+        .name("voice-in".into())
+        .spawn(move || loop {
+            match UnixStream::connect(&path) {
+                Ok(mut s) => {
+                    if s.write_all(b"{\"history_ms\": 0}\n").is_err() {
+                        continue;
+                    }
+                    let mut r = BufReader::new(s);
+                    let mut hdr = String::new();
+                    if r.read_line(&mut hdr).is_err() {
+                        continue;
+                    }
+                    log::info!("voice stream: {}", hdr.trim());
+                    tap.gap();
+                    let _ = tx.send(connected(true));
+                    let mut buf = vec![0u8; 640]; // 20 ms @ 16 kHz
+                    while r.read_exact(&mut buf).is_ok() {
+                        let pcm: Vec<i16> = buf
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                            .collect();
+                        tap.feed(&pcm);
+                        if tx.send(wrap(pcm)).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(connected(false));
+                    log::warn!("voice stream closed");
+                }
+                Err(e) => log::debug!("voice: {}: {e}", path.display()),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        })
+        .expect("spawn voice reader");
+}
+
+/// Development without maind (a laptop): captures from an ALSA device at `rate` and forwards
+/// 20 ms mono blocks. `channel`: take that channel of a stereo capture instead of the stack's
+/// average of both. No echo cancellation: use headphones or `half_duplex`.
+pub fn spawn_alsa_reader<T: Send + 'static>(
+    device: String,
+    rate: u32,
+    channel: Option<usize>,
+    tx: Sender<T>,
+    wrap: fn(Vec<i16>) -> T,
+    connected: fn(bool) -> T,
+    tap: Tap,
+) {
+    std::thread::Builder::new()
+        .name("mic-in".into())
+        .spawn(move || loop {
+            let channels = if channel.is_some() { 2 } else { 1 };
+            match Pcm::open(&device, Direction::Capture, channels, rate, 60_000) {
+                Ok(mut pcm) => {
+                    log::info!(
+                        "microphone: ALSA {device}, {rate} Hz, {}",
+                        channel
+                            .map_or("mono mix".to_string(), |c| format!("channel {c} of stereo"))
+                    );
+                    tap.gap();
+                    let _ = tx.send(connected(true));
+                    let frame = rate as usize / 50;
+                    let mut buf = vec![0i16; frame * channels as usize];
+                    loop {
+                        match pcm.read(&mut buf) {
+                            Ok(0) => tap.gap(), // overrun recovered: samples are missing
+                            Ok(n) => {
+                                let mono: Vec<i16> = match channel {
+                                    Some(c) => buf[..n * 2]
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|f| f[c.min(1)])
+                                        .collect(),
+                                    None => buf[..n].to_vec(),
+                                };
+                                tap.feed(&mono);
+                                if tx.send(wrap(mono)).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!("microphone: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx.send(connected(false));
+                }
+                Err(e) => log::warn!("microphone {device}: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        })
+        .expect("spawn mic reader");
+}
+
+/// 48 kHz → 16 kHz for the wake word: windowed-sinc low-pass (cut-off 7 kHz), every third
+/// sample; keeps its history across calls.
+pub struct Down3 {
+    taps: Vec<f32>,
+    hist: VecDeque<f32>,
+    phase: usize,
+}
+
+impl Default for Down3 {
+    fn default() -> Self {
+        const N: usize = 63;
+        let fc = 7000.0 / 48000.0;
+        let mut taps: Vec<f32> = (0..N)
+            .map(|i| {
+                let x = i as f32 - (N - 1) as f32 / 2.0;
+                let sinc = if x == 0.0 {
+                    2.0 * fc
+                } else {
+                    (2.0 * std::f32::consts::PI * fc * x).sin() / (std::f32::consts::PI * x)
+                };
+                let w = 0.42 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (N - 1) as f32).cos()
+                    + 0.08 * (4.0 * std::f32::consts::PI * i as f32 / (N - 1) as f32).cos();
+                sinc * w
+            })
+            .collect();
+        let sum: f32 = taps.iter().sum();
+        taps.iter_mut().for_each(|t| *t /= sum);
+        Down3 {
+            hist: std::iter::repeat_n(0.0, N).collect(),
+            taps,
+            phase: 0,
+        }
+    }
+}
+
+impl Down3 {
+    pub fn push(&mut self, input: &[i16], out: &mut Vec<i16>) {
+        for &x in input {
+            self.hist.pop_front();
+            self.hist.push_back(x as f32);
+            self.phase += 1;
+            if self.phase == 3 {
+                self.phase = 0;
+                let y: f32 = self.hist.iter().zip(&self.taps).map(|(h, t)| h * t).sum();
+                out.push(y.round().clamp(-32768.0, 32767.0) as i16);
+            }
+        }
+    }
+}
+
+/// Energy VAD with an adaptive noise floor.
+pub struct Vad {
+    floor_db: f32,
+    pub speaking: bool,
+    silence_ms: u32,
+    speech_ms: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum VadEvent {
+    Start,
+    EndAfter(u32),
+}
+
+impl Default for Vad {
+    fn default() -> Self {
+        Vad {
+            floor_db: -60.0,
+            speaking: false,
+            silence_ms: 0,
+            speech_ms: 0,
+        }
+    }
+}
+
+impl Vad {
+    /// One 20 ms block.
+    pub fn feed(&mut self, pcm: &[i16]) -> Option<VadEvent> {
+        let e = pcm
+            .iter()
+            .map(|&s| (s as f32 / 32768.0).powi(2))
+            .sum::<f32>()
+            / pcm.len().max(1) as f32;
+        let db = if e > 0.0 { 10.0 * e.log10() } else { -120.0 };
+        let loud = db > self.floor_db + 12.0 && db > -55.0;
+        if !loud {
+            // Track the floor slowly upwards, quickly downwards.
+            let k = if db < self.floor_db { 0.2 } else { 0.01 };
+            self.floor_db += k * (db - self.floor_db);
+        }
+        let ms = (pcm.len() as u32 * 1000) / 16000;
+        if loud {
+            self.speech_ms += ms;
+            self.silence_ms = 0;
+            if !self.speaking && self.speech_ms >= 100 {
+                self.speaking = true;
+                return Some(VadEvent::Start);
+            }
+        } else {
+            self.speech_ms = 0;
+            if self.speaking {
+                self.silence_ms += ms;
+                return Some(VadEvent::EndAfter(self.silence_ms));
+            }
+        }
+        None
+    }
+}
+
+/// Answer playback in its own thread; `finished()` turns true when the queue has drained.
+pub struct Player {
+    tx: Option<Sender<Vec<i16>>>,
+    busy: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+pub enum Sink {
+    /// Real speakers (`alsa:default`).
+    Alsa(String),
+    /// Simulator: each answer is appended to `<dir>/answer-N.wav`.
+    Files(PathBuf),
+    Null,
+}
+
+impl Player {
+    pub fn start(sink: &Sink, rate: u32) -> Result<Player, String> {
+        let (tx, rx) = mpsc::channel::<Vec<i16>>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (b, s) = (busy.clone(), stop.clone());
+        match sink {
+            Sink::Alsa(name) => {
+                let mut pcm = Pcm::open(name, Direction::Playback, 1, rate, 100_000)?;
+                let s2 = s.clone();
+                std::thread::spawn(move || {
+                    play_loop(
+                        rx,
+                        b,
+                        s,
+                        move |chunk| write_all(chunk, &s2, |c| pcm.write(c)),
+                        || {},
+                    )
+                });
+            }
+            Sink::Files(dir) => {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                let path = next_file(dir);
+                let w = wav::create(
+                    &path,
+                    WavSpec {
+                        channels: 1,
+                        rate,
+                        format: SampleFormat::S16,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                log::info!("sim playback -> {}", path.display());
+                let w2 = Arc::new(std::sync::Mutex::new(Some(w)));
+                let w3 = w2.clone();
+                std::thread::spawn(move || {
+                    play_loop(
+                        rx,
+                        b,
+                        s,
+                        move |chunk| {
+                            if let Some(w) = w2.lock().unwrap().as_mut() {
+                                let _ = w.write_s16(chunk);
+                            }
+                            // Real-time pacing so state transitions look like on the device.
+                            std::thread::sleep(Duration::from_secs_f64(
+                                chunk.len() as f64 / rate as f64,
+                            ));
+                        },
+                        move || {
+                            if let Some(w) = w3.lock().unwrap().take() {
+                                let _ = w.finish();
+                            }
+                        },
+                    )
+                });
+            }
+            Sink::Null => {
+                std::thread::spawn(move || play_loop(rx, b, s, |_| {}, || {}));
+            }
+        }
+        Ok(Player {
+            tx: Some(tx),
+            busy,
+            stop,
+        })
+    }
+
+    pub fn enqueue(&self, pcm: Vec<i16>) {
+        self.busy.store(true, Ordering::SeqCst);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(pcm);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.tx = None;
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Writes the whole chunk (mono): short writes continue with the rest, a recovered underrun
+/// (0 frames) retries the same data. Stops on `stop` or an unrecoverable error (logged; the
+/// answer is cut, the turn still ends when the queue drains).
+fn write_all(
+    mut chunk: &[i16],
+    stop: &AtomicBool,
+    mut write: impl FnMut(&[i16]) -> Result<usize, String>,
+) {
+    let mut stalls = 0;
+    while !chunk.is_empty() && !stop.load(Ordering::SeqCst) {
+        match write(chunk) {
+            Ok(0) => {
+                stalls += 1;
+                if stalls > 50 {
+                    log::error!("playback: device accepts no data, dropping the rest");
+                    return;
+                }
+            }
+            Ok(n) => {
+                stalls = 0;
+                chunk = &chunk[n.min(chunk.len())..];
+            }
+            Err(e) => {
+                log::error!("playback: {e}");
+                return;
+            }
+        }
+    }
+}
+
+fn play_loop(
+    rx: Receiver<Vec<i16>>,
+    busy: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    mut write: impl FnMut(&[i16]),
+    finish: impl FnOnce(),
+) {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(pcm) => {
+                for chunk in pcm.chunks(1024) {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    write(chunk);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => busy.store(false, Ordering::SeqCst),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    busy.store(false, Ordering::SeqCst);
+    finish();
+}
+
+fn next_file(dir: &Path) -> PathBuf {
+    (1..)
+        .map(|n| dir.join(format!("answer-{n}.wav")))
+        .find(|p| !p.exists())
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimation_by_three_keeps_speech_band_and_removes_aliases() {
+        let tone = |f: f32| -> Vec<i16> {
+            (0..4800)
+                .map(|i| {
+                    (10000.0 * (2.0 * std::f32::consts::PI * f * i as f32 / 48000.0).sin()) as i16
+                })
+                .collect()
+        };
+        let peak = |f: f32| {
+            let mut d = Down3::default();
+            let mut out = Vec::new();
+            d.push(&tone(f), &mut out);
+            assert_eq!(out.len(), 1600);
+            out[200..].iter().map(|v| v.abs()).max().unwrap()
+        };
+        assert!(peak(1000.0) > 9500, "{}", peak(1000.0)); // passband
+        assert!(peak(12000.0) < 300, "{}", peak(12000.0)); // would alias to 4 kHz
+    }
+
+    #[test]
+    fn short_writes_and_recovered_underruns_keep_all_audio() {
+        let data: Vec<i16> = (0..2000).collect();
+        let mut got = Vec::new();
+        let mut calls = 0;
+        write_all(&data, &AtomicBool::new(false), |c| {
+            calls += 1;
+            if calls % 3 == 0 {
+                return Ok(0); // underrun recovered, nothing written
+            }
+            let n = c.len().min(256);
+            got.extend_from_slice(&c[..n]);
+            Ok(n)
+        });
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn vad_start_and_end() {
+        let mut v = Vad::default();
+        let quiet = vec![10i16; 320];
+        let loud: Vec<i16> = (0..320)
+            .map(|i| if i % 2 == 0 { 8000 } else { -8000 })
+            .collect();
+        for _ in 0..20 {
+            assert_eq!(v.feed(&quiet), None);
+        }
+        let mut started = false;
+        for _ in 0..10 {
+            if v.feed(&loud) == Some(VadEvent::Start) {
+                started = true;
+            }
+        }
+        assert!(started);
+        let mut last = None;
+        for _ in 0..40 {
+            last = v.feed(&quiet);
+        }
+        assert_eq!(last, Some(VadEvent::EndAfter(800)));
+    }
+}

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ls-ipc",
+    "crates/ls-hal",
+    "crates/ls-vqe",
+    "crates/ls-wake",
+    "daemons/maind",
+    "daemons/ambilightd",
+    "daemons/mediad",
+    "daemons/llmd",
+    "daemons/tidal-adapter",
+    "daemons/lsctl",
+    "daemons/bled",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.87"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+libloading = "0.8"
+log = { version = "0.4", features = ["std"] }
+ls-ipc = { path = "crates/ls-ipc" }
+ls-hal = { path = "crates/ls-hal" }
+ls-vqe = { path = "crates/ls-vqe" }
+ls-wake = { path = "crates/ls-wake" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

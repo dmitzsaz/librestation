@@ -1,0 +1,11 @@
+[package]
+name = "ls-ipc"
+description = "Local JSON-lines RPC/event bus over Unix sockets for librestation daemons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
