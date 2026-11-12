@@ -28,10 +28,6 @@ put "$ROOT/deploy/config/daemons" /data/librestation/etc/daemons
 for c in "$ROOT"/deploy/config/*.json; do
   put "$c" "/data/librestation/etc/$(basename "$c")"
 done
-# Vendor-derived (stock launch.json without maind): kept out of git, uploaded when present.
-[ -f "$ROOT/deploy/private/launch-no-maind.json" ] &&
-  put "$ROOT/deploy/private/launch-no-maind.json" /data/librestation/etc/launch-no-maind.json
-put "$ROOT/deploy/quasar/quasar-no-maind.sh" /data/librestation/init/quasar-no-maind.sh 755
 for f in supervise.sh S41ls-bled S96librestation llmd-proxy.sh enable.sh rollback.sh; do
   put "$ROOT/deploy/init/$f" "/data/librestation/init/$f" 755
 done
