@@ -1,4 +1,6 @@
 //! Blocking research tools for the thinker.
+mod calendar;
+pub mod clock;
 mod curl;
 mod genius;
 mod page;
@@ -67,6 +69,8 @@ impl Tools {
             "genius_get_lyrics" => self.genius(a, true)?,
             "sefaria_search" => self.sefaria_search(a)?,
             "sefaria_get_text" => self.sefaria_text(a)?,
+            "world_time" => clock::world_time(a)?,
+            "holidays" => calendar::holidays(&self.agent, a, self.http_timeout)?,
             n if n.starts_with("x_") => x.tool(n, a)?,
             _ => return Err(format!("unknown tool {name}")),
         };
@@ -246,7 +250,7 @@ mod tests {
             .into_iter()
             .map(|v| v["name"].as_str().unwrap().to_string())
             .collect();
-        for (twitterapi, getxapi, count) in [(true, false, 8), (false, true, 12), (true, true, 13)]
+        for (twitterapi, getxapi, count) in [(true, false, 10), (false, true, 14), (true, true, 15)]
         {
             let x = XSearch::new(
                 t.agent.clone(),
@@ -263,7 +267,7 @@ mod tests {
                 assert_eq!(schema["parameters"]["type"], "object");
             }
         }
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 9);
         assert!(!names.iter().any(|n| n.starts_with("x_")
             || n.starts_with("flighty_")
             || n == "curlWithResidentialProxy"));

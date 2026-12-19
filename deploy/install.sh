@@ -28,7 +28,7 @@ put "$ROOT/deploy/config/daemons" /data/librestation/etc/daemons
 for c in "$ROOT"/deploy/config/*.json; do
   put "$c" "/data/librestation/etc/$(basename "$c")"
 done
-for f in supervise.sh S41ls-bled S96librestation llmd-proxy.sh enable.sh rollback.sh; do
+for f in supervise.sh adb-up.sh S41ls-bled S96librestation llmd-proxy.sh enable.sh rollback.sh; do
   put "$ROOT/deploy/init/$f" "/data/librestation/init/$f" 755
 done
 for w in "$ROOT"/deploy/wakeword/*.tflite "$ROOT"/deploy/wakeword/*.json; do

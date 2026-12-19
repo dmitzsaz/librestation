@@ -11,7 +11,9 @@ pub struct Tcng(());
 
 impl Tcng {
     pub fn spawn(_path: PathBuf, _duck: Option<f32>) -> Tcng {
-        eprintln!("llmd: built without the tcng-direct feature: remove tcng_socket from the config");
+        eprintln!(
+            "llmd: built without the tcng-direct feature: remove tcng_socket from the config"
+        );
         std::process::exit(2)
     }
     pub fn focus(&self, _on: bool) {}

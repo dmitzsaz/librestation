@@ -76,6 +76,10 @@ struct Config {
     tcng_socket: Option<String>,
     /// Microphone audio sent before the activation (the wake word itself).
     preroll_ms: u32,
+    /// Gain (dB) on what goes to the session, with a soft limiter. The station's far-field VQE
+    /// output is quiet (speech around -60 dBFS), too quiet for GPT-Live to hear reliably.
+    /// The wake word is not affected (it reads the microphone before this).
+    mic_gain_db: f32,
     /// Quiet this long after the last answer ends the conversation.
     idle_close_ms: u32,
     /// Hard limit per conversation (voice minutes are metered).
@@ -165,6 +169,7 @@ impl Default for Config {
             duck_level: 0.1,
             tcng_socket: None,
             preroll_ms: 300,
+            mic_gain_db: 0.0,
             idle_close_ms: 8000,
             max_call_s: 600,
             answer_timeout_ms: 20_000,
@@ -507,7 +512,11 @@ impl Daemon {
     }
 
     fn open_session(&mut self) {
-        match self.factory.open(&developer_brief(&format!("{}{}", persona(&self.cfg), self.place_text()))) {
+        match self.factory.open(&developer_brief(&format!(
+            "{}{}",
+            persona(&self.cfg),
+            self.place_text()
+        ))) {
             Ok(mut s) => {
                 self.gen += 1;
                 let pre: Vec<i16> = self.preroll.iter().copied().collect();
@@ -526,7 +535,8 @@ impl Daemon {
         }
     }
 
-    fn on_voice(&mut self, pcm: Vec<i16>) {
+    fn on_voice(&mut self, mut pcm: Vec<i16>) {
+        audio::apply_gain(&mut pcm, self.cfg.mic_gain_db);
         let max = (self.cfg.preroll_ms as usize) * self.mic_rate as usize / 1000;
         self.preroll.extend(&pcm);
         while self.preroll.len() > max {
@@ -840,7 +850,11 @@ fn load_earcon(spec: &str) -> Option<(Vec<i16>, u32)> {
 /// Who the assistant is: its name and the gender it speaks of itself in; "" when unset.
 fn persona(cfg: &Config) -> String {
     let mut s = String::new();
-    if let Some(name) = cfg.assistant_name.as_deref().filter(|n| !n.trim().is_empty()) {
+    if let Some(name) = cfg
+        .assistant_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+    {
         s += &format!("- Your name is {name}.\n");
     }
     match cfg.assistant_gender.as_deref() {
@@ -871,6 +885,7 @@ fn developer_brief(place: &str) -> String {
          - Timers, alarms and reminders: you do NOT set them yourself: delegate.\n\
          - Volume, music (play, pause, next, what is playing), do-not-disturb, lights: you do NOT do them yourself: delegate.\n\
          - Weather, news, prices, schedules, anything that changes over time or that you are not sure of: you do NOT answer from memory: delegate.\n\
+         - The time or date in other places, time differences, holidays and days off (yours or another country's or religion's): delegate, the client has exact clocks and calendars.\n\
          - When the user says goodbye or thanks and wants nothing else, say a short goodbye and delegate \"conversation finished\".\n\
          - Anything else you can answer yourself, answer directly."
     )
@@ -902,8 +917,38 @@ fn music_via_daemon(method: &str, params: &Value) -> Option<Result<Value, String
     None
 }
 
+/// SIGTERM/SIGINT (supervise.sh --stop, a deploy, Ctrl-C): close the speakers before exiting.
+/// A process that dies with a playback device open leaves the speaker dmix (shared with TIDAL)
+/// dead for whoever opens it next.
+fn handle_signals() {
+    // SAFETY: signal-mask calls on a local set, made before any other thread exists, so every
+    // thread inherits the mask and only `sigwait` below ever receives these signals.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let spawned = std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let mut sig: libc::c_int = 0;
+            // SAFETY: waits on the signal set blocked above.
+            unsafe { libc::sigwait(&set, &mut sig) };
+            log::info!("signal {sig}: closing the speakers, exiting");
+            audio::shutdown_playback(Duration::from_secs(1));
+            std::process::exit(0);
+        });
+    if let Err(e) = spawned {
+        log::error!("signal thread: {e}");
+    }
+}
+
 fn main() {
     ls_ipc::init_logging("llmd");
+    handle_signals();
     let args: Vec<String> = std::env::args().collect();
     let cfg: Config = match args
         .iter()
@@ -1099,7 +1144,10 @@ fn main() {
     );
     let tcng = cfg.tcng_socket.as_ref().map(|p| {
         let duck = (cfg.focus_mode == "duck").then(|| cfg.duck_level.clamp(0.0, 1.0));
-        log::info!("music: tidal-connect-ng at {p} directly (no mediad), focus {}", cfg.focus_mode);
+        log::info!(
+            "music: tidal-connect-ng at {p} directly (no mediad), focus {}",
+            cfg.focus_mode
+        );
         tcng::Tcng::spawn(PathBuf::from(p), duck)
     });
     let mediad = Link::spawn(
@@ -1331,6 +1379,7 @@ fn main() {
                     {
                         set_tz(tz);
                     }
+                    tools::clock::set_home_zone(s(&v["geo"]["timezone"]));
                     d.place = place;
                 }
                 // maind (re)started, or llmd did: show what the assistant is doing now.

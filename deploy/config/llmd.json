@@ -10,6 +10,7 @@
   "think_model": "gpt-6.1-terra",
   "think_effort": "low",
   "preroll_ms": 800,
+  "mic_gain_db": 30,
   "focus_mode": "duck",
   "wake_word": {
     "models": ["/data/librestation/wakeword/moysha.json"],

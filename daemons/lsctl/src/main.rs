@@ -4,9 +4,12 @@
 //! lsctl <service> <method> [json-params]     one request, prints the result
 //! lsctl <service> watch [topic-prefix ...]   print events (default: all)
 //! lsctl voice <seconds> <out.raw> [history_ms]  record the clean voice stream (s16le mono)
+//! lsctl wifi --help                         manage the station's saved Wi-Fi networks
 //! lsctl show <art.txt> [seconds=5]           show 12×21 ASCII art (`#` on, `+` half) on the screen
 //! ```
 //! `<service>` is `maind`, `mediad`, `ambilightd`, `llmd` or a socket path.
+
+mod wifi;
 
 use ls_ipc::{socket_path, Client};
 use serde_json::Value;
@@ -25,8 +28,11 @@ fn sock(s: &str) -> PathBuf {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "wifi") {
+        return wifi::run(&args[1..]).map_err(|e| format!("wifi: {e}"));
+    }
     let (Some(service), Some(cmd)) = (args.first(), args.get(1)) else {
-        return Err("usage: lsctl <service> <method> [json] | lsctl <service> watch [topics] | lsctl voice <seconds> <out.raw> [history_ms] | lsctl show <art.txt> [seconds]".into());
+        return Err("usage: lsctl <service> <method> [json] | lsctl <service> watch [topics] | lsctl voice <seconds> <out.raw> [history_ms] | lsctl show <art.txt> [seconds] | lsctl wifi --help".into());
     };
     if service == "voice" {
         let secs: f64 = cmd.parse().map_err(|_| "seconds")?;

@@ -370,7 +370,11 @@ mod tests {
         assert_eq!(&w[10..], b"stun");
         // v4-mapped IPv6 from the relay is the IPv4 sender; fragments are dropped.
         let mut v6 = vec![0, 0, 0, 4];
-        v6.extend(std::net::Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped().octets());
+        v6.extend(
+            std::net::Ipv4Addr::new(203, 0, 113, 7)
+                .to_ipv6_mapped()
+                .octets(),
+        );
         v6.extend(3478u16.to_be_bytes());
         assert_eq!(udp_unwrap(&v6), Some((a, 22)));
         assert_eq!(udp_unwrap(&[0, 0, 1, 1, 1, 2, 3, 4, 0, 1]), None);

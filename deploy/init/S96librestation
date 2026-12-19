@@ -25,6 +25,15 @@ start_one() {
 case "$1" in
   start)
     mkdir -p "$LS_RUN_DIR"
+    # ADB first: with Quasar off, SSH alone would be the only way in, and one broken Dropbear
+    # locks the station out for good. Stock boot runs `activate_adb.sh check` from S97quasar
+    # (onboot.sh); what `check` does on Orion is not documented (other models: activates adb
+    # when the markers exist), so the result is checked: nothing on 5555 afterwards → the
+    # activation Quasar itself uses (quasar.cfg `adbd.quasmodromNetworkActivateCmd`).
+    if [ ! -e /etc/init.d/S97quasar ]; then
+      mkdir -p "$BASE/log"
+      /bin/sh "$BASE/init/adb-up.sh" >> "$BASE/log/adb.log" 2>&1
+    fi
     # Without Quasar nobody ends the looping boot animation (led-play on fb1/fb2). led-play
     # finishes its current pass after SIGUSR1 and leaves its last frame on the ring, so wait
     # for it to exit (≤ 5 s, then kill) before ls-maind blanks the LEDs.

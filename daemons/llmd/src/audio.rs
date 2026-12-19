@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -257,6 +257,26 @@ impl Vad {
     }
 }
 
+/// `gain_db` on 16-bit audio. Above half scale a tanh knee bends the peaks under full scale
+/// instead of clipping them.
+pub fn apply_gain(pcm: &mut [i16], gain_db: f32) {
+    if gain_db == 0.0 {
+        return;
+    }
+    const KNEE: f32 = 0.5;
+    let g = 10f32.powf(gain_db / 20.0);
+    for s in pcm.iter_mut() {
+        let x = *s as f32 / 32768.0 * g;
+        let a = x.abs();
+        let y = if a <= KNEE {
+            a
+        } else {
+            KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh()
+        };
+        *s = (y.copysign(x) * 32767.0).round() as i16;
+    }
+}
+
 /// Answer playback in its own thread; `finished()` turns true when the queue has drained.
 pub struct Player {
     tx: Option<Sender<Vec<i16>>>,
@@ -280,15 +300,18 @@ impl Player {
         let (b, s) = (busy.clone(), stop.clone());
         match sink {
             Sink::Alsa(name) => {
-                let mut pcm = Pcm::open(name, Direction::Playback, 1, rate, 100_000)?;
+                // Opened with the first sound and closed after a second of quiet (see `Speaker`).
+                let name = name.clone();
                 let s2 = s.clone();
                 std::thread::spawn(move || {
+                    let out = std::cell::RefCell::new(Speaker::new(name, rate));
                     play_loop(
                         rx,
                         b,
                         s,
-                        move |chunk| write_all(chunk, &s2, |c| pcm.write(c)),
-                        || {},
+                        |chunk| out.borrow_mut().write(chunk, &s2),
+                        || out.borrow_mut().idle(),
+                        || out.borrow_mut().close(true),
                     )
                 });
             }
@@ -321,6 +344,7 @@ impl Player {
                                 chunk.len() as f64 / rate as f64,
                             ));
                         },
+                        || {},
                         move || {
                             if let Some(w) = w3.lock().unwrap().take() {
                                 let _ = w.finish();
@@ -330,7 +354,7 @@ impl Player {
                 });
             }
             Sink::Null => {
-                std::thread::spawn(move || play_loop(rx, b, s, |_| {}, || {}));
+                std::thread::spawn(move || play_loop(rx, b, s, |_| {}, || {}, || {}));
             }
         }
         Ok(Player {
@@ -368,7 +392,7 @@ fn write_all(
     mut write: impl FnMut(&[i16]) -> Result<usize, String>,
 ) {
     let mut stalls = 0;
-    while !chunk.is_empty() && !stop.load(Ordering::SeqCst) {
+    while !chunk.is_empty() && !stopping(stop) {
         match write(chunk) {
             Ok(0) => {
                 stalls += 1;
@@ -389,32 +413,136 @@ fn write_all(
     }
 }
 
+/// `idle` runs whenever the queue has been empty for 50 ms; `finish` once the player is done
+/// (not after `stop` or a shutdown: whatever is queued is cut then).
 fn play_loop(
     rx: Receiver<Vec<i16>>,
     busy: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     mut write: impl FnMut(&[i16]),
+    mut idle: impl FnMut(),
     finish: impl FnOnce(),
 ) {
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(pcm) => {
                 for chunk in pcm.chunks(1024) {
-                    if stop.load(Ordering::SeqCst) {
+                    if stopping(&stop) {
                         break;
                     }
                     write(chunk);
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => busy.store(false, Ordering::SeqCst),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                busy.store(false, Ordering::SeqCst);
+                idle();
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if stop.load(Ordering::SeqCst) {
+        if stopping(&stop) {
             break;
         }
     }
     busy.store(false, Ordering::SeqCst);
-    finish();
+    if !stopping(&stop) {
+        finish();
+    }
+}
+
+/// The player was stopped, or llmd is shutting down.
+fn stopping(stop: &AtomicBool) -> bool {
+    stop.load(Ordering::SeqCst) || SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// Set on SIGTERM/SIGINT: players close their devices and end.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Playback devices open right now.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Stops every player and waits (at most `timeout`) until their devices are closed, so the
+/// speaker dmix is left clean for the next process (see `ls_hal::alsa::clear_stale_dmix`).
+pub fn shutdown_playback(timeout: Duration) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    let until = std::time::Instant::now() + timeout;
+    while OPEN.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// ipc_key of the speakers dmix (`/etc/asound.conf`, TIDAL's asound.conf too).
+const SPEAKER_DMIX_KEY: i32 = 1024;
+/// Quiet this long closes the device (the next sound opens it again).
+const SPEAKER_IDLE_CLOSE: Duration = Duration::from_secs(1);
+
+/// The ALSA device of one player, open only while there is something to play: an open dmix
+/// client that dies (a restart, a crash) would leave the speakers dead for everyone after it.
+struct Speaker {
+    name: String,
+    rate: u32,
+    pcm: Option<Pcm>,
+    last: std::time::Instant,
+    failed: bool,
+}
+
+impl Speaker {
+    fn new(name: String, rate: u32) -> Self {
+        Speaker {
+            name,
+            rate,
+            pcm: None,
+            last: std::time::Instant::now(),
+            failed: false,
+        }
+    }
+
+    fn write(&mut self, chunk: &[i16], stop: &AtomicBool) {
+        self.last = std::time::Instant::now();
+        if self.pcm.is_none() {
+            if ls_hal::alsa::clear_stale_dmix(SPEAKER_DMIX_KEY) {
+                log::warn!("playback: removed a dead speaker dmix left by a killed client");
+            }
+            match Pcm::open(&self.name, Direction::Playback, 1, self.rate, 100_000) {
+                Ok(p) => {
+                    OPEN.fetch_add(1, Ordering::SeqCst);
+                    self.pcm = Some(p);
+                    self.failed = false;
+                }
+                Err(e) => {
+                    if !self.failed {
+                        log::error!("playback: {e}");
+                    }
+                    self.failed = true; // logged once per failure streak, the sound is dropped
+                    return;
+                }
+            }
+        }
+        if let Some(p) = self.pcm.as_mut() {
+            write_all(chunk, stop, |c| p.write(c));
+        }
+    }
+
+    fn idle(&mut self) {
+        if self.pcm.is_some() && self.last.elapsed() >= SPEAKER_IDLE_CLOSE {
+            self.close(true);
+        }
+    }
+
+    /// `drain`: let what is buffered play out first.
+    fn close(&mut self, drain: bool) {
+        if let Some(mut p) = self.pcm.take() {
+            if drain && !SHUTDOWN.load(Ordering::SeqCst) {
+                p.drain();
+            }
+            drop(p);
+            OPEN.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        self.close(false);
+    }
 }
 
 fn next_file(dir: &Path) -> PathBuf {
@@ -427,6 +555,17 @@ fn next_file(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gain_boosts_quiet_and_never_clips() {
+        let mut v = vec![33i16, -33, 32767, -32768, 0];
+        apply_gain(&mut v, 30.0);
+        assert!((1040..=1046).contains(&v[0]), "{}", v[0]); // 33 * 31.6
+        assert_eq!(v[1], -v[0]);
+        assert!(v[2] > 32000); // bent under full scale, no wrap-around
+        assert!(v[3] < -32000 && v[3] >= -32767);
+        assert_eq!(v[4], 0);
+    }
 
     #[test]
     fn decimation_by_three_keeps_speech_band_and_removes_aliases() {

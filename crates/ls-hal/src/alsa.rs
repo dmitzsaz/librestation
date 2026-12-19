@@ -178,3 +178,81 @@ impl Drop for Pcm {
         unsafe { (self.api.close)(self.pcm) };
     }
 }
+
+/// Removes the SysV IPC state of a dmix (`ipc_key`) that nobody is attached to any more, so the
+/// next client starts from scratch. Returns whether anything was removed.
+///
+/// dmix keeps its state in shared memory `ipc_key` (and `ipc_key + 1`) plus a semaphore
+/// `ipc_key`, and only its last client removes them, on close. A client that dies with the PCM
+/// open (killed, crashed) leaves them behind with no one attached; the next client attaches to
+/// that dead state, the slave never starts and every write blocks: silence, no error. Segments
+/// with attached clients (anyone playing) are never touched.
+#[cfg(target_os = "linux")]
+pub fn clear_stale_dmix(ipc_key: i32) -> bool {
+    // SAFETY: plain SysV IPC calls on ids the kernel hands back; the stat buffer is local.
+    unsafe {
+        let mut stale = Vec::new();
+        for key in [ipc_key, ipc_key + 1] {
+            let id = libc::shmget(key, 0, 0);
+            if id < 0 {
+                continue; // absent
+            }
+            let mut ds: libc::shmid_ds = std::mem::zeroed();
+            if libc::shmctl(id, libc::IPC_STAT, &mut ds) < 0 || ds.shm_nattch != 0 {
+                return false; // in use (or unreadable): leave it all alone
+            }
+            stale.push(id);
+        }
+        if stale.is_empty() {
+            return false; // no segment: a semaphore alone may be a client opening right now
+        }
+        for id in stale {
+            libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut());
+        }
+        let sem = libc::semget(ipc_key, 0, 0);
+        if sem >= 0 {
+            libc::semctl(sem, 0, libc::IPC_RMID);
+        }
+        true
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn clear_stale_dmix(_ipc_key: i32) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::clear_stale_dmix;
+
+    /// Builds a dmix-like set (shm key, key + 1, semaphore key) on a private test key.
+    unsafe fn make(key: i32) -> [i32; 2] {
+        let a = libc::shmget(key, 4096, libc::IPC_CREAT | 0o600);
+        let b = libc::shmget(key + 1, 4096, libc::IPC_CREAT | 0o600);
+        assert!(libc::semget(key, 1, libc::IPC_CREAT | 0o600) >= 0);
+        assert!(a >= 0 && b >= 0);
+        [a, b]
+    }
+
+    #[test]
+    fn removes_only_abandoned_dmix_state() {
+        let key = 0x6c73_0000 + (std::process::id() as i32 & 0xfff) * 2;
+        unsafe {
+            // Someone attached: left alone.
+            let [a, b] = make(key);
+            let p = libc::shmat(a, std::ptr::null(), 0);
+            assert!(!clear_stale_dmix(key));
+            assert!(libc::shmget(key, 0, 0) >= 0);
+            libc::shmdt(p);
+            // Abandoned (nattch 0): segments and semaphore removed.
+            assert!(clear_stale_dmix(key));
+            assert!(libc::shmget(key, 0, 0) < 0);
+            assert!(libc::shmget(key + 1, 0, 0) < 0);
+            assert!(libc::semget(key, 0, 0) < 0);
+            let _ = b;
+            // Nothing there: nothing to do.
+            assert!(!clear_stale_dmix(key));
+        }
+    }
+}

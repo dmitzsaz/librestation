@@ -431,6 +431,7 @@ fn media_loop(
     let setup_deadline = Instant::now() + SETUP_LIMIT;
     let mut ready_sent = false;
     let mut out_pcm: Vec<i16> = vec![0; 5760];
+    let mut stats = Stats::new();
     loop {
         if stop.load(Ordering::SeqCst) {
             let _ = side.send(json!({ "type": "session.close" }));
@@ -457,6 +458,7 @@ fn media_loop(
                         stop.store(true, Ordering::SeqCst);
                     }
                     Event::MediaData(d) => {
+                        stats.received += 1;
                         let pcm: Vec<i16> = match d.params.spec().codec {
                             Codec::Opus => {
                                 // Lost packets: conceal them (Opus PLC) so the answer keeps its
@@ -565,7 +567,10 @@ fn media_loop(
                             *s = mic.pop_front().unwrap();
                         }
                         mic_starved = None;
+                        stats.mic(&frame);
                     }
+                    stats.sent += 1;
+                    stats.report();
                     // A connect backlog goes out at double speed until the stream is live.
                     let catching_up = ready_sent && mic.len() > mic_frame * CATCH_UP_FRAMES;
                     next_frame += if catching_up { FRAME / 2 } else { FRAME };
@@ -770,7 +775,16 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
                 text: text.trim().to_string(),
             }]
         }
-        _ => vec![],
+        other => {
+            // Unhandled server events: each type once per run, to see what the service does.
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap();
+            if !seen.iter().any(|t| t == other) && seen.len() < 64 {
+                seen.push(other.to_string());
+                log::info!("gpt-live: event {other} (first time)");
+            }
+            vec![]
+        }
     }
 }
 
@@ -820,5 +834,63 @@ mod tests {
                 && call_id("123e4567-e89b-12d3-a456-426614174000")
                 && !call_id("calls")
         );
+    }
+}
+
+/// What went to and came from GPT-Live, logged every 5 s of a call: levels only, no audio is
+/// kept. Tells "the server hears nothing" (too quiet, silence) from "nothing gets through".
+struct Stats {
+    since: Instant,
+    sent: u32,
+    voiced: u32,
+    sumsq: f64,
+    samples: u64,
+    peak: u16,
+    received: u32,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Stats {
+            since: Instant::now(),
+            sent: 0,
+            voiced: 0,
+            sumsq: 0.0,
+            samples: 0,
+            peak: 0,
+            received: 0,
+        }
+    }
+
+    fn mic(&mut self, frame: &[i16]) {
+        self.voiced += 1;
+        for &x in frame {
+            self.sumsq += f64::from(x) * f64::from(x);
+            self.peak = self.peak.max(x.unsigned_abs());
+        }
+        self.samples += frame.len() as u64;
+    }
+
+    fn report(&mut self) {
+        if self.since.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        let db = |v: f64| {
+            if v > 0.0 {
+                20.0 * (v / 32768.0).log10()
+            } else {
+                -120.0
+            }
+        };
+        let rms = if self.samples > 0 {
+            (self.sumsq / self.samples as f64).sqrt()
+        } else {
+            0.0
+        };
+        log::info!(
+            "gpt-live: 5 s: sent {} frames ({} from the mic), mic {:.0} dBFS rms / {:.0} dBFS peak, received {} packets",
+            self.sent, self.voiced, db(rms), db(f64::from(self.peak)), self.received
+        );
+        *self = Stats::new();
     }
 }

@@ -345,5 +345,63 @@
         "query"
       ]
     }
+  },
+  {
+    "type": "function",
+    "name": "world_time",
+    "strict": false,
+    "description": "Current local time (date, weekday, UTC offset, DST) in one or more time zones, or the times there at a given wall-clock moment. The speaker's own zone is used when zones is empty. Use for 'what time is it in Tokyo', time differences, and converting a time between places.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "zones": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 12,
+          "description": "IANA time zone names, e.g. Asia/Tokyo, America/New_York, Europe/Moscow. Map a city or country to its zone yourself."
+        },
+        "at": {
+          "type": "string",
+          "description": "Optional wall-clock moment YYYY-MM-DDTHH:MM to convert instead of now."
+        },
+        "at_zone": {
+          "type": "string",
+          "description": "IANA zone of `at`; default: the speaker's zone."
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "holidays",
+    "strict": false,
+    "description": "Public holidays and observances in a date range from Google's public holiday calendars (iCal) or any public .ics URL. Dates are known about ten years ahead. Use for 'when is the next holiday', 'is Monday a day off', 'when is Passover/Easter/Ramadan this year', long weekends.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "region": {
+          "type": "string",
+          "description": "Google holiday calendar region: russian (default), usa, uk, german, french, cy (Cyprus), jewish, christian, orthodox_christianity, islamic, hinduism, or another Google holiday region id."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Language of the titles: ru (default) or en, etc."
+        },
+        "url": {
+          "type": "string",
+          "description": "Instead of region: a public .ics URL."
+        },
+        "from": {
+          "type": "string",
+          "description": "YYYY-MM-DD, default today."
+        },
+        "to": {
+          "type": "string",
+          "description": "YYYY-MM-DD, default from + 31 days; at most 400 days after from."
+        }
+      }
+    }
   }
 ]
