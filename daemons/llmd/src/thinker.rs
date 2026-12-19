@@ -6,6 +6,7 @@
 
 use crate::auth::TokenSource;
 use crate::search::Search;
+use crate::session::END_SESSION;
 use crate::xsearch::XSearch;
 use serde_json::{json, Value};
 use std::io::BufRead;
@@ -35,6 +36,11 @@ pub struct Thinker {
 pub struct Turn {
     pub user: bool,
     pub text: String,
+}
+
+pub enum Answer {
+    Speak(String),
+    EndSession,
 }
 
 /// Most searches per `parallel_search` call.
@@ -75,6 +81,12 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
     };
     vec![
         parallel_search_tool(x_tweets, x_users),
+        f(
+            END_SESSION,
+            "Immediately end this voice conversation in silence when the user asks the assistant to stop talking, stop listening or disconnect. Keep music, timers and wake word detection running. Only use for a direct request to end this interaction.",
+            json!({}),
+            &[],
+        ),
         f(
             "timer_start",
             "Start a countdown timer on the speaker (it rings on the speaker's screen and ring).",
@@ -218,9 +230,9 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
 }
 
 impl Thinker {
-    /// Answers one delegated request; returns the text to be spoken.
+    /// Answers one delegated request or ends the current conversation.
     /// `context`: facts about the place and time for the instructions.
-    pub fn answer(&self, request: &str, recent: &[Turn], context: &str) -> Result<String, String> {
+    pub fn answer(&self, request: &str, recent: &[Turn], context: &str) -> Result<Answer, String> {
         let mut prompt = String::new();
         if !recent.is_empty() {
             prompt += "<conversation>\n";
@@ -268,6 +280,14 @@ impl Thinker {
                 tools.extend(self.research.definitions(&self.x));
             }
             let items = self.respond(&instructions, &input, &tools)?;
+            // A generic delegation may convey the user's intent in free text.
+            // Terminate locally without a second round trip or spoken confirmation.
+            if items
+                .iter()
+                .any(|it| it["type"] == "function_call" && it["name"] == END_SESSION)
+            {
+                return Ok(Answer::EndSession);
+            }
             let mut text = String::new();
             let mut called = false;
             for it in items {
@@ -301,7 +321,7 @@ impl Thinker {
                 return if spoken.is_empty() {
                     Err("the model returned no text".into())
                 } else {
-                    Ok(spoken)
+                    Ok(Answer::Speak(spoken))
                 };
             }
         }

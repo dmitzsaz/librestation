@@ -6,7 +6,7 @@
   "half_duplex": false,
   "voice": "miko",
   "language": "Russian",
-  "idle_close_ms": 15000,
+  "idle_close_ms": 3000,
   "think_model": "gpt-6.1-terra",
   "think_effort": "low",
   "preroll_ms": 800,

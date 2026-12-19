@@ -225,6 +225,29 @@ mod tests {
     }
 
     #[test]
+    fn finish_interrupts_speech_and_releases_focus_even_during_a_delegation() {
+        let mut a = Assistant::default();
+        a.input(Activate);
+        a.input(Ready);
+        a.input(DelegationStarted);
+        a.input(AnswerAudio);
+        assert_eq!(
+            a.input(Finished),
+            vec![
+                Cmd::StopPlayback,
+                Cmd::CloseSession,
+                Cmd::ReleaseFocus,
+                Cmd::Ring("idle")
+            ]
+        );
+        assert_eq!(a.delegations(), 0);
+        assert!(a.input(DelegationDone).is_empty());
+        assert!(a.input(AnswerAudio).is_empty());
+        assert_eq!(a.state, State::Idle);
+        assert!(a.input(Activate).contains(&Cmd::OpenSession));
+    }
+
+    #[test]
     fn mute_and_errors_end_the_conversation() {
         let mut a = Assistant::default();
         a.input(Activate);

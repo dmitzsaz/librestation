@@ -5,6 +5,9 @@
 
 use crate::audio::{Vad, VadEvent};
 
+/// Model-to-client action. Only a delegation or a tool call can invoke it.
+pub const END_SESSION: &str = "end_session";
+
 /// What a session reports back.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
@@ -23,6 +26,8 @@ pub enum SessionEvent {
     /// The voice hands a request to us ("delegation"): answer with
     /// [`LiveSession::append`] and the same id.
     Delegation { id: String, text: String },
+    /// End now, without playing a farewell or waiting for quiet.
+    EndSession,
     /// The session ended (by the server or a broken connection).
     Closed(String),
 }

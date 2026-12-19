@@ -53,7 +53,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use thinker::{Thinker, Turn};
+use thinker::{Answer, Thinker, Turn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -170,7 +170,7 @@ impl Default for Config {
             tcng_socket: None,
             preroll_ms: 300,
             mic_gain_db: 0.0,
-            idle_close_ms: 8000,
+            idle_close_ms: 3000,
             max_call_s: 600,
             answer_timeout_ms: 20_000,
             half_duplex: false,
@@ -221,7 +221,7 @@ enum Msg {
     Thought {
         gen: u64,
         id: Option<String>,
-        result: Result<String, String>,
+        result: Result<Answer, String>,
     },
     /// The wake word was heard.
     Wake(ls_wake::Detection),
@@ -290,22 +290,6 @@ const PLAYBACK_SLACK: Duration = Duration::from_millis(150);
 
 fn rms(pcm: &[i16]) -> f32 {
     (pcm.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / pcm.len().max(1) as f32).sqrt()
-}
-
-/// Delegations that only report the end of the conversation.
-fn is_finish(text: &str) -> bool {
-    let t = text.to_lowercase();
-    [
-        "conversation finished",
-        "conversation is over",
-        "call finished",
-        "goodbye",
-        "разговор окончен",
-        "разговор завершён",
-        "разговор завершен",
-    ]
-    .iter()
-    .any(|p| t.contains(p))
 }
 
 /// Local time as people say it (the process TZ: maind's zone once known, else the system's).
@@ -474,6 +458,8 @@ impl Daemon {
                     s.close();
                 }
                 self.call_started = None;
+                self.typed = None;
+                self.finish_pending = false;
             }
             Cmd::StopPlayback => {
                 if let Some(mut p) = self.player.take() {
@@ -587,25 +573,25 @@ impl Daemon {
     fn delegation(&mut self, id: String, text: String) {
         log::info!("delegation {id}: {text}");
         self.delegations_seen += 1;
-        if is_finish(&text) {
+        if text.trim().eq_ignore_ascii_case("conversation finished") {
             self.finish_pending = true;
             return;
         }
-        self.input(Input::DelegationStarted);
         self.think(Some(id), text);
     }
 
     /// Answers a request with the thinking model in the background (`id`: the delegation).
     fn think(&mut self, id: Option<String>, text: String) {
+        self.input(Input::DelegationStarted);
         let (tx, gen) = (self.tx.clone(), self.gen);
         let Some(t) = self.thinker.clone() else {
             let _ = tx.send(Msg::Thought {
                 gen,
                 id,
-                result: Ok(
+                result: Ok(Answer::Speak(
                     "No thinking backend is connected; say that you cannot do this right now."
                         .into(),
-                ),
+                )),
             });
             return;
         };
@@ -615,26 +601,31 @@ impl Daemon {
             let started = Instant::now();
             let result = t.answer(&text, &recent, &context);
             match &result {
-                Ok(a) => log::info!("thought ({:.1}s): {a}", started.elapsed().as_secs_f32()),
+                Ok(Answer::Speak(a)) => {
+                    log::info!("thought ({:.1}s): {a}", started.elapsed().as_secs_f32())
+                }
+                Ok(Answer::EndSession) => log::info!("end_session tool called"),
                 Err(e) => log::warn!("thinking failed: {e}"),
             }
             let _ = tx.send(Msg::Thought { gen, id, result });
         });
     }
 
-    fn on_thought(&mut self, gen: u64, id: Option<String>, result: Result<String, String>) {
-        if gen != self.gen {
+    fn on_thought(&mut self, gen: u64, id: Option<String>, result: Result<Answer, String>) {
+        if gen != self.gen || self.session.is_none() {
             return;
         }
-        let text = result.unwrap_or_else(|_| {
-            "Tell the user that looking this up failed, so you cannot answer right now.".into()
-        });
+        let text = match result {
+            Ok(Answer::EndSession) => return self.input(Input::Finished),
+            Ok(Answer::Speak(text)) => text,
+            Err(_) => {
+                "Tell the user that looking this up failed, so you cannot answer right now.".into()
+            }
+        };
         if let Some(s) = self.session.as_mut() {
             s.append(&text, Channel::Speak, id.as_deref());
         }
-        if id.is_some() {
-            self.input(Input::DelegationDone);
-        }
+        self.input(Input::DelegationDone);
     }
 
     /// GPT-Live delegates spoken requests but not typed ones: it says "one moment" and does
@@ -683,6 +674,11 @@ impl Daemon {
         let events = self.session.as_mut().map(|s| s.poll()).unwrap_or_default();
         for e in events {
             match e {
+                SessionEvent::EndSession => {
+                    log::info!("end_session delegated by the voice");
+                    // Discard the rest of the batch, including any queued reply audio.
+                    return self.input(Input::Finished);
+                }
                 SessionEvent::Ready => {
                     log::info!("conversation started");
                     self.input(Input::Ready);
@@ -734,7 +730,7 @@ impl Daemon {
                 SessionEvent::Delegation { id, text } => self.delegation(id, text),
                 SessionEvent::Closed(why) => {
                     log::warn!("session closed: {why}");
-                    self.input(Input::Closed(true));
+                    return self.input(Input::Closed(true));
                 }
             }
         }
@@ -754,6 +750,7 @@ impl Daemon {
         // (Not while the user is still talking: a long sentence is not silence.)
         if self.assistant.state == State::Listening
             && self.assistant.delegations() == 0
+            && self.typed.is_none()
             && !playing
             && !self.user_speaking
         {
@@ -871,23 +868,34 @@ fn instructions(cfg: &Config) -> String {
         "You are the voice assistant of a smart speaker at someone's home. Speak {lang} unless the user speaks another language; then use theirs.\n\
          {persona}\
          - This is a spoken conversation: short, warm, natural replies, one or two sentences. No lists, no markdown.\n\
-         - You cannot act on the speaker yourself and you do not know current events. For those you delegate: \
+         {end_session}\
+         - For other speaker actions and current events, delegate: \
          delegation is how you ask your client, which can act and look things up. Say a very short \"one moment\" (in the user's language) and delegate, then say the result as your own words.\n\
          - Never mention delegation, the client, channels or context messages.",
         lang = cfg.language,
-        persona = persona(cfg)
+        persona = persona(cfg),
+        end_session = end_session_rule(),
+    )
+}
+
+fn end_session_rule() -> String {
+    format!(
+        "- You can end this voice session. When the user wants you to stop speaking, stop listening or end the conversation, immediately delegate exactly \"{}\" as the entire message. Stay silent, even if interrupted or addressed rudely. Do not acknowledge, refuse or wait. Keep the session open for requests to control media or timers, quoted commands and questions about this feature.\n",
+        session::END_SESSION
     )
 }
 
 fn developer_brief(place: &str) -> String {
     format!(
         "SPEAKER BRIEF:\n{place}\n\
+         {end_session}\
          - Timers, alarms and reminders: you do NOT set them yourself: delegate.\n\
          - Volume, music (play, pause, next, what is playing), do-not-disturb, lights: you do NOT do them yourself: delegate.\n\
          - Weather, news, prices, schedules, anything that changes over time or that you are not sure of: you do NOT answer from memory: delegate.\n\
          - The time or date in other places, time differences, holidays and days off (yours or another country's or religion's): delegate, the client has exact clocks and calendars.\n\
          - When the user says goodbye or thanks and wants nothing else, say a short goodbye and delegate \"conversation finished\".\n\
-         - Anything else you can answer yourself, answer directly."
+         - Anything else you can answer yourself, answer directly.",
+        end_session = end_session_rule(),
     )
 }
 

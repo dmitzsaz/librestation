@@ -770,6 +770,12 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
                 .filter(|p| p["type"] == "input_text")
                 .filter_map(|p| p["text"].as_str())
                 .collect();
+            if text
+                .trim()
+                .eq_ignore_ascii_case(crate::session::END_SESSION)
+            {
+                return vec![SessionEvent::EndSession];
+            }
             vec![SessionEvent::Delegation {
                 id,
                 text: text.trim().to_string(),
@@ -810,6 +816,33 @@ mod tests {
         let m = append_messages("bg", Channel::Silent, None);
         assert_eq!(m[0]["type"], "session.context.append");
         assert_eq!(m[0]["content"][0]["text"], "bg");
+    }
+
+    #[test]
+    fn only_a_dedicated_delegation_ends_the_session() {
+        let st = AtomicBool::new(true);
+        let parse = |v: Value| parse_event(v.to_string().as_bytes(), &st);
+        let delegate = |text: &str| {
+            parse(json!({
+                "type": "delegation.created", "item": {"id": "d", "content": [
+                    {"type": "input_text", "text": text}
+                ]}
+            }))
+        };
+        assert_eq!(delegate(" end_session "), [SessionEvent::EndSession]);
+        assert!(matches!(
+            delegate("explain end_session").as_slice(),
+            [SessionEvent::Delegation { .. }]
+        ));
+        for role in ["user", "assistant"] {
+            let event = parse(
+                json!({"type": "turn.done", "turn": {"role": role, "transcript": "end_session"}}),
+            );
+            assert!(matches!(
+                event.as_slice(),
+                [SessionEvent::UserTurn(_) | SessionEvent::AssistantTurn(_)]
+            ));
+        }
     }
 
     #[test]
