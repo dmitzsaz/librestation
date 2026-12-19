@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -33,8 +34,54 @@ impl Session {
     }
 }
 
+/// An SSH server of our own for when `target` does not answer. The station's regular Dropbear
+/// can be dead or never started (a stale PID file once left a station with no way in at all);
+/// the BLE tunnel is the last way in, so it must not depend on that one process.
+pub struct Fallback {
+    /// Where the fallback server listens, e.g. `127.0.0.1:2223`.
+    target: String,
+    /// Shell command that runs the server in the foreground.
+    command: String,
+    child: Mutex<Option<Child>>,
+}
+
+impl Fallback {
+    /// Connects to our own server, starting it first when it is not running.
+    fn connect(&self) -> io::Result<TcpStream> {
+        if let Ok(tcp) = TcpStream::connect(&self.target) {
+            return Ok(tcp);
+        }
+        let mut child = self.child.lock().unwrap();
+        if let Some(c) = child.as_mut() {
+            if let Ok(Some(status)) = c.try_wait() {
+                log::warn!("own ssh server exited ({status})");
+                *child = None;
+            }
+        }
+        if child.is_none() {
+            let c = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("exec {}", self.command))
+                .stdin(Stdio::null())
+                .spawn()?;
+            log::warn!("started own ssh server, pid {}: {}", c.id(), self.command);
+            *child = Some(c);
+        }
+        let mut last = io::Error::other("own ssh server did not start");
+        for _ in 0..50 {
+            match TcpStream::connect(&self.target) {
+                Ok(tcp) => return Ok(tcp),
+                Err(e) => last = e,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(last)
+    }
+}
+
 pub struct Hub {
     target: String,
+    fallback: Option<Fallback>,
     cur: Mutex<Option<Session>>,
     next_id: AtomicU64,
 }
@@ -46,11 +93,37 @@ const MAX_VALUE: usize = 512;
 
 impl Hub {
     pub fn new(target: &str) -> Arc<Hub> {
+        Self::with_fallback(target, "", "")
+    }
+
+    /// Like `new`, plus an own SSH server (`command`, listening on `fallback_target`) that is
+    /// started and used whenever `target` refuses the connection. Empty `command`: no fallback.
+    pub fn with_fallback(target: &str, fallback_target: &str, command: &str) -> Arc<Hub> {
+        let fallback = (!command.is_empty()).then(|| Fallback {
+            target: fallback_target.to_string(),
+            command: command.to_string(),
+            child: Mutex::new(None),
+        });
         Arc::new(Hub {
             target: target.to_string(),
+            fallback,
             cur: Mutex::new(None),
             next_id: AtomicU64::new(1),
         })
+    }
+
+    /// The regular SSH server, or our own when that one does not answer.
+    fn connect(&self) -> io::Result<(TcpStream, &str)> {
+        match TcpStream::connect(&self.target) {
+            Ok(tcp) => Ok((tcp, &self.target)),
+            Err(e) => {
+                let Some(fallback) = &self.fallback else {
+                    return Err(e);
+                };
+                log::warn!("{}: {e}; falling back to own ssh server", self.target);
+                Ok((fallback.connect()?, &fallback.target))
+            }
+        }
     }
 
     /// The current session for `device`, or a new one (closing a session of another device, or
@@ -64,10 +137,10 @@ impl Hub {
                 log::info!("session {} ({}) replaced", old.id, old.device);
                 old.close();
             }
-            let tcp = TcpStream::connect(&self.target)?;
+            let (tcp, peer) = self.connect()?;
             let _ = tcp.set_nodelay(true);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            log::info!("session {id}: {device} → {}", self.target);
+            log::info!("session {id}: {device} → {peer}");
             *cur = Some(Session {
                 id,
                 device: device.to_string(),
@@ -286,6 +359,39 @@ mod tests {
         assert_eq!(recv(&mut notify), b"ping");
         hub.write("/dev_A", b"pong").unwrap();
         assert_eq!(recv(&mut notify), b"pong");
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn dead_target_starts_and_uses_own_server() {
+        let dead = format!("127.0.0.1:{}", free_port());
+        let port = free_port();
+        let own = format!("127.0.0.1:{port}");
+        // Stand-in for `dropbear -F -p 127.0.0.1:<port>`: answers one connection with a banner.
+        let command = format!("sh -c \"printf 'SSH-2.0-own\\r\\n' | nc -l 127.0.0.1 {port}\"");
+        let hub = Hub::with_fallback(&dead, &own, &command);
+        let mut notify = File::from(hub.acquire_notify("/dev_A", 185).unwrap());
+        assert_eq!(recv(&mut notify), b"SSH-2.0-own\r\n");
+        // Without a fallback the same dead target is an error, as before.
+        assert!(Hub::new(&dead).acquire_notify("/dev_A", 185).is_err());
+    }
+
+    #[test]
+    fn live_target_never_starts_the_own_server() {
+        let (addr, _closed) = server();
+        let marker = std::env::temp_dir().join(format!("ls-bled-fallback-{}", free_port()));
+        let command = format!("touch {}", marker.display());
+        let hub = Hub::with_fallback(&addr, "127.0.0.1:1", &command);
+        let mut notify = File::from(hub.acquire_notify("/dev_A", 185).unwrap());
+        assert_eq!(recv(&mut notify), b"SSH-2.0-test\r\n");
+        assert!(!marker.exists());
     }
 
     #[test]
