@@ -7,7 +7,7 @@
   },
   "display": { "animations_dir": "/system/vendor/quasar/ledpatterns/screen", "time_format": "24h" },
   "timer": { "state_file": "/data/librestation/var/timers.json" },
-  "dnd": { "schedule": [{ "from": "20:00", "to": "09:00" }] },
+  "dnd": { "schedule": [] },
   "geo": { "enabled": true, "cache_file": "/data/librestation/var/geo.json" },
   "volume": { "state_file": "/data/librestation/var/maind-volume.json" },
   "voice": {
