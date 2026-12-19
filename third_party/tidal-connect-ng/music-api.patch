@@ -5338,3 +5338,172 @@ index 1b04023..97f2071 100644
 +    writeJson(client, {{"command", "duck"}, {"requestId", 5}, {"level", 0.3}});
 +    CHECK(readFrame(client)["resultCode"] == 1002);
 +}
+diff --git a/src/media/stream/Operation.cpp b/src/media/stream/Operation.cpp
+index e398fa1..21a2a81 100644
+--- a/src/media/stream/Operation.cpp
++++ b/src/media/stream/Operation.cpp
+@@ -98,16 +98,7 @@ void Operation::send(const std::string& url, const std::map<std::string, std::st
+     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+     curl_easy_setopt(curl, CURLOPT_USERAGENT, USER_AGENT);
+     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+-    // Same TLS policy as HttpClient (always verify; --web-ca-path if given).
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+-    const std::string ca = util::HttpClient::caPath();
+-    if (!ca.empty())
+-        curl_easy_setopt(curl, CURLOPT_CAPATH, ca.c_str());
+-#ifdef _WIN32
+-    else
+-        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+-#endif
++    util::HttpClient::configureTls(curl);
+
+     const CURLcode rc = curl_easy_perform(curl);
+     Status result = Status::Ok;
+diff --git a/src/net/UnixServer.cpp b/src/net/UnixServer.cpp
+index 2104d1f..279e5d8 100644
+--- a/src/net/UnixServer.cpp
++++ b/src/net/UnixServer.cpp
+@@ -115,9 +115,9 @@ int UnixServer::handle(lws* wsi, int reason, void* user, void* in, std::size_t l
+         std::vector<unsigned char> buf(LWS_PRE + bytes.size());
+         std::copy(bytes.begin(), bytes.end(), buf.begin() + LWS_PRE);
+         const int n = lws_write(wsi, buf.data() + LWS_PRE, bytes.size(), LWS_WRITE_RAW);
+-        conn->outbox.pop_front();
+-        if (n < static_cast<int>(bytes.size()))
++        if (n < 0 || static_cast<std::size_t>(n) < bytes.size())
+             return -1;
++        conn->outbox.pop_front();
+         if (!conn->outbox.empty() || conn->closing)
+             lws_callback_on_writable(wsi);
+         return 0;
+diff --git a/src/net/WebsocketServer.cpp b/src/net/WebsocketServer.cpp
+index a6ceeca..80f7883 100644
+--- a/src/net/WebsocketServer.cpp
++++ b/src/net/WebsocketServer.cpp
+@@ -136,9 +136,9 @@ int WebsocketServer::handle(lws* wsi, int reason, void* user, void* in, std::siz
+         std::vector<unsigned char> buf(LWS_PRE + text.size());
+         std::copy(text.begin(), text.end(), buf.begin() + LWS_PRE);
+         const int n = lws_write(wsi, buf.data() + LWS_PRE, text.size(), LWS_WRITE_TEXT);
+-        conn->outbox.pop_front();
+-        if (n < static_cast<int>(text.size()))
++        if (n < 0 || static_cast<std::size_t>(n) < text.size())
+             return -1;
++        conn->outbox.pop_front();
+         if (!conn->outbox.empty() || conn->closing)
+             lws_callback_on_writable(wsi);
+         return 0;
+diff --git a/src/util/HttpClient.cpp b/src/util/HttpClient.cpp
+index 4515ee5..68163c9 100644
+--- a/src/util/HttpClient.cpp
++++ b/src/util/HttpClient.cpp
+@@ -2,6 +2,7 @@
+
+ #include <algorithm>
+ #include <cctype>
++#include <filesystem>
+ #include <vector>
+
+ #include <curl/curl.h>
+@@ -31,6 +32,7 @@ namespace {
+
+ std::mutex g_caMutex;
+ std::string g_caPath;
++CURLoption g_caOption = CURLOPT_CAINFO;
+
+ std::mutex g_poolMutex;
+ std::vector<std::shared_ptr<HttpClient::Session>> g_keepaliveServers;
+@@ -62,8 +64,10 @@ std::size_t onReceiveBody(char* data, std::size_t size, std::size_t nmemb, void*
+ void HttpClient::globalInit(const std::string& caPath) {
+     curl_global_init(CURL_GLOBAL_ALL);
+     std::lock_guard lock(g_caMutex);
+-    if (!caPath.empty())
+-        g_caPath = caPath;
++    g_caPath = caPath;
++    std::error_code ec;
++    g_caOption = !caPath.empty() && std::filesystem::is_directory(caPath, ec)
++                     ? CURLOPT_CAPATH : CURLOPT_CAINFO;
+     log::get()->info("certification path: {}", g_caPath.empty() ? "<system default>" : g_caPath);
+ }
+
+@@ -79,9 +83,16 @@ void HttpClient::globalCloseAllKeepalive() {
+         s->state = Session::Destroyed;
+ }
+
+-std::string HttpClient::caPath() {
++void HttpClient::configureTls(CURL* curl) {
+     std::lock_guard lock(g_caMutex);
+-    return g_caPath;
++    if (!g_caPath.empty())
++        curl_easy_setopt(curl, g_caOption, g_caPath.c_str());
++#ifdef _WIN32
++    else
++        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
++#endif
++    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
++    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+ }
+
+ HttpClient::HttpClient(bool keepAlive) : keepAlive_(keepAlive) {}
+@@ -161,15 +172,7 @@ void HttpClient::configure(Session& session) {
+     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &onProgressNotify);
+     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &session);
+-    const std::string ca = caPath();
+-    if (!ca.empty())
+-        curl_easy_setopt(curl, CURLOPT_CAPATH, ca.c_str());  // copied by libcurl
+-#ifdef _WIN32
+-    else
+-        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+-#endif
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
++    configureTls(curl);
+     curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(timeout_));
+     if (!userAgent_.empty())
+         curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent_.c_str());
+diff --git a/src/util/HttpClient.hpp b/src/util/HttpClient.hpp
+index ca02502..18f86aa 100644
+--- a/src/util/HttpClient.hpp
++++ b/src/util/HttpClient.hpp
+@@ -5,6 +5,8 @@
+ // Peer and host verification are always on; with an empty --web-ca-path curl's/the OS
+ // default CA store is used.
+
++#include <curl/curl.h>
++
+ #include <atomic>
+ #include <memory>
+ #include <mutex>
+@@ -16,14 +18,12 @@ namespace tcng::util {
+
+ class HttpClient {
+ public:
+-    // curl_global_init(CURL_GLOBAL_ALL); caPath (--web-ca-path) becomes CURLOPT_CAPATH
+-    // for every request when non-empty. Call once before any request.
++    // Call once before any request. Accept a CA bundle or a hashed CA directory.
+     static void globalInit(const std::string& caPath);
+     static void globalDeinit();
+     // Destroys all pooled keep-alive handles.
+     static void globalCloseAllKeepalive();
+-    // The CA path given to globalInit ("" = curl default store).
+-    static std::string caPath();
++    static void configureTls(CURL* curl);
+
+     explicit HttpClient(bool keepAlive);
+     ~HttpClient();
+diff --git a/tests/net_test.cpp b/tests/net_test.cpp
+index 09fb00b..f5567f5 100644
+--- a/tests/net_test.cpp
++++ b/tests/net_test.cpp
+@@ -77,6 +77,11 @@ TEST_CASE("UnixServer exchanges bytes with a client") {
+         std::unique_lock l(m);
+         REQUIRE(cv.wait_for(l, 2s, [&] { return peer != 0 && received == "ping"; }));
+     }
++    // Cross multiple outbox blocks. Popping the last string may release its storage.
++    for (int i = 0; i < 128; ++i) {
++        client.write("ping");
++        REQUIRE(client.readExactly(9, 2s) == "pong:ping");
++    }
+     client.close();
+     {
+         std::unique_lock l(m);

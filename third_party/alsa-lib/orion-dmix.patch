@@ -1,0 +1,123 @@
+diff --git a/include/global.h b/include/global.h
+index dfe9bc2..310e78f 100644
+--- a/include/global.h
++++ b/include/global.h
+@@ -160,3 +160,7 @@ typedef struct timespec snd_htimestamp_t;
+ #endif
+
+ #endif /* __ALSA_GLOBAL_H */
++
++#ifndef __STRING
++#define __STRING(x) #x
++#endif
+diff --git a/src/pcm/pcm_direct.c b/src/pcm/pcm_direct.c
+index 040fc16..cd91a4d 100644
+--- a/src/pcm/pcm_direct.c
++++ b/src/pcm/pcm_direct.c
+@@ -1422,7 +1422,8 @@ int snd_pcm_direct_initialize_slave(snd_pcm_direct_t *dmix, snd_pcm_t *spcm, str
+ 				      spcm->buffer_size, spcm->format);
+ 	}
+ 	
+-	ret = snd_pcm_start(spcm);
++	/* Orion dmix starts its slave with the first playing client. */
++	ret = dmix->type == SND_PCM_TYPE_DMIX ? 0 : snd_pcm_start(spcm);
+ 	if (ret < 0) {
+ 		SNDERR("unable to start PCM stream");
+ 		return ret;
+diff --git a/src/pcm/pcm_direct.h b/src/pcm/pcm_direct.h
+index e7d89e5..87f6f2d 100644
+--- a/src/pcm/pcm_direct.h
++++ b/src/pcm/pcm_direct.h
+@@ -79,6 +79,7 @@ typedef struct {
+ 	char socket_name[256];			/* name of communication socket */
+ 	snd_pcm_type_t type;			/* PCM type (currently only hw) */
+ 	int use_server;
++	unsigned int running_clients; /* Orion dmix shared ABI */
+ 	struct {
+ 		unsigned int format;
+ 		snd_interval_t rate;
+@@ -126,6 +127,10 @@ typedef struct {
+ 		} dshare;
+ 	} u;
+ } snd_pcm_direct_share_t;
++_Static_assert(sizeof(snd_pcm_direct_share_t) == 496, "Orion dmix size");
++_Static_assert(__builtin_offsetof(snd_pcm_direct_share_t, running_clients) == 268, "Orion dmix client counter");
++_Static_assert(__builtin_offsetof(snd_pcm_direct_share_t, hw.format) == 272, "Orion dmix format");
++_Static_assert(__builtin_offsetof(snd_pcm_direct_share_t, s.rate) == 368, "Orion dmix rate");
+
+ typedef struct snd_pcm_direct snd_pcm_direct_t;
+
+diff --git a/src/pcm/pcm_dmix.c b/src/pcm/pcm_dmix.c
+index 7cd3c50..de9ca54 100644
+--- a/src/pcm/pcm_dmix.c
++++ b/src/pcm/pcm_dmix.c
+@@ -386,6 +386,25 @@ static void snd_pcm_dmix_sync_area(snd_pcm_t *pcm)
+ /*
+  *  synchronize hardware pointer (hw_ptr) with ours
+  */
++/* The Orion system mixer shares the active count, protected by the mix lock. */
++static void orion_stop_client(snd_pcm_direct_t *dmix)
++{
++    snd_pcm_t *slave = dmix->spcm;
++    if (dmix->state != SND_PCM_STATE_RUNNING && dmix->state != SND_PCM_STATE_DRAINING)
++        return;
++    dmix_down_sem(dmix);
++    if (dmix->shmptr->running_clients && --dmix->shmptr->running_clients == 0) {
++        snd_pcm_areas_silence(snd_pcm_mmap_areas(slave), 0, slave->channels,
++                              slave->buffer_size, slave->format);
++        memset(dmix->u.dmix.sum_buffer, 0,
++               slave->channels * slave->buffer_size * sizeof(signed int));
++        usleep(6000);
++        snd_pcm_drop(slave);
++        snd_pcm_prepare(slave);
++    }
++    dmix_up_sem(dmix);
++}
++
+ static int snd_pcm_dmix_sync_ptr0(snd_pcm_t *pcm, snd_pcm_uframes_t slave_hw_ptr)
+ {
+ 	snd_pcm_direct_t *dmix = pcm->private_data;
+@@ -410,6 +429,7 @@ static int snd_pcm_dmix_sync_ptr0(snd_pcm_t *pcm, snd_pcm_uframes_t slave_hw_ptr
+ 		dmix->avail_max = avail;
+ 	if (avail >= pcm->stop_threshold) {
+ 		snd_timer_stop(dmix->timer);
++		orion_stop_client(dmix);
+ 		gettimestamp(&dmix->trigger_tstamp, pcm->tstamp_type);
+ 		if (dmix->state == SND_PCM_STATE_RUNNING) {
+ 			dmix->state = SND_PCM_STATE_XRUN;
+@@ -540,11 +560,22 @@ static int snd_pcm_dmix_start_timer(snd_pcm_t *pcm, snd_pcm_direct_t *dmix)
+ {
+ 	int err;
+
+-	snd_pcm_hwsync(dmix->spcm);
+-	snd_pcm_direct_reset_slave_ptr(pcm, dmix, *dmix->spcm->hw.ptr);
+-	err = snd_timer_start(dmix->timer);
+-	if (err < 0)
+-		return err;
++    dmix_down_sem(dmix);
++    if (!dmix->shmptr->running_clients && snd_pcm_state(dmix->spcm) != SND_PCM_STATE_RUNNING) {
++        err = snd_pcm_start(dmix->spcm);
++        if (err < 0) {
++            dmix_up_sem(dmix);
++            return err;
++        }
++    }
++    snd_pcm_hwsync(dmix->spcm);
++    snd_pcm_direct_reset_slave_ptr(pcm, dmix, *dmix->spcm->hw.ptr);
++    err = snd_timer_start(dmix->timer);
++    if (err >= 0 && (dmix->state == STATE_RUN_PENDING || dmix->state == SND_PCM_STATE_PREPARED))
++        ++dmix->shmptr->running_clients;
++    dmix_up_sem(dmix);
++    if (err < 0)
++        return err;
+ 	dmix->state = SND_PCM_STATE_RUNNING;
+ 	return 0;
+ }
+@@ -576,6 +607,7 @@ static int snd_pcm_dmix_drop(snd_pcm_t *pcm)
+ 	snd_pcm_direct_t *dmix = pcm->private_data;
+ 	if (dmix->state == SND_PCM_STATE_OPEN)
+ 		return -EBADFD;
++	orion_stop_client(dmix);
+ 	dmix->state = SND_PCM_STATE_SETUP;
+ 	snd_pcm_direct_timer_stop(dmix);
+ 	return 0;
