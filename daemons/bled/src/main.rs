@@ -9,7 +9,10 @@
 //! is the only Bluetooth transport available. The same GATT application is meant to host Wi-Fi
 //! provisioning later.
 //!
-//! Usage: `ls-bled [--target 127.0.0.1:2222] [--adapter hci0] [--name LS-Orion]`.
+//! Usage: `ls-bled [--target 127.0.0.1:2222] [--adapter hci0] [--name LS-Orion]
+//! [--fallback-target 127.0.0.1:2223 --fallback-cmd '<ssh server in the foreground>']`.
+//! With `--fallback-cmd`, a session whose `--target` refuses the connection starts that command
+//! (once) and goes to `--fallback-target` instead: BLE access survives a dead regular sshd.
 //! Re-registers by itself when `bluetoothd` restarts.
 
 mod relay;
@@ -235,7 +238,10 @@ fn run(args: &[String]) -> zbus::Result<()> {
     let target = arg(args, "--target", "127.0.0.1:2222");
     let adapter = arg(args, "--adapter", "hci0");
     let name = arg(args, "--name", "LS-Orion");
-    let hub = Hub::new(&target);
+    // Own SSH server for when `--target` is down (see `relay::Fallback`).
+    let fallback_target = arg(args, "--fallback-target", "127.0.0.1:2223");
+    let fallback_cmd = arg(args, "--fallback-cmd", "");
+    let hub = Hub::with_fallback(&target, &fallback_target, &fallback_cmd);
 
     let conn = Connection::system()?;
     let srv = conn.object_server();
