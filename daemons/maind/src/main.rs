@@ -505,7 +505,9 @@ impl Maind {
                     style: music::Style,
                 }
                 let p: P = params(p)?;
-                self.music.set_style(p.style);
+                self.music.set_style(p.style).map_err(|e| {
+                    RpcError::new(RpcError::INTERNAL, format!("save music ring mode: {e}"))
+                })?;
                 Ok(json!(self.music.status()))
             }
             "ring.get" => Ok(json!({
@@ -1140,6 +1142,7 @@ fn run(cfg: Config) -> Result<(), String> {
         music: music::Music::new(
             cfg.display.animations_dir.as_deref(),
             cfg.display.music_ring,
+            cfg.display.music_ring_state_file.as_deref(),
         ),
         ambilightd,
         mic_muted: false,

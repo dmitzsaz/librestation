@@ -1616,6 +1616,7 @@ dependencies = [
  "ls-vqe",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

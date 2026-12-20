@@ -44,4 +44,6 @@ The pairing code is a base64 SHA-256 certificate fingerprint, a dot and a base64
 
 `ring.music` accepts a `style` of `auto`, `ball`, `blink`, `disco`, `polar` or `off`. The bridge acknowledges success with `{"ok":true}`. Read the mode and effective preset from the `ring_music` snapshot, for example `{"style":"auto","effect":"ball","playing":true}`. The bridge reads `ring.music.get` on connect and forwards `ring.music.changed` updates when any of these fields changes. The `playing` flag describes playback even when DND suppresses the LEDs.
 
-Entering `auto` starts with `ball`. Forward track changes cycle through `ball → blink → disco → polar → ball`, and previous goes in reverse. Pause, resume and reselecting `auto` preserve the effect. Fixed effects still react to audio. The `off` style disables only the ring's music visuals. The startup mode comes from `display.music_ring`.
+Entering `auto` starts with `ball`. Forward track changes cycle through `ball → blink → disco → polar → ball`, and previous goes in reverse. Pause, resume and reselecting `auto` preserve the effect. Fixed effects still react to audio. The `off` style disables only the ring's music visuals.
+
+On the station, `maind` saves the chosen style in `display.music_ring_state_file` before acknowledging the command. A restart restores that style, with `auto` starting at `ball`. If the file is absent or unreadable, `display.music_ring` supplies the default. Omitting the state file setting keeps changes in memory only.

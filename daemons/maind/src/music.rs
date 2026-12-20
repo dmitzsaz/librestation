@@ -6,6 +6,7 @@ use ls_hal::frame::{Rgb, RingFrame, ScreenFrame, RING_LEDS};
 use ls_hal::ledclip::{RingClip, ScreenClip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,30 @@ pub enum Style {
 }
 
 const STYLES: [Style; 4] = [Style::Ball, Style::Blink, Style::Disco, Style::Polar];
+
+// Only the selected mode survives a restart. Playback and the effect in auto are transient.
+#[derive(Deserialize, Serialize)]
+struct Preference {
+    style: Style,
+}
+
+fn saved_style(path: &str) -> Option<Style> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            log::warn!("music ring state {path}: {e}");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<Preference>(&data) {
+        Ok(p) => Some(p.style),
+        Err(e) => {
+            log::warn!("music ring state {path}: {e}");
+            None
+        }
+    }
+}
 
 /// Publish mode and effective preset independently of the 50 Hz LED frames.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -77,13 +102,14 @@ pub struct Music {
     cue: Option<(Action, Instant)>,
     pub playing: bool,
     pub style: Style,
+    state_file: Option<String>,
     index: usize,
     palettes: [Palette; 4],
     motion: Motion,
 }
 
 impl Music {
-    pub fn new(screen_dir: Option<&str>, style: Style) -> Self {
+    pub fn new(screen_dir: Option<&str>, default: Style, state_file: Option<&str>) -> Self {
         let dir = screen_dir.map(Path::new);
         let clips = [
             Action::Pause,
@@ -111,19 +137,25 @@ impl Music {
             clips,
             cue: None,
             playing: false,
-            style,
+            style: state_file.and_then(saved_style).unwrap_or(default),
+            state_file: state_file.map(str::to_owned),
             index: 0,
             palettes,
             motion: Motion::default(),
         }
     }
 
-    pub fn set_style(&mut self, style: Style) {
+    pub fn set_style(&mut self, style: Style) -> io::Result<()> {
+        // Acknowledge only after the choice is durable, even when selecting the default.
+        if let Some(path) = &self.state_file {
+            ls_ipc::write_atomic(path, &serde_json::to_vec(&Preference { style })?)?;
+        }
         if self.style != style {
             self.style = style;
             self.index = 0;
             self.motion = Motion::default();
         }
+        Ok(())
     }
 
     pub fn status(&self) -> Status {
@@ -331,10 +363,41 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn restore_only_the_selected_mode_and_fall_back_on_bad_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("music.json");
+        let start = |default| Music::new(None, default, Some(path.to_str().unwrap()));
+        let mut m = start(Style::Disco);
+        assert_eq!(m.style, Style::Disco);
+        m.set_style(Style::Disco).unwrap();
+        assert_eq!(start(Style::Auto).style, Style::Disco);
+        m.set_style(Style::Off).unwrap();
+        assert_eq!(start(Style::Auto).style, Style::Off);
+        m.set_style(Style::Auto).unwrap();
+        m.update(
+            Instant::now(),
+            Update {
+                playing: true,
+                action: Some(Action::Next),
+            },
+        );
+        assert_eq!(m.effect(), Style::Blink);
+        let restored = start(Style::Off);
+        assert_eq!(restored.style, Style::Auto);
+        assert_eq!(restored.effect(), Style::Ball);
+        assert!(!restored.playing);
+        std::fs::write(&path, br#"{"style":"invalid"}"#).unwrap();
+        assert_eq!(start(Style::Polar).style, Style::Polar);
+        dir.close().unwrap();
+        assert!(m.set_style(Style::Off).is_err());
+        assert_eq!(m.style, Style::Auto);
+    }
+
+    #[test]
     fn auto_cycles_both_ways_and_restarts_only_when_entering_auto() {
         use Action::*;
         use Style::*;
-        let mut m = Music::new(None, Auto);
+        let mut m = Music::new(None, Auto, None);
         let step = |m: &mut Music, action| {
             m.update(
                 Instant::now(),
@@ -350,18 +413,18 @@ mod tests {
             assert_eq!(step(&mut m, Next), expected);
             assert_eq!(step(&mut m, Pause), expected);
             assert_eq!(step(&mut m, Resume), expected);
-            m.set_style(Auto);
+            m.set_style(Auto).unwrap();
             assert_eq!(m.effect(), expected);
         }
         for expected in [Polar, Disco, Blink, Ball, Polar] {
             assert_eq!(step(&mut m, Previous), expected);
         }
         for style in [Ball, Blink, Disco, Polar, Off] {
-            m.set_style(style);
+            m.set_style(style).unwrap();
             assert_eq!(step(&mut m, Previous), style);
             assert_eq!(step(&mut m, Next), style);
         }
-        m.set_style(Auto);
+        m.set_style(Auto).unwrap();
         assert_eq!(
             serde_json::to_value(m.status()).unwrap(),
             json!({"style":"auto","effect":"ball","playing":true})
@@ -371,7 +434,7 @@ mod tests {
     #[test]
     fn one_shots_are_independent_and_do_not_restart_on_sync() {
         let t = Instant::now();
-        let mut m = Music::new(None, Style::Auto);
+        let mut m = Music::new(None, Style::Auto, None);
         let mut frame = ScreenFrame::default();
         frame.px[2] = 128;
         let ring = RingFrame::fill([1, 2, 3]);
@@ -419,7 +482,7 @@ mod tests {
     fn all_effects_react_and_go_dark_without_live_music() {
         let t = Instant::now();
         for style in STYLES {
-            let mut m = Music::new(None, style);
+            let mut m = Music::new(None, style, None);
             let audio = Some((t, [0.2; BANDS]));
             assert_eq!(m.render(t, audio).1, RingFrame::default());
             m.update(

@@ -14,6 +14,9 @@ serde_json.workspace = true
 libc.workspace = true
 log.workspace = true
 
+[dev-dependencies]
+tempfile = "3"
+
 # The stock platform daemon's process is also called `maind` (`killall -9 maind` in
 # /system/vendor/quasar/q and the OTA script). A distinct name keeps both killable separately.
 [[bin]]

@@ -249,8 +249,10 @@ pub struct DisplayCfg {
     /// Stock clips (`volume.led`, `sound_mute.led`, `mute.led`, `unmute.led`), e.g.
     /// `/system/vendor/quasar/ledpatterns/screen`; `None` = built-in overlays.
     pub animations_dir: Option<String>,
-    /// Music visualization on the top ring. Auto cycles on track changes.
+    /// Music visualization when no preference has been saved. Auto cycles on track changes.
     pub music_ring: crate::music::Style,
+    /// Persist explicit ring.music choices across restarts. None keeps them in memory only.
+    pub music_ring_state_file: Option<String>,
     /// Longest lease an application may take without renewing.
     pub max_lease_ms: u64,
     /// Gamma applied to screen pixels on output (stock `leds.screen.colorCorrection.gamma`).
@@ -269,6 +271,7 @@ impl Default for DisplayCfg {
             tz: None,
             animations_dir: None,
             music_ring: Default::default(),
+            music_ring_state_file: None,
             max_lease_ms: 60_000,
             gamma: 2.2,
             clock_fade: true,
