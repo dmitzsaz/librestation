@@ -335,7 +335,7 @@ pub struct VoiceCfg {
     pub gain: f32,
     pub history_seconds: u32,
     /// The engine gets `round(volume% * speaker_level_max / 100)` as its speaker level. Stock
-    /// passes the integer platform level (default 5); its maximum is unverified (10 assumed).
+    /// Orion passes 500 at 50% volume.
     pub speaker_level_max: i32,
 }
 
@@ -349,7 +349,7 @@ impl Default for VoiceCfg {
             output: OutputKind::Omni,
             gain: 1.0,
             history_seconds: 10,
-            speaker_level_max: 10,
+            speaker_level_max: 1000,
         }
     }
 }

@@ -2,8 +2,9 @@
 
 use ls_hal::alsa::{Direction, Pcm};
 use ls_hal::wav::{self, SampleFormat, WavSpec};
+use ls_ipc::voice::Block;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -15,19 +16,22 @@ use std::time::Duration;
 /// thread, so a busy main loop never delays or drops it) and optional debug recordings.
 #[derive(Clone, Default)]
 pub struct Tap {
-    pub wake: Option<SyncSender<Vec<i16>>>,
+    pub wake: Option<SyncSender<(u64, Block)>>,
+    pub dual: bool,
     pub debug: Option<crate::debug::Debug>,
     /// Blocks the wake-word thread could not take (it fell behind).
     pub wake_dropped: Arc<AtomicU64>,
 }
 
 impl Tap {
-    fn feed(&self, pcm: &[i16]) {
+    fn feed(&self, block: &Block) {
         if let Some(d) = &self.debug {
-            d.write(crate::debug::Stream::Mic, pcm);
+            d.write(crate::debug::Stream::Mic, &block.omni);
         }
         if let Some(w) = &self.wake {
-            if w.try_send(pcm.to_vec()).is_err() {
+            if w.try_send((self.wake_dropped.load(Ordering::Relaxed), block.clone()))
+                .is_err()
+            {
                 self.wake_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -36,16 +40,20 @@ impl Tap {
     /// The stream has a hole (overrun, reconnect): the detector must not join the two sides.
     fn gap(&self) {
         if let Some(w) = &self.wake {
-            let _ = w.try_send(Vec::new());
+            if w.try_send((self.wake_dropped.load(Ordering::Relaxed), Block::default()))
+                .is_err()
+            {
+                self.wake_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
 
-/// Connects to maind's voice socket and forwards 20 ms blocks (16 kHz); reconnects forever.
+/// Connects to maind's voice socket and forwards 16 kHz blocks; reconnects forever.
 pub fn spawn_voice_reader<T: Send + 'static>(
     path: PathBuf,
     tx: Sender<T>,
-    wrap: fn(Vec<i16>) -> T,
+    wrap: fn(Block) -> T,
     connected: fn(bool) -> T,
     tap: Tap,
 ) {
@@ -54,30 +62,37 @@ pub fn spawn_voice_reader<T: Send + 'static>(
         .spawn(move || loop {
             match UnixStream::connect(&path) {
                 Ok(mut s) => {
-                    if s.write_all(b"{\"history_ms\": 0}\n").is_err() {
-                        continue;
-                    }
+                    let request = if tap.dual {
+                        "{\"history_ms\":0,\"vqe\":1}\n"
+                    } else {
+                        "{\"history_ms\":0}\n"
+                    };
+                    let sent = s.write_all(request.as_bytes());
                     let mut r = BufReader::new(s);
                     let mut hdr = String::new();
-                    if r.read_line(&mut hdr).is_err() {
+                    let header = sent
+                        .and_then(|_| r.read_line(&mut hdr))
+                        .ok()
+                        .and_then(|_| serde_json::from_str::<serde_json::Value>(&hdr).ok())
+                        .unwrap_or_default();
+                    let framed = header["format"] == "vqe1" && tap.dual;
+                    if header["rate"] != 16000
+                        || (!framed && (header["format"] != "s16le" || header["channels"] != 1))
+                    {
+                        log::warn!("invalid voice stream header");
+                        std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
                     log::info!("voice stream: {}", hdr.trim());
                     tap.gap();
                     let _ = tx.send(connected(true));
-                    let mut buf = vec![0u8; 640]; // 20 ms @ 16 kHz
-                    while r.read_exact(&mut buf).is_ok() {
-                        let pcm: Vec<i16> = buf
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                            .collect();
-                        tap.feed(&pcm);
-                        if tx.send(wrap(pcm)).is_err() {
+                    while let Ok(block) = Block::read(&mut r, framed) {
+                        tap.feed(&block);
+                        if tx.send(wrap(block)).is_err() {
                             return;
                         }
                     }
+                    tap.gap();
                     let _ = tx.send(connected(false));
                     log::warn!("voice stream closed");
                 }
@@ -96,7 +111,7 @@ pub fn spawn_alsa_reader<T: Send + 'static>(
     rate: u32,
     channel: Option<usize>,
     tx: Sender<T>,
-    wrap: fn(Vec<i16>) -> T,
+    wrap: fn(Block) -> T,
     connected: fn(bool) -> T,
     tap: Tap,
 ) {
@@ -128,6 +143,7 @@ pub fn spawn_alsa_reader<T: Send + 'static>(
                                         .collect(),
                                     None => buf[..n].to_vec(),
                                 };
+                                let mono = Block::mono(mono);
                                 tap.feed(&mono);
                                 if tx.send(wrap(mono)).is_err() {
                                     return;
@@ -146,6 +162,33 @@ pub fn spawn_alsa_reader<T: Send + 'static>(
             std::thread::sleep(Duration::from_secs(2));
         })
         .expect("spawn mic reader");
+}
+
+/// The network gets one mono signal. Use the extra cancellation while
+/// the speaker references are live, with a 10 ms transition. Keep the
+/// original unamplified planes for the two wake detectors.
+#[derive(Default)]
+pub struct SpeechInput {
+    mix: f32,
+}
+
+impl SpeechInput {
+    pub fn select(&mut self, mut block: Block) -> Vec<i16> {
+        if block.bnr.len() != block.omni.len() {
+            self.mix = 0.;
+            return block.omni;
+        }
+        let step = if block.playback {
+            1. / 160.
+        } else {
+            -1. / 160.
+        };
+        for (x, y) in block.omni.iter_mut().zip(block.bnr) {
+            self.mix = (self.mix + step).clamp(0., 1.);
+            *x = (*x as f32 + (y as f32 - *x as f32) * self.mix).round() as i16;
+        }
+        block.omni
+    }
 }
 
 /// 48 kHz → 16 kHz for the wake word: windowed-sinc low-pass (cut-off 7 kHz), every third
@@ -555,6 +598,21 @@ fn next_file(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_uses_bnr_only_during_playback_and_falls_back_to_mono() {
+        let mut input = SpeechInput::default();
+        let mut b = Block {
+            playback: true,
+            bnr: vec![100; 512],
+            ..Block::mono(vec![900; 512])
+        };
+        let switched = input.select(b.clone());
+        assert!(switched[0] > 890 && switched[511] == 100);
+        b.playback = false;
+        assert_eq!(input.select(b)[511], 900);
+        assert_eq!(input.select(Block::mono(vec![450; 320])), vec![450; 320]);
+    }
 
     #[test]
     fn gain_boosts_quiet_and_never_clips() {

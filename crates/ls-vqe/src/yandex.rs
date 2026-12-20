@@ -28,7 +28,7 @@
 //! The sequence mirrors stock: the `orion` preset is built into the library (its name is
 //! assembled by instructions, so `strings` does not show it); CPU path; 6 mic + 7 reference
 //! channels; 3072 input frames @ 96 kHz → 512 output samples @ 16 kHz; outputs `vqe_0` = type 6,
-//! `vqe_bnr` = 8, `vqe_gain` = 9 (×50 applied inside the library). Verified statically only.
+//! `vqe_bnr` = 8, `vqe_gain` = 9 (×50 applied inside the library). See the Orion voice tests.
 
 use crate::{EngineInfo, OutputKind, VoiceEngine};
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
@@ -71,6 +71,8 @@ struct Api {
     free: unsafe extern "C" fn(P),
     process: unsafe extern "C" fn(P, *const f32, usize, *const f32, usize) -> P,
     output: unsafe extern "C" fn(P, c_int, usize, *mut *const f32, *mut usize) -> P,
+    omni_index: Option<unsafe extern "C" fn(P, *mut c_int) -> P>,
+    health: Option<unsafe extern "C" fn(P, *mut *const f32, *mut usize) -> P>,
     set_asr_mode: Option<unsafe extern "C" fn(P, c_int) -> P>,
     set_comm_mode: Option<unsafe extern "C" fn(P, c_int) -> P>,
     set_speaker_volume: Option<unsafe extern "C" fn(P, c_int) -> P>,
@@ -124,6 +126,8 @@ fn api() -> Result<Api, String> {
             free: req!("YandexVqeC_Free"),
             process: req!("YandexVqeC_Process"),
             output: req!("YandexVqeC_GetOutputChannelData"),
+            omni_index: opt!("YandexVqeC_GetOmniMicIndex"),
+            health: opt!("YandexVqeC_GetMicHealthConfidences"),
             set_asr_mode: opt!("YandexVqeC_SetASRMode"),
             set_comm_mode: opt!("YandexVqeC_SetCommunicationMode"),
             set_speaker_volume: opt!("YandexVqeC_SetSpeakerVolume"),
@@ -285,7 +289,7 @@ impl YandexVqe {
         for (name, f, v) in [
             ("SetASRMode", api.set_asr_mode, 1),
             ("SetCommunicationMode", api.set_comm_mode, 0),
-            ("SetSpeakerVolume", api.set_speaker_volume, 5),
+            ("SetSpeakerVolume", api.set_speaker_volume, 500),
         ] {
             if let Some(f) = f {
                 // SAFETY: valid instance; integer argument.
@@ -343,6 +347,29 @@ impl VoiceEngine for YandexVqe {
         }
         // SAFETY: the library owns `n` floats valid until the next Process (needs &mut self).
         unsafe { std::slice::from_raw_parts(d, n) }
+    }
+
+    fn mic_health(&self) -> Option<(usize, Vec<f32>)> {
+        if !self.processed {
+            return None;
+        }
+        let mut index = -1;
+        let mut data = ptr::null();
+        let mut n = 0;
+        // SAFETY: live VQE instance, local out-pointers. The returned array
+        // belongs to the engine and is copied before the next Process.
+        unsafe {
+            self.api
+                .check((self.api.omni_index?)(self.vqe, &mut index))
+                .ok()?;
+            self.api
+                .check((self.api.health?)(self.vqe, &mut data, &mut n))
+                .ok()?;
+            if data.is_null() || n != self.info.mics || index as usize >= n {
+                return None;
+            }
+            Some((index as usize, std::slice::from_raw_parts(data, n).to_vec()))
+        }
     }
 
     fn set_speaker_volume(&mut self, level: i32) {

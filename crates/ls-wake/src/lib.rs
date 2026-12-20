@@ -4,6 +4,7 @@
 //! `<name>.tflite` plus its v2 manifest `<name>.json` (`probability_cutoff`,
 //! `sliding_window_size`), as published for ESPHome / pymicro-wakeword.
 
+pub mod dual;
 mod frontend;
 mod tflite;
 
@@ -97,6 +98,7 @@ impl MicroWakeWord {
         self.features.clear();
         self.probs.clear();
         self.quiet = 0;
+        self.peak = 0.0;
         Ok(())
     }
 

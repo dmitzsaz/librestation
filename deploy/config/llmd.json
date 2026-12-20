@@ -11,9 +11,13 @@
   "think_effort": "low",
   "preroll_ms": 800,
   "mic_gain_db": 30,
+  "dual_vqe": true,
+  "reply": { "enabled": true, "whisper": true, "base_db": 4, "max_db": 11 },
   "focus_mode": "duck",
   "wake_word": {
     "models": ["/data/librestation/wakeword/moysha.json"],
+    "playback_cutoff": 0.95,
+    "paired_cutoff": 0.93,
     "refractory_ms": 2000
   },
   "earcon": "/data/librestation/sounds/spotter_start.wav"

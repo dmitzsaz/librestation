@@ -1148,7 +1148,7 @@ fn run(cfg: Config) -> Result<(), String> {
     }
 
     // Voice.
-    let speaker_level = Arc::new(AtomicI32::new(5));
+    let speaker_level = Arc::new(AtomicI32::new(cfg.voice.speaker_level_max / 2));
     let (voice_hub, voice_status) = if cfg.voice.enabled {
         let rate = match &cfg.voice.engine {
             ls_vqe::EngineConfig::Sim { output_rate, .. } => *output_rate,
@@ -1156,8 +1156,12 @@ fn run(cfg: Config) -> Result<(), String> {
         };
         let hub = Arc::new(Mutex::new(voice::Hub::new(rate, cfg.voice.history_seconds)));
         hub.lock().unwrap().set_muted(mic_muted); // before capture starts or anyone connects
-        voice::serve(&socket_path(services::VOICE), hub.clone())
-            .map_err(|e| format!("voice socket: {e}"))?;
+        voice::serve(
+            &socket_path(services::VOICE),
+            hub.clone(),
+            cfg.voice.output == ls_vqe::OutputKind::Omni && cfg.voice.gain == 1.0 && rate == 16000,
+        )
+        .map_err(|e| format!("voice socket: {e}"))?;
         let st = voice::start(
             cfg.voice.clone(),
             hub.clone(),

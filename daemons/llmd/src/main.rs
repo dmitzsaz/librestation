@@ -30,8 +30,10 @@ mod gptlive;
 mod hass;
 mod mcp;
 mod net;
+mod reply;
 mod search;
 mod session;
+mod wake;
 // Direct tidal-connect-ng controller for local (Mac/laptop) runs without mediad: only with
 // `--features tcng-direct`; tcng.rs is local and not in git.
 #[cfg(feature = "tcng-direct")]
@@ -44,7 +46,7 @@ mod timer;
 mod tools;
 mod xsearch;
 
-use assistant::{Assistant, Cmd, Input, State};
+use assistant::{Assistant, Cmd, Input, State, Timeout};
 use audio::{Player, Sink};
 use ls_hal::{HwMode, OutputPolicy};
 use ls_ipc::{services, socket_path, Link, LinkEvent, RpcError, Server, ServerMsg};
@@ -86,6 +88,9 @@ struct Config {
     /// output is quiet (speech around -60 dBFS), too quiet for GPT-Live to hear reliably.
     /// The wake word is not affected (it reads the microphone before this).
     mic_gain_db: f32,
+    /// Opt in to maind's two synchronized VQE outputs on Orion.
+    dual_vqe: bool,
+    reply: reply::Config,
     /// Quiet this long after the last answer ends the conversation.
     idle_close_ms: u32,
     /// Hard limit per conversation (voice minutes are metered).
@@ -153,6 +158,10 @@ struct WakeCfg {
     models: Vec<String>,
     /// Overrides the manifests' `probability_cutoff` (higher = fewer false wakes).
     cutoff: Option<f32>,
+    /// Optional BNR threshold for a corroborated two-channel hit during music.
+    playback_cutoff: Option<f32>,
+    /// Optional threshold for closely matching peaks in both VQE outputs.
+    paired_cutoff: Option<f32>,
     /// Ignore further detections for this long.
     refractory_ms: u64,
 }
@@ -162,6 +171,8 @@ impl Default for WakeCfg {
         WakeCfg {
             models: vec!["wakeword/irina.json".into()],
             cutoff: None,
+            playback_cutoff: None,
+            paired_cutoff: None,
             refractory_ms: 2000,
         }
     }
@@ -181,6 +192,8 @@ impl Default for Config {
             tcng_socket: None,
             preroll_ms: 300,
             mic_gain_db: 0.0,
+            dual_vqe: false,
+            reply: reply::Config::default(),
             idle_close_ms: 3000,
             max_call_s: 600,
             answer_timeout_ms: 20_000,
@@ -228,7 +241,7 @@ enum Msg {
     Api(ServerMsg),
     Maind(LinkEvent),
     Mediad(LinkEvent),
-    Voice(Vec<i16>),
+    Voice(ls_ipc::voice::Block),
     VoiceUp(bool),
     /// A delegation (`id`) or a typed request (`None`) answered, for session `gen`.
     Thought {
@@ -287,13 +300,12 @@ struct Daemon {
     /// Direct tidal-connect-ng controller (`tcng_socket`), used instead of mediad.
     tcng: Option<tcng::Tcng>,
     preroll: VecDeque<i16>,
+    reply: reply::Reply,
+    wake: wake::Monitor,
+    speech_input: audio::SpeechInput,
     history: VecDeque<Turn>,
     place: Place,
     call_started: Option<Instant>,
-    quiet_since: Option<Instant>,
-    /// The server heard the user start a turn that has not ended yet.
-    user_speaking: bool,
-    thinking_since: Option<Instant>,
     /// The voice reported the conversation finished: close once it stops talking.
     finish_pending: bool,
     /// Playback timeline: when everything queued so far will have been played, and when the
@@ -404,7 +416,25 @@ impl Daemon {
         }
     }
 
+    fn clear_audio(&mut self) {
+        self.preroll.clear();
+        self.speech_input = audio::SpeechInput::default();
+        self.reply.clear();
+    }
+
+    fn volume(&mut self, v: &Value) {
+        let level = if v["muted"] == true {
+            Some(0)
+        } else {
+            v["level"].as_u64().map(|n| n.min(100) as u8)
+        };
+        self.reply.volume(level);
+    }
+
     fn input(&mut self, i: Input) {
+        if i == Input::MicMuted(true) {
+            self.clear_audio();
+        }
         if self.announcement.is_some()
             && self.assistant.state != State::Idle
             && i == Input::Activate
@@ -416,6 +446,12 @@ impl Daemon {
         let cmds = self.assistant.input(i.clone());
         if self.assistant.state != before {
             log::info!("{before:?} -> {:?} ({i:?})", self.assistant.state);
+            if self.announcement.is_none()
+                && (self.assistant.state == State::Connecting
+                    || (self.assistant.state == State::Listening && before != State::Connecting))
+            {
+                self.reply.listen();
+            }
             // The answer is over: music asked for in it starts now, not when the talk closes.
             if let Some(t) = &self.tcng {
                 if matches!(before, State::Speaking | State::Thinking)
@@ -426,8 +462,6 @@ impl Daemon {
             }
             self.api
                 .emit("assistant.state", json!({ "state": self.assistant.state }));
-            self.quiet_since = None;
-            self.thinking_since = (self.assistant.state == State::Thinking).then(Instant::now);
         }
         for c in cmds {
             self.exec(c);
@@ -605,7 +639,6 @@ impl Daemon {
                 self.handled_ids.clear();
                 self.history.clear();
                 self.call_started = Some(Instant::now());
-                self.user_speaking = false;
                 self.suppress_answer = false;
                 self.finish_pending = false;
             }
@@ -616,7 +649,30 @@ impl Daemon {
         }
     }
 
-    fn on_voice(&mut self, mut pcm: Vec<i16>) {
+    fn whisper_hint(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.append("The user appears to be whispering. Whisper the reply to this request softly, including any tool result. Resume a normal voice for normally voiced speech.", Channel::Silent, None);
+        }
+    }
+
+    fn on_voice(&mut self, block: ls_ipc::voice::Block) {
+        if block.muted {
+            self.clear_audio();
+            return;
+        }
+        if self.session.is_some()
+            && self.announcement.is_none()
+            && matches!(self.assistant.state, State::Connecting | State::Listening)
+        {
+            let playback = block.playback || self.voice_out_recent(Instant::now());
+            if self
+                .reply
+                .feed(&block.omni, playback, self.assistant.user_speaking())
+            {
+                self.whisper_hint();
+            }
+        }
+        let mut pcm = self.speech_input.select(block);
         audio::apply_gain(&mut pcm, self.cfg.mic_gain_db);
         let max = (self.cfg.preroll_ms as usize) * self.mic_rate as usize / 1000;
         self.preroll.extend(&pcm);
@@ -630,12 +686,17 @@ impl Daemon {
                 && self.loud_until.is_some_and(|t| {
                     now < t + PLAYBACK_SLACK + Duration::from_millis(self.cfg.echo_tail_ms as u64)
                 });
-        let out = if gate { vec![0; pcm.len()] } else { pcm };
+        let quiet = !gate
+            && !self.voice_out_recent(now)
+            && self.assistant.quiet_mic(now, &pcm, self.mic_rate);
+        if gate || quiet {
+            pcm.fill(0);
+        }
         if let Some(s) = self.session.as_mut() {
             if let Some(d) = &self.debug {
-                d.write(debug::Stream::ToGpt, &out);
+                d.write(debug::Stream::ToGpt, &pcm);
             }
-            s.send_audio(&out);
+            s.send_audio(&pcm);
         }
     }
 
@@ -839,12 +900,11 @@ impl Daemon {
                         }
                     }
                 }
-                SessionEvent::UserSpeaking => {
-                    self.user_speaking = true;
-                    self.input(Input::UserSpeaking);
-                }
+                SessionEvent::UserSpeaking => self.input(Input::UserSpeaking),
                 SessionEvent::UserTurn(t) => {
-                    self.user_speaking = false;
+                    if self.announcement.is_none() && self.reply.decide() {
+                        self.whisper_hint();
+                    }
                     self.remember(true, t);
                     self.input(Input::UserTurn);
                 }
@@ -860,7 +920,7 @@ impl Daemon {
                     }
                 }
                 SessionEvent::Audio(_) if self.suppress_answer => {}
-                SessionEvent::Audio(pcm) => {
+                SessionEvent::Audio(mut pcm) => {
                     if self.player.is_none() {
                         let rate = self
                             .session
@@ -872,13 +932,18 @@ impl Daemon {
                             Err(e) => log::error!("playback: {e}"),
                         }
                     }
-                    let loud = rms(&pcm) > VOICE_OUT_RMS;
+                    let level = rms(&pcm);
+                    let loud = level > VOICE_OUT_RMS;
                     let rate = self
                         .session
                         .as_ref()
                         .map(|s| s.output_rate())
                         .unwrap_or(48000);
+                    // Use the original level for turn timing, even on quiet replies.
                     self.played(&pcm, rate, loud);
+                    if self.announcement.is_none() {
+                        self.reply.process(&mut pcm, rate, level);
+                    }
                     if let Some(p) = &self.player {
                         p.enqueue(pcm);
                     }
@@ -906,28 +971,20 @@ impl Daemon {
             log::info!("conversation finished by the voice");
             self.input(Input::Finished);
         }
-        // Quiet after the last answer: end the conversation.
-        // (Not while the user is still talking: a long sentence is not silence.)
-        if self.assistant.state == State::Listening
-            && self.assistant.delegations() == 0
-            && self.typed.is_none()
-            && !playing
-            && !self.user_speaking
-        {
-            let q = *self.quiet_since.get_or_insert(now);
-            if now.duration_since(q) > Duration::from_millis(self.cfg.idle_close_ms as u64) {
-                log::info!("conversation idle, closing");
-                self.input(Input::IdleTimeout);
+        if let Some(reason) = self.assistant.timeout(
+            now,
+            playing,
+            self.typed.is_some(),
+            Duration::from_millis(self.cfg.idle_close_ms as u64),
+            Duration::from_millis(self.cfg.answer_timeout_ms as u64),
+        ) {
+            match reason {
+                Timeout::Idle => log::info!("conversation idle, closing"),
+                Timeout::Answer => log::warn!("no answer in time ({:?})", self.assistant.state),
+                Timeout::UserSilence | Timeout::UserTurnLimit => {
+                    log::warn!("unfinished user turn, closing ({reason:?})")
+                }
             }
-        } else {
-            self.quiet_since = None;
-        }
-        if self.thinking_since.is_some_and(|t| {
-            now.duration_since(t) > Duration::from_millis(self.cfg.answer_timeout_ms as u64)
-        }) && self.assistant.delegations() == 0
-        {
-            log::warn!("no answer in time");
-            self.thinking_since = None;
             self.input(Input::IdleTimeout);
         }
         self.typed_fallback(now);
@@ -1032,7 +1089,7 @@ const AMBIENT_RULE: &str = "- Delegate requests about music animations on the sp
 fn instructions(cfg: &Config) -> String {
     format!(
         "You are the voice assistant of a smart speaker at someone's home. Speak {lang} unless the user speaks another language; then use theirs.\n\
-         {persona}\
+         {persona}{style}\
          - This is a spoken conversation: short, warm, natural replies, one or two sentences. No lists, no markdown.\n\
          {end_session}\
          {timer}{alarm}\
@@ -1042,6 +1099,9 @@ fn instructions(cfg: &Config) -> String {
          delegation is how you ask your client, which can act and look things up. Say a very short \"one moment\" (in the user's language) and delegate, then say the result as your own words.\n\
          - Never mention delegation, the client, channels or context messages.",
         lang = cfg.language,
+        style = if cfg.reply.enabled && cfg.reply.whisper {
+            "- When the user whispers, answer in a soft breathy whisper for that turn. Use a normal clear voice for quiet or distant voiced speech. Never describe the change.\n"
+        } else { "" },
         timer = timer::VOICE,
         alarm = timer::ALARM_VOICE,
         home = if hass::configured() { hass::VOICE } else { "" },
@@ -1243,92 +1303,14 @@ fn main() {
             }
         }
     });
-    // Wake word on its own thread, fed by the capture thread directly (≈ 5 s of queue), so a
-    // busy main loop never delays or drops its audio. An empty block marks a gap: reset.
     let mut tap = audio::Tap {
         debug: debug.clone(),
+        dual: cfg.dual_vqe && mic_rate == 16_000,
         ..Default::default()
     };
+    let wake = wake::Monitor::default();
     if let Some(w) = cfg.wake_word.as_ref() {
-        let mut dets = Vec::new();
-        for m in &w.models {
-            match ls_wake::MicroWakeWord::load(std::path::Path::new(m)) {
-                Ok(mut d) => {
-                    if let Some(c) = w.cutoff {
-                        d.cutoff = c;
-                    }
-                    d.set_refractory_ms(w.refractory_ms);
-                    log::info!("wake word «{}» (cutoff {})", d.word, d.cutoff);
-                    dets.push(d);
-                }
-                Err(e) => log::error!("wake word: {e}"),
-            }
-        }
-        if !dets.is_empty() {
-            let (wtx, wrx) = mpsc::sync_channel::<Vec<i16>>(250);
-            let (tx, dbg, dropped) = (tx.clone(), debug.clone(), tap.wake_dropped.clone());
-            let spawned = std::thread::Builder::new()
-                .name("wakeword".into())
-                .spawn(move || {
-                    let mut down = audio::Down3::default();
-                    let mut last_report = Instant::now();
-                    let mut fired = false;
-                    for pcm in wrx {
-                        if pcm.is_empty() {
-                            for d in dets.iter_mut() {
-                                let _ = d.reset();
-                            }
-                            down = audio::Down3::default();
-                            continue;
-                        }
-                        let pcm16 = if mic_rate == 48_000 {
-                            let mut o = Vec::with_capacity(pcm.len() / 3);
-                            down.push(&pcm, &mut o);
-                            o
-                        } else {
-                            pcm
-                        };
-                        if let Some(d) = &dbg {
-                            d.write(debug::Stream::Wake, &pcm16);
-                        }
-                        for d in dets.iter_mut() {
-                            match d.feed(&pcm16) {
-                                Ok(Some(hit)) => {
-                                    fired = true;
-                                    if tx.send(Msg::Wake(hit)).is_err() {
-                                        return;
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(e) => log::error!("wake word: {e}"),
-                            }
-                        }
-                        // Near misses: what the detector thought, once a second, when it was close.
-                        if last_report.elapsed() >= Duration::from_secs(1) {
-                            last_report = Instant::now();
-                            for d in dets.iter_mut() {
-                                let peak = d.take_peak();
-                                if !fired && peak >= 0.5 && peak <= d.cutoff {
-                                    log::info!(
-                                        "wake word «{}» near miss: {peak:.3} (cutoff {})",
-                                        d.word,
-                                        d.cutoff
-                                    );
-                                }
-                            }
-                            fired = false;
-                            let lost = dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
-                            if lost > 0 {
-                                log::warn!("wake word fell behind: {lost} audio blocks dropped");
-                            }
-                        }
-                    }
-                });
-            match spawned {
-                Ok(_) => tap.wake = Some(wtx),
-                Err(e) => log::error!("wake word thread: {e}"),
-            }
-        }
+        wake::start(w, &mut tap, mic_rate, tx.clone(), wake.clone());
     }
     let maind = Link::spawn(
         "maind",
@@ -1336,6 +1318,7 @@ fn main() {
         vec![
             "assistant.".into(),
             "mic.".into(),
+            "volume.".into(),
             "dnd.".into(),
             "timer.".into(),
             "alarm.changed".into(),
@@ -1466,7 +1449,12 @@ fn main() {
             }
         };
 
+    let mut reply_config = cfg.reply.clone();
+    reply_config.enabled &= mic_rate == 16_000;
     let mut d = Daemon {
+        reply: reply::Reply::new(reply_config),
+        wake,
+        speech_input: audio::SpeechInput::default(),
         cfg,
         api,
         maind,
@@ -1497,9 +1485,6 @@ fn main() {
         history: VecDeque::new(),
         place: Place::default(),
         call_started: None,
-        quiet_since: None,
-        user_speaking: false,
-        thinking_since: None,
         finish_pending: false,
         play_end: None,
         loud_until: None,
@@ -1527,6 +1512,9 @@ fn main() {
                     "mcp.reload" => d.mcp.reload().map_err(RpcError::refused),
                     "assistant.status" => Ok(json!({
                         "state": d.assistant.state,
+                        "user_speaking": d.assistant.user_speaking(),
+                        "wake": *d.wake.status.lock().unwrap(),
+                        "reply": d.reply.status,
                         "focus": d.focus_token.map(|(_, t)| t),
                         "delegations": d.assistant.delegations(),
                         "last_error": d.last_error,
@@ -1587,6 +1575,7 @@ fn main() {
             Ok(Msg::Maind(LinkEvent::Event(e))) => match e.event.as_str() {
                 "assistant.activate" => d.input(Input::Activate),
                 "assistant.cancel" => d.input(Input::Cancel),
+                "volume.changed" => d.volume(&e.data),
                 "mic.muted" => d.input(Input::MicMuted(e.data["muted"].as_bool().unwrap_or(false))),
                 "timer.finished" => {
                     d.timer_ringing = e.data["id"].as_u64();
@@ -1609,6 +1598,9 @@ fn main() {
                 _ => {}
             },
             Ok(Msg::Maind(LinkEvent::Connected)) => {
+                if let Ok(v) = d.maind.call("volume.get", Value::Null) {
+                    d.volume(&v);
+                }
                 if let Ok(v) = d.maind.call("mic.get", Value::Null) {
                     d.input(Input::MicMuted(v["muted"].as_bool().unwrap_or(false)));
                 }
@@ -1688,6 +1680,7 @@ fn main() {
             }
             Ok(Msg::VoiceUp(up)) => {
                 log::info!("voice input {}", if up { "up" } else { "down" });
+                d.clear_audio();
                 if !up {
                     d.input(Input::Closed(true));
                 }
@@ -1697,6 +1690,9 @@ fn main() {
             Err(RecvTimeoutError::Disconnected) => break,
         }
         d.tick(Instant::now());
+        d.wake
+            .speaking
+            .store(d.voice_out_recent(Instant::now()), Ordering::Relaxed);
     }
 }
 

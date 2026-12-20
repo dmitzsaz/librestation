@@ -16,6 +16,7 @@
 mod client;
 mod outbox;
 mod server;
+pub mod voice;
 
 pub use client::{codes, Client, Link, LinkEvent};
 pub use server::{ClientId, Server, ServerMsg};

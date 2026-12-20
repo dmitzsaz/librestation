@@ -4,14 +4,14 @@
 //! maind answers with one JSON line
 //! `{"format":"s16le","rate":16000,"channels":1,"position":<abs sample index>}` and then
 //! streams raw PCM: first up to `history_ms` of buffered audio (for a pre-roll before a wake
-//! word), then live audio. A client that cannot keep up is disconnected; it may reconnect.
+//! word), then live audio. llmd can opt into live Omni + BNR blocks (ls_ipc::voice). A client that cannot keep up is disconnected; it may reconnect.
 
 use crate::config::VoiceCfg;
 use crate::spectrum::{Analyzer, Levels};
 use ls_hal::alsa::{Direction, Pcm};
 use ls_hal::wav;
 use ls_vqe::framer::Framer;
-use ls_vqe::{build_engine, VoiceEngine};
+use ls_vqe::{build_engine, OutputKind, VoiceEngine};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 const CLIENT_QUEUE_BLOCKS: usize = 64;
 
 struct Client {
+    vqe: bool,
     tx: std::sync::mpsc::SyncSender<Arc<Vec<u8>>>,
 }
 
@@ -48,11 +49,37 @@ pub struct VoiceStatus {
     pub clients: usize,
     pub level_db: f32,
     pub engine: String,
+    pub bnr_db: Option<f32>,
+    pub reference_db: Option<f32>,
+    pub playback: bool,
+    pub speaker_level: i32,
+    pub omni_mic: Option<usize>,
+    pub mic_health: Vec<f32>,
+    pub capture_gaps: u64,
     pub error: Option<String>,
     #[serde(skip)]
     pub analyze_music: bool,
     #[serde(skip)]
     pub spectrum: Option<(Instant, Levels)>,
+}
+
+fn db(power: f32) -> f32 {
+    10.0 * power.max(1e-12).log10()
+}
+
+// The last two Orion references are ultrasound. They must not put
+// the wake word in playback mode. Use the strongest audible channel.
+fn reference_db(samples: &[f32], channels: usize) -> f32 {
+    if channels == 0 {
+        return -120.0;
+    }
+    let mut power = [0.0f32; 5];
+    for frame in samples.chunks_exact(channels) {
+        for (sum, x) in power.iter_mut().zip(frame) {
+            *sum += x * x;
+        }
+    }
+    db(power.into_iter().fold(0.0, f32::max) / (samples.len() / channels).max(1) as f32)
 }
 
 impl Hub {
@@ -71,7 +98,7 @@ impl Hub {
 
     /// Appends samples. While the microphones are muted the stream carries silence: no private
     /// audio leaves maind even if the hardware switch does not cut the signal completely.
-    pub fn push(&mut self, samples: &[i16]) {
+    fn push(&mut self, samples: &[i16], bnr: &[i16], playback: bool) {
         let silence;
         let samples = if self.muted {
             silence = vec![0i16; samples.len()];
@@ -99,19 +126,37 @@ impl Hub {
         if self.clients.is_empty() {
             return;
         }
-        let bytes: Arc<Vec<u8>> = Arc::new(samples.iter().flat_map(|s| s.to_le_bytes()).collect());
-        // Never blocks: a client whose queue is full (≈ 2 s behind) or gone is dropped.
-        self.clients
-            .retain(|c| c.tx.try_send(bytes.clone()).is_ok());
+        let mut mono = None;
+        let mut vqe = None;
+        // Only encode each requested format once, never wait on a slow client.
+        self.clients.retain(|c| {
+            let bytes = if c.vqe {
+                vqe.get_or_insert_with(|| {
+                    Arc::new(ls_ipc::voice::Block::encode(
+                        samples, bnr, playback, self.muted,
+                    ))
+                })
+            } else {
+                mono.get_or_insert_with(|| {
+                    Arc::new(samples.iter().flat_map(|s| s.to_le_bytes()).collect())
+                })
+            };
+            c.tx.try_send(bytes.clone()).is_ok()
+        });
     }
 
     /// Registers a client, sending the header and `history_ms` of pre-roll.
     /// The socket is written by the client's own thread through a bounded queue, so socket IO
     /// never happens under the hub lock and a stalled reader cannot delay capture.
-    pub fn attach(&mut self, c: UnixStream, history_ms: u64) -> std::io::Result<()> {
-        let n = ((history_ms * self.rate as u64 / 1000) as usize).min(self.history.len());
+    pub fn attach(&mut self, c: UnixStream, history_ms: u64, vqe: bool) -> std::io::Result<()> {
+        let n =
+            ((history_ms.saturating_mul(self.rate as u64) / 1000) as usize).min(self.history.len());
         let start = self.position - n as u64;
-        let hdr = json!({"format": "s16le", "rate": self.rate, "channels": 1, "position": start});
+        let hdr = if vqe {
+            json!({"format":"vqe1", "rate":self.rate, "position":start})
+        } else {
+            json!({"format": "s16le", "rate": self.rate, "channels": 1, "position": start})
+        };
         let pre: Vec<u8> = self
             .history
             .iter()
@@ -132,7 +177,7 @@ impl Hub {
                 }
                 let _ = c.shutdown(std::net::Shutdown::Both);
             })?;
-        self.clients.push(Client { tx });
+        self.clients.push(Client { tx, vqe });
         Ok(())
     }
 
@@ -159,7 +204,7 @@ impl Hub {
 }
 
 /// Accepts voice clients.
-pub fn serve(path: &Path, hub: Arc<Mutex<Hub>>) -> std::io::Result<()> {
+pub fn serve(path: &Path, hub: Arc<Mutex<Hub>>, allow_vqe: bool) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -174,15 +219,15 @@ pub fn serve(path: &Path, hub: Arc<Mutex<Hub>>) -> std::io::Result<()> {
                     let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut line = String::new();
                     let reader = conn.try_clone().map(BufReader::new);
-                    let history_ms = match reader.and_then(|mut r| r.read_line(&mut line)) {
-                        Ok(_) => serde_json::from_str::<serde_json::Value>(&line)
-                            .ok()
-                            .and_then(|v| v.get("history_ms").and_then(|h| h.as_u64()))
-                            .unwrap_or(0),
-                        Err(_) => return,
-                    };
+                    if reader.and_then(|mut r| r.read_line(&mut line)).is_err() {
+                        return;
+                    }
+                    let request: serde_json::Value =
+                        serde_json::from_str(&line).unwrap_or_default();
+                    let history_ms = request["history_ms"].as_u64().unwrap_or(0);
+                    let vqe = allow_vqe && request["vqe"] == 1 && history_ms == 0;
                     let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
-                    if let Err(e) = hub.lock().unwrap().attach(conn, history_ms) {
+                    if let Err(e) = hub.lock().unwrap().attach(conn, history_ms, vqe) {
                         log::warn!("voice client: {e}");
                     }
                 });
@@ -309,6 +354,13 @@ pub fn start(
         clients: 0,
         level_db: -120.0,
         engine: String::new(),
+        bnr_db: None,
+        reference_db: None,
+        playback: false,
+        speaker_level: 0,
+        omni_mic: None,
+        mic_health: Vec::new(),
+        capture_gaps: 0,
         error: None,
         analyze_music: false,
         spectrum: None,
@@ -383,6 +435,8 @@ fn run(
     );
     let mut buf = vec![0i16; 512 * ch];
     let mut out = Vec::with_capacity(info.frame);
+    let mut bnr = Vec::with_capacity(info.frame);
+    let mut playback_tail = 0usize;
     let mut err = None;
     let mut level_sent = None;
     let mut analyzer = None;
@@ -393,6 +447,12 @@ fn run(
             level_sent = Some(level);
         }
         let n = source.read(&mut buf, ch)?;
+        if n == 0 {
+            status.lock().unwrap().capture_gaps += 1;
+            framer = Framer::new(cfg.map.clone(), info.chunk)?;
+            hub.lock().unwrap().drop_clients();
+            continue;
+        }
         framer.push_s16(&buf[..n * ch], |m, s| {
             if err.is_some() {
                 return;
@@ -416,12 +476,37 @@ fn run(
                     .iter()
                     .map(|&x| wav::f32_to_s16(x * cfg.gain)),
             );
+            let reduced = engine.output(OutputKind::NoiseReduced);
+            bnr.clear();
+            if reduced.len() == out.len() {
+                bnr.extend(reduced.iter().copied().map(wav::f32_to_s16));
+            }
+            let reference = reference_db(s, info.speakers);
+            // Hold across brief gaps in music and the acoustic tail.
+            playback_tail = if reference > -65.0 {
+                info.output_rate as usize / 3
+            } else {
+                playback_tail.saturating_sub(out.len())
+            };
             let mut h = hub.lock().unwrap();
-            h.push(&out);
+            let playback = !h.muted && playback_tail > 0;
+            h.push(&out, &bnr, playback);
             let mut st = status.lock().unwrap();
             st.position = h.position();
             st.clients = h.clients();
             st.level_db = h.level_db;
+            st.speaker_level = level;
+            st.playback = playback;
+            st.reference_db = (!h.muted).then_some(reference);
+            st.bnr_db = (!h.muted && !bnr.is_empty())
+                .then(|| db(reduced.iter().map(|x| x * x).sum::<f32>() / reduced.len() as f32));
+            if let Some((index, health)) = (!h.muted).then(|| engine.mic_health()).flatten() {
+                st.omni_mic = Some(index);
+                st.mic_health = health;
+            } else {
+                st.omni_mic = None;
+                st.mic_health.clear();
+            }
             if let Some(levels) = bands {
                 st.spectrum = Some((Instant::now(), levels));
             }
@@ -444,8 +529,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ls-voice-{}", std::process::id()));
         let path = dir.join("voice.sock");
         let hub = Arc::new(Mutex::new(Hub::new(16000, 1)));
-        serve(&path, hub.clone()).unwrap();
-        hub.lock().unwrap().push(&(0..100).collect::<Vec<i16>>());
+        serve(&path, hub.clone(), true).unwrap();
+        hub.lock()
+            .unwrap()
+            .push(&(0..100).collect::<Vec<i16>>(), &[], false);
 
         let mut c = UnixStream::connect(&path).unwrap();
         c.write_all(b"{\"history_ms\": 2}\n").unwrap(); // 2 ms = 32 samples
@@ -458,7 +545,7 @@ mod tests {
         while hub.lock().unwrap().clients() == 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        hub.lock().unwrap().push(&[1000, 1001]);
+        hub.lock().unwrap().push(&[1000, 1001], &[], false);
         let mut pcm = vec![0u8; 34 * 2];
         r.read_exact(&mut pcm).unwrap();
         let s: Vec<i16> = pcm
@@ -471,11 +558,33 @@ mod tests {
     }
 
     #[test]
+    fn dual_client_is_live_only_and_mute_covers_both_outputs() {
+        let mut h = Hub::new(16000, 1);
+        let (c, r) = UnixStream::pair().unwrap();
+        h.push(&[1, 2], &[3, 4], true);
+        h.attach(c, 0, true).unwrap();
+        let mut r = BufReader::new(r);
+        let mut hdr = String::new();
+        r.read_line(&mut hdr).unwrap();
+        assert!(hdr.contains("vqe1"));
+        h.push(&[5, 6], &[7, 8], true);
+        let b = ls_ipc::voice::Block::read(&mut r, true).unwrap();
+        assert_eq!((b.omni, b.bnr, b.playback), (vec![5, 6], vec![7, 8], true));
+        h.set_muted(true);
+        h.push(&[1, 2], &[3, 4], true);
+        let b = ls_ipc::voice::Block::read(&mut r, true).unwrap();
+        assert!(b.muted && b.bnr.is_empty() && !b.playback);
+        assert_eq!(b.omni, [0, 0]);
+        assert_eq!(reference_db(&[0., 0., 0., 0., 0., 0.9, 0.9], 7), -120.);
+        assert!(reference_db(&[0., 0., 0., 0., 0.5, 0., 0.], 7) > -7.);
+    }
+
+    #[test]
     fn mute_wipes_history() {
         let mut h = Hub::new(16000, 2);
-        h.push(&[1000; 1600]);
+        h.push(&[1000; 1600], &[], false);
         h.set_muted(true);
-        h.push(&[1000; 320]);
+        h.push(&[1000; 320], &[], false);
         assert!(h.history.iter().all(|&s| s == 0));
         assert_eq!(h.history.len(), 320);
     }

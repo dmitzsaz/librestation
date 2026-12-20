@@ -7,8 +7,7 @@
 //! * [`framer`] — turns arbitrary capture reads into VQE chunks with a configurable channel map.
 //!
 //! The stock call sequence and buffer layout are documented in docs/research/orion-vqe.md;
-//! still to verify live: physical channel meaning, reference/mic synchronisation, and the
-//! speaker-volume scale.
+//! see docs/research/orion-voice.md for the Orion microphone and reference tests.
 
 pub mod framer;
 pub mod resample;
@@ -80,8 +79,11 @@ pub trait VoiceEngine: Send {
     fn process(&mut self, mics: &[f32], spk: &[f32]) -> Result<(), String>;
     /// Output of the last `process`; empty if the engine has no such output.
     fn output(&self, kind: OutputKind) -> &[f32];
-    /// Current loudspeaker volume as the stock "capability Level" (stock passes the integer
-    /// platform level, default 5; its maximum is unverified, see docs/research/orion-vqe.md).
+    /// Selected Omni microphone and the firmware's per-capsule health estimates.
+    fn mic_health(&self) -> Option<(usize, Vec<f32>)> {
+        None
+    }
+    /// Current stock platform level (0..1000 on Orion).
     fn set_speaker_volume(&mut self, _level: i32) {}
     fn name(&self) -> &str;
 }
