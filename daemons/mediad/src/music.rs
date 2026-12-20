@@ -57,13 +57,27 @@ enum Stage {
     /// Pass the provider's result through (`search` gets `provider` added).
     Forward,
     /// `play`: answer, or with `wait` keep waiting for the sound.
-    Play { wait: bool },
+    Play {
+        wait: bool,
+        selection: Option<Box<Value>>,
+    },
+    /// Compare catalog results before committing a query play to any one player.
+    Lookup {
+        job: Box<Job>,
+        first: Option<Box<Value>>,
+    },
     /// `current:album|artist` whose ref was unknown: this is the `get` of the current track;
     /// then `job` goes out with `params.ref` set to its album / first artist.
     Resolve { rel: &'static str, job: Job },
     /// `music.cancel` of a request already at the provider: the provider decides
     /// (`{cancelled: bool}`); the target keeps waiting for its own answer meanwhile.
     Cancel,
+}
+
+impl Stage {
+    fn resolving(&self) -> bool {
+        matches!(self, Self::Resolve { .. } | Self::Lookup { .. })
+    }
 }
 
 /// How long the provider may take to decide a `music.cancel`.
@@ -73,6 +87,8 @@ const CANCEL_DECISION: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq)]
 struct Job {
     provider: String,
+    /// Only unqualified song queries may continue to another provider.
+    fallbacks: Vec<String>,
     method: String,
     params: Map<String, Value>,
     /// `current:album|artist` whose ref is not in the current item: `get` params.ref first.
@@ -133,6 +149,7 @@ struct Seen {
 
 pub struct Music {
     pub default_provider: String,
+    pub fallback_providers: Vec<String>,
     providers: BTreeMap<String, Provider>,
     pending: BTreeMap<u64, Pending>,
     held: Vec<Held>,
@@ -209,6 +226,7 @@ impl Music {
     pub fn new(default_provider: &str) -> Self {
         Music {
             default_provider: default_provider.to_string(),
+            fallback_providers: Vec::new(),
             providers: BTreeMap::new(),
             pending: BTreeMap::new(),
             held: Vec::new(),
@@ -389,6 +407,7 @@ impl Music {
     pub fn providers(&self) -> Value {
         json!({
             "default": self.default_provider,
+            "fallback_providers": self.fallback_providers,
             "providers": self.providers.values().map(|p| json!({
                 "name": p.name,
                 "available": p.status == "ok" && p.client != 0,
@@ -497,7 +516,11 @@ impl Music {
             Some(Value::String(s)) if s == "playing" => true,
             Some(_) => return Err(RpcError::bad_params("wait must be queued or playing")),
         };
-        if method == "like" && !p.contains_key("ref") {
+        if method == "like"
+            && !p.contains_key("ref")
+            && p.get("offset").and_then(Value::as_u64).unwrap_or(0) == 0
+            && self.check(&self.default_provider, "search").is_ok()
+        {
             p.insert("ref".into(), json!("current"));
         }
         // `current*` refs: the active player's item, served by its provider.
@@ -544,6 +567,21 @@ impl Music {
                 }
             }
         }
+        let track_query = provider.is_none()
+            && !p.contains_key("ref")
+            && p.get("offset").and_then(Value::as_u64).unwrap_or(0) == 0
+            && self.check(&self.default_provider, "search").is_ok()
+            && match method {
+                "search" => p
+                    .get("types")
+                    .and_then(Value::as_array)
+                    .is_none_or(|types| types.is_empty() || types.iter().any(|t| t == "track")),
+                "play" => matches!(
+                    p.get("kind").and_then(Value::as_str),
+                    None | Some("track" | "any")
+                ),
+                _ => false,
+            };
         let provider = provider.unwrap_or_else(|| self.default_provider.clone());
         self.check(&provider, method)?;
         if rel.is_some() {
@@ -551,6 +589,11 @@ impl Music {
         }
         Ok(Job {
             provider,
+            fallbacks: if track_query {
+                self.fallback_providers.clone()
+            } else {
+                vec![]
+            },
             method: method.to_string(),
             params: p,
             rel,
@@ -565,7 +608,7 @@ impl Music {
             || self
                 .pending
                 .values()
-                .any(|p| p.seq.is_some() && matches!(p.stage, Stage::Resolve { .. }))
+                .any(|p| p.seq.is_some() && p.stage.resolving())
     }
 
     fn supersede_older_plays(&mut self) -> Vec<Out> {
@@ -575,7 +618,7 @@ impl Music {
             .pending
             .iter()
             .filter(|(_, p)| {
-                p.seq.is_some() && matches!(p.stage, Stage::Resolve { .. } | Stage::Play { .. })
+                p.seq.is_some() && (p.stage.resolving() || matches!(p.stage, Stage::Play { .. }))
             })
             .map(|(rid, _)| *rid)
             .collect();
@@ -605,7 +648,7 @@ impl Music {
             && !self
                 .pending
                 .values()
-                .any(|p| p.seq.is_some() && matches!(p.stage, Stage::Resolve { .. }))
+                .any(|p| p.seq.is_some() && p.stage.resolving())
         {
             let h = self.held.remove(0);
             if let Err(e) = self.check(&h.job.provider, &h.job.method) {
@@ -640,13 +683,19 @@ impl Music {
                 client, id, &provider, "get", params, stage, seq, deadline, margin, now,
             );
         }
+        if !job.fallbacks.is_empty() {
+            return self.lookup(client, id, job, None, seq, deadline, now);
+        }
         let mut out = Vec::new();
         if job.method == "play" {
             // A newer play is about to replace the queue: older `wait: playing` end here.
             out.extend(self.supersede_waiters(seq.unwrap_or_default()));
         }
         let stage = if job.method == "play" {
-            Stage::Play { wait: job.wait }
+            Stage::Play {
+                wait: job.wait,
+                selection: None,
+            }
         } else {
             Stage::Forward
         };
@@ -727,6 +776,45 @@ impl Music {
             data: json!({ "rid": rid, "method": method, "params": params,
                           "deadline_ms": adapter.as_millis() as u64 }),
         }]
+    }
+
+    /// A play by query must look first. TIDAL can return a loosely related song
+    /// even for a missing title, and its normal query play starts that song at once.
+    #[allow(clippy::too_many_arguments)]
+    fn lookup(
+        &mut self,
+        client: u64,
+        id: Option<u64>,
+        job: Job,
+        first: Option<Box<Value>>,
+        seq: Option<u64>,
+        deadline: Instant,
+        now: Instant,
+    ) -> Vec<Out> {
+        let mut params = job.params.clone();
+        if job.method == "play" {
+            let track = params.get("kind").is_some_and(|k| k == "track");
+            params.retain(|k, _| matches!(k.as_str(), "query" | "alt_queries"));
+            if track {
+                params.insert("types".into(), json!(["track"]));
+            }
+        }
+        let provider = job.provider.clone();
+        self.send(
+            client,
+            id,
+            &provider,
+            "search",
+            Value::Object(params),
+            Stage::Lookup {
+                job: Box::new(job),
+                first,
+            },
+            seq,
+            deadline,
+            timeouts("search").1,
+            now,
+        )
     }
 
     /// `media.command` seek/restart/shuffle/repeat: to the active player's provider.
@@ -815,14 +903,14 @@ impl Music {
             .map(|(rid, _)| *rid)
             .collect();
         for rid in rids {
-            let resolving = matches!(self.pending[&rid].stage, Stage::Resolve { .. });
+            let resolving = self.pending[&rid].stage.resolving();
             let provider_client = self
                 .providers
                 .get(&self.pending[&rid].provider)
                 .map(|p| p.client)
                 .filter(|c| *c != 0);
             if resolving {
-                // Only its `get` is out: the request itself never reached the provider.
+                // Only a lookup is out: the request itself never reached the provider.
                 let p = self.pending.remove(&rid).unwrap();
                 out.extend(self.cancel_downstream(rid, &p.provider));
                 out.push(Out::Reply {
@@ -915,6 +1003,93 @@ impl Music {
             return vec![];
         }
         let p = self.pending.remove(&rid).unwrap();
+        if let Stage::Lookup { mut job, mut first } = p.stage {
+            let mut page = result.unwrap_or(Value::Null);
+            let finish = |result| {
+                vec![Out::Reply {
+                    client: p.client,
+                    id: p.id,
+                    result,
+                }]
+            };
+            if let Some(e) = error.filter(|e| e["reason"] != "not_found") {
+                if first.is_none() {
+                    let mut out = finish(Err(from_provider(e)));
+                    out.extend(self.release(now));
+                    return out;
+                }
+            }
+            if !page.is_object() {
+                page = json!({"query":job.params.get("query"),"top_hit":null,
+                    "tracks":{"items":[],"total":0}});
+            }
+            page["provider"] = json!(p.provider);
+            let query = page["query"]
+                .as_str()
+                .or_else(|| job.params.get("query")?.as_str())
+                .unwrap_or("");
+            if let Some(hit) = matching_hit(&page, query) {
+                page["top_hit"] = hit.clone();
+            } else {
+                // Keep the first provider's suggestions if nobody has a closer hit.
+                if first.is_none() && first_hit(&page).is_some() {
+                    first = Some(Box::new(page.take()));
+                }
+                while !job.fallbacks.is_empty() {
+                    let name = job.fallbacks.remove(0);
+                    if name != p.provider
+                        && self.check(&name, "search").is_ok()
+                        && self.check(&name, &job.method).is_ok()
+                    {
+                        job.provider = name;
+                        return self.lookup(p.client, p.id, *job, first, p.seq, p.deadline, now);
+                    }
+                }
+                if let Some(saved) = first {
+                    page = *saved;
+                }
+            }
+            if job.method == "search" {
+                return finish(Ok(page));
+            }
+            let mut out = if let Some(hit) = first_hit(&page) {
+                let name = page["provider"].as_str().unwrap_or("");
+                let alternatives: Vec<_> = page
+                    [format!("{}s", hit["kind"].as_str().unwrap_or("track"))]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v["ref"] != hit["ref"])
+                    .take(3)
+                    .collect();
+                let selection = json!({"query":page["query"],"alternatives":alternatives});
+                job.params.remove("query");
+                job.params.remove("alt_queries");
+                job.params.insert("ref".into(), hit["ref"].clone());
+                match self.check(name, "play") {
+                    Err(e) => finish(Err(e)),
+                    Ok(_) => self.send(
+                        p.client,
+                        p.id,
+                        name,
+                        "play",
+                        Value::Object(job.params),
+                        Stage::Play {
+                            wait: job.wait,
+                            selection: Some(Box::new(selection)),
+                        },
+                        p.seq,
+                        p.deadline,
+                        timeouts("play").1,
+                        now,
+                    ),
+                }
+            } else {
+                finish(Err(perr("not_found", "no matching song found")))
+            };
+            out.extend(self.release(now));
+            return out;
+        }
         if let Some(e) = error {
             let mut out = vec![Out::Reply {
                 client: p.client,
@@ -925,7 +1100,17 @@ impl Music {
             return out;
         }
         let mut result = result.unwrap_or(Value::Null);
+        if let Stage::Play {
+            selection: Some(v), ..
+        } = &p.stage
+        {
+            if result.is_object() {
+                result["query"] = v["query"].clone();
+                result["alternatives"] = v["alternatives"].clone();
+            }
+        }
         match p.stage {
+            Stage::Lookup { .. } => unreachable!(),
             Stage::Forward => {
                 if p.method == "search" && result.is_object() {
                     result["provider"] = json!(p.provider);
@@ -936,12 +1121,12 @@ impl Music {
                     result: Ok(result),
                 }]
             }
-            Stage::Play { wait: false } => vec![Out::Reply {
+            Stage::Play { wait: false, .. } => vec![Out::Reply {
                 client: p.client,
                 id: p.id,
                 result: Ok(result),
             }],
-            Stage::Play { wait: true } => {
+            Stage::Play { wait: true, .. } => {
                 let player = self
                     .providers
                     .get(&p.provider)
@@ -1150,6 +1335,77 @@ impl Music {
     }
 }
 
+pub fn normalized(s: &str) -> String {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .replace('ё', "е")
+}
+
+/// The same default selection order as the TIDAL worker.
+fn first_hit(page: &Value) -> Option<&Value> {
+    std::iter::once(&page["top_hit"])
+        .chain(["tracks", "albums", "artists", "playlists"].map(|k| &page[k]["items"][0]))
+        .find(|v| v["ref"].is_string() && v["available"] != false)
+}
+
+/// A second comparison key for Russian voice queries against Latin tags.
+/// Keep the original spelling for display, provider requests and literal search.
+pub fn latin_key(normalized: &str) -> String {
+    const RU: &str = "абвгдежзийклмнопрстуфхцчшщъыьэюя";
+    const LATIN: [&str; 32] = [
+        "a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s",
+        "t", "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya",
+    ];
+    let mut key = String::new();
+    for c in normalized.chars() {
+        if let Some(i) = RU.chars().position(|v| v == c) {
+            key.push_str(LATIN[i]);
+        } else {
+            key.push(c);
+        }
+    }
+    key.replace('x', "ks")
+        .replace("ca", "ka")
+        .replace("co", "ko")
+        .replace("cu", "ku")
+}
+
+fn matching_hit<'a>(page: &'a Value, query: &str) -> Option<&'a Value> {
+    let query = normalized(query);
+    if query.is_empty() {
+        return None;
+    }
+    let latin = latin_key(&query);
+    let matches =
+        |s: &str| s == query || ((!s.is_ascii() || !query.is_ascii()) && latin_key(s) == latin);
+    std::iter::once(&page["top_hit"])
+        .chain(page["tracks"]["items"].as_array().into_iter().flatten())
+        .filter(|v| v["ref"].is_string() && v["available"] != false)
+        .find(|v| {
+            let title = normalized(
+                v["title"]
+                    .as_str()
+                    .or_else(|| v["name"].as_str())
+                    .unwrap_or(""),
+            );
+            if title.is_empty() {
+                return false;
+            }
+            if matches(&title) {
+                return true;
+            }
+            // Compare whole artist names. A word from a different performer's
+            // name plus a swapped title is not a match for the requested song.
+            v["artists"].as_array().into_iter().flatten().any(|a| {
+                let name = normalized(a["name"].as_str().unwrap_or(""));
+                matches(&format!("{name} {title}")) || matches(&format!("{title} {name}"))
+            })
+        })
+}
+
 /// Cheap parameter checks; the provider validates the rest.
 fn validate(method: &str, p: &Map<String, Value>) -> Result<(), RpcError> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::trim);
@@ -1233,6 +1489,148 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    const NAS: u64 = 10;
+
+    fn prioritized() -> Music {
+        let mut m = music();
+        m.register(
+            NAS,
+            "auvren",
+            Some(&json!({"kinds":["track"],"features":["search","get","play"]})),
+        );
+        m.fallback_providers.push("auvren".into());
+        m
+    }
+
+    #[test]
+    fn exact_tidal_hit_wins_and_explicit_sources_do_not_fall_back() {
+        let mut m = prioritized();
+        let now = Instant::now();
+        let cur = Current::default();
+        let (_, out) = m.request(
+            LLMD,
+            Some(1),
+            "search",
+            &json!({"query":"artist song"}),
+            &cur,
+            now,
+        );
+        let hit = json!({"title":"Song","kind":"track","artists":[{"name":"Artist"}],"ref":"tidal:track:1"});
+        let page = json!({"top_hit":hit});
+        let out = m.reply(
+            ADAPTER,
+            sent(&out)[0].2["rid"].as_u64().unwrap(),
+            Some(page),
+            None,
+            now,
+        );
+        assert!(sent(&out).is_empty());
+        assert_eq!(replies(&out)[0].2.as_ref().unwrap()["provider"], "tidal");
+        for (method, params) in [
+            ("search", json!({"query":"x","provider":"tidal"})),
+            ("search", json!({"query":"x","types":["artist"]})),
+            ("play", json!({"query":"x","kind":"album"})),
+            ("play", json!({"ref":"tidal:track:1"})),
+        ] {
+            let (_, out) = m.request(LLMD, Some(2), method, &params, &cur, now);
+            let request = &sent(&out)[0].2;
+            assert_eq!(request["method"], method);
+            let out = m.reply(
+                ADAPTER,
+                request["rid"].as_u64().unwrap(),
+                None,
+                Some(&json!({"reason":"not_found"})),
+                now,
+            );
+            assert!(sent(&out).is_empty());
+            assert_eq!(reason(&replies(&out)[0].2), "not_found");
+        }
+    }
+
+    #[test]
+    fn missing_song_resolves_before_playing_once_on_the_right_player() {
+        for page in [
+            json!({"tracks":{"items":[],"total":0}}),
+            json!({"top_hit":{"ref":"tidal:track:8","title":"Never Let Me Down"}}),
+        ] {
+            let mut m = prioritized();
+            let now = Instant::now();
+            let query =
+                json!({"query":"Artist Never See Me Again","kind":"track","wait":"playing"});
+            let (_, out) = m.request(LLMD, Some(42), "play", &query, &Current::default(), now);
+            assert_eq!(sent(&out)[0].2["method"], "search");
+            let later = now + Duration::from_secs(2);
+            let out = m.reply(ADAPTER, 1, Some(page), None, later);
+            let next = sent(&out);
+            assert_eq!(next[0].0, NAS);
+            assert_eq!(next[0].2["method"], "search");
+            assert_eq!(next[0].2["params"]["types"], json!(["track"]));
+            let hit = json!({"ref":"auvren:track:z","title":"Never See Me Again","kind":"track","artists":[{"name":"Artist"}]});
+            let out = m.reply(NAS, 2, Some(json!({"top_hit":hit})), None, later);
+            let play = sent(&out);
+            assert_eq!(play[0].0, NAS);
+            assert_eq!(play[0].2["method"], "play");
+            assert_eq!(play[0].2["params"]["ref"], hit["ref"]);
+            assert!(play[0].2["params"].get("query").is_none());
+            assert_eq!(play[0].2["deadline_ms"], 13000);
+            assert!(m
+                .reply(NAS, 3, Some(json!({"now":hit})), None, later)
+                .is_empty());
+            let out = m.player_changed("auvren", true, Some("auvren:track:z"), None);
+            assert_eq!(replies(&out)[0].2.as_ref().unwrap()["playing"], true);
+        }
+    }
+
+    #[test]
+    fn title_plus_fragment_of_another_artist_does_not_hide_the_song() {
+        let wrong = json!({"title":"Macan","artists":[{"name":"Max Bitov"}],"ref":"tidal:track:1"});
+        let right = json!({"title":"MAX","artists":[{"name":"MACAN"}],"ref":"auvren:track:z"});
+        for query in ["MACAN MAX", "Макс Макан", "MACAN — Макс"] {
+            let mut m = prioritized();
+            let now = Instant::now();
+            let (_, out) = m.request(
+                LLMD,
+                Some(1),
+                "search",
+                &json!({"query":query}),
+                &Current::default(),
+                now,
+            );
+            assert_eq!(sent(&out)[0].0, ADAPTER);
+            let out = m.reply(ADAPTER, 1, Some(json!({"top_hit":wrong})), None, now);
+            assert_eq!(sent(&out)[0].0, NAS);
+            let out = m.reply(NAS, 2, Some(json!({"top_hit":right})), None, now);
+            assert_eq!(replies(&out)[0].2.as_ref().unwrap()["top_hit"], right);
+        }
+    }
+
+    #[test]
+    fn cancelled_fallback_cannot_start_and_network_error_is_not_a_miss() {
+        let mut m = prioritized();
+        let now = Instant::now();
+        let cur = Current::default();
+        let q = json!({"query":"test"});
+        m.request(LLMD, Some(1), "play", &q, &cur, now);
+        let out = m.reply(ADAPTER, 1, None, Some(&json!({"reason":"not_found"})), now);
+        assert_eq!(sent(&out)[0].0, NAS);
+        let (answer, out) = m.cancel(LLMD, Some(2), 1, now);
+        assert_eq!(answer.unwrap().unwrap()["cancelled"], true);
+        assert_eq!(sent(&out)[0].1, "provider.cancel");
+        assert!(m
+            .reply(
+                NAS,
+                2,
+                Some(json!({"top_hit":{"ref":"auvren:track:z"}})),
+                None,
+                now
+            )
+            .is_empty());
+        m.request(LLMD, Some(3), "play", &q, &cur, now);
+        let out = m.reply(ADAPTER, 3, None, Some(&json!({"reason":"network"})), now);
+        assert_eq!(reason(&replies(&out)[0].2), "network");
+        assert!(sent(&out).is_empty());
     }
 
     #[test]

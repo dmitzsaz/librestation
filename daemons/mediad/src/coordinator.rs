@@ -321,6 +321,7 @@ impl Coordinator {
         self.seq += 1;
         let seq = self.seq;
         let p = self.owned(client, id)?;
+        let starting = state.is_some_and(PlayState::is_playing) && !p.state.is_playing();
         let mut fx = Vec::new();
         if let Some(s) = state {
             if p.played_seq == 0 && matches!(s, PlayState::Paused | PlayState::Stopped) {
@@ -328,7 +329,7 @@ impl Coordinator {
                 // play button should resume.
                 p.played_seq = seq;
             }
-            if s.is_playing() && !p.state.is_playing() {
+            if starting {
                 p.played_seq = seq;
                 p.paused_by_focus = false;
                 // Started during an assistant focus: attenuate or pause it too.
@@ -356,6 +357,24 @@ impl Coordinator {
         }
         if position_ms.is_some() {
             p.position_ms = position_ms;
+        }
+        // These two sources share the station speakers. Only a new start takes
+        // them over, never a delayed position update from the previous source.
+        let other = match id {
+            "auvren" => Some("tidal"),
+            "tidal" => Some("auvren"),
+            _ => None,
+        };
+        if let Some(other) = other.filter(|_| starting) {
+            if self
+                .players
+                .get(other)
+                .is_some_and(|p| p.state.is_playing() || p.paused_by_focus)
+            {
+                if let Ok(pause) = self.command("pause", Some(other)) {
+                    fx.extend(pause);
+                }
+            }
         }
         self.changed(&mut fx);
         Ok(fx)
@@ -587,6 +606,35 @@ mod tests {
             vec![("tidal".into(), "play".into())]
         );
         assert!(c.update(2, "tidal", None, None, None).is_err()); // not the owner
+    }
+
+    #[test]
+    fn station_sources_pause_each_other_only_on_start() {
+        let mut c = Coordinator::new(0.5);
+        c.register(1, "tidal", caps(), duck()).unwrap();
+        c.register(2, "auvren", caps(), None).unwrap();
+        c.update(1, "tidal", Some(PlayState::Playing), None, None)
+            .unwrap();
+        let fx = c
+            .update(2, "auvren", Some(PlayState::Buffering), None, None)
+            .unwrap();
+        assert_eq!(cmds(&fx), vec![("tidal".into(), "pause".into())]);
+        let stale = c
+            .update(1, "tidal", Some(PlayState::Playing), None, Some(10))
+            .unwrap();
+        assert!(cmds(&stale).is_empty());
+        c.update(1, "tidal", Some(PlayState::Paused), None, None)
+            .unwrap();
+        c.update(2, "auvren", Some(PlayState::Playing), None, None)
+            .unwrap();
+        let (token, _) = c.acquire_focus(7, "assistant", FocusMode::Duck);
+        c.update(2, "auvren", Some(PlayState::Paused), None, None)
+            .unwrap();
+        let fx = c
+            .update(1, "tidal", Some(PlayState::Playing), None, None)
+            .unwrap();
+        assert_eq!(cmds(&fx), vec![("auvren".into(), "pause".into())]);
+        assert!(cmds(&c.release_focus(7, token).unwrap()).is_empty());
     }
 
     #[test]

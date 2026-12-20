@@ -127,7 +127,7 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
         ),
         f(
             "media",
-            "Control playback of whatever plays on the speaker (TIDAL from the speaker or a phone). \
+            "Control playback on the speaker. Auvren supports play, pause and stop. For TIDAL, \
              seek: position_ms (absolute) or delta_ms (+/- relative, e.g. -10000 = back 10 s); restart: current track from \
              the beginning (\"play it again\"); shuffle: on; repeat: mode off|all|one (\"repeat this song\" = one).",
             json!({
@@ -141,11 +141,12 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
         ),
         f(
             "music_search",
-            "Search the music service (TIDAL). Names are searched as written: when the user said a Latin-script name in \
+            "Search for music. Names are searched as written: when the user said a Latin-script name in \
              Russian (\"Рэдиохэд\", \"Мьюз\"), pass the original spelling as query (\"Radiohead\") and other likely \
              spellings in alt_queries (tried in order until something is found). Returns top_hit and per-type pages of \
              items, each with ref (pass it to music_play / music_list) and display (say that).",
             json!({
+                "provider": { "type": "string", "enum": ["tidal","auvren"], "description": "Only when the user names a service. Omit for automatic routing. Auvren searches tracks only." },
                 "query": { "type": "string", "minLength": 1, "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
                 "types": { "type": "array", "items": { "type": "string", "enum": ["track", "album", "artist", "playlist", "mix"] } },
@@ -165,6 +166,7 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
              disconnected). Returns context, now (the first track), length and up to 3 alternatives — confirm briefly \
              with the display strings, mention an alternative only if the hit looks doubtful.",
             json!({
+                "provider": { "type": "string", "enum": ["tidal","auvren"], "description": "Only when the user names a service. Omit for automatic routing. Auvren plays single tracks only." },
                 "ref": { "type": "string" },
                 "query": { "type": "string", "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },

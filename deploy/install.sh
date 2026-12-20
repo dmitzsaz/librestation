@@ -33,7 +33,7 @@ for c in "$ROOT"/deploy/config/*.json; do
   name=$(basename "$c")
   case "$name" in
     hassd.json|mcp.json) continue ;; # The station owns its private keys and tokens.
-    usb.json) put "$c" "/data/librestation/etc/$name" 644 seed ;; # Preserve lsctl usb settings.
+    usb.json|mediad.json) put "$c" "/data/librestation/etc/$name" 644 seed ;; # Keep USB settings and private music servers.
     *) put "$c" "/data/librestation/etc/$name" ;;
   esac
 done

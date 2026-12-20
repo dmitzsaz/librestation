@@ -1,0 +1,370 @@
+//! Seekable HTTP input (including M4A with its sample tables at EOF), a
+//! bounded PCM queue and one speaker writer. A stalled NAS cannot block the
+//! control loop, hold the speaker open on stop, or start a superseded song.
+
+use super::{error, Event, File, Msg};
+use crate::PlayState;
+use ls_hal::alsa::{self, Direction, Pcm};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::thread;
+use std::time::Duration;
+use symphonia::core::formats::{probe::Hint, TrackType};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+
+struct Source {
+    http: ureq::Agent,
+    file: File,
+    pos: u64,
+    body: Option<ureq::BodyReader<'static>>,
+    etag: Option<ureq::http::HeaderValue>,
+}
+
+impl Source {
+    fn open(&mut self) -> io::Result<()> {
+        let mut req = self
+            .http
+            .get(&self.file.url)
+            .header("Accept-Encoding", "identity");
+        if self.pos > 0 {
+            req = req.header("Range", format!("bytes={}-", self.pos));
+            if let Some(tag) = &self.etag {
+                req = req.header("If-Range", tag);
+            }
+        }
+        let response = req.call().map_err(io::Error::other)?;
+        let headers = response.headers();
+        let size = self.file.size;
+        if self.pos == 0 {
+            if response.status() != 200 {
+                return Err(io::Error::other(format!(
+                    "Auvren audio: HTTP {}",
+                    response.status()
+                )));
+            }
+            self.etag = headers.get("etag").cloned();
+        } else {
+            let expected = format!("bytes {}-{}/{size}", self.pos, size - 1);
+            if response.status() != 206
+                || headers.get("content-range").is_none_or(|v| v != &expected)
+            {
+                return Err(io::Error::other(
+                    "Auvren audio changed or invalid byte range",
+                ));
+            }
+        }
+        if headers
+            .get("content-length")
+            .is_some_and(|v| v != &(size - self.pos).to_string())
+        {
+            return Err(io::Error::other("Auvren audio size changed"));
+        }
+        self.body = Some(response.into_body().into_reader());
+        Ok(())
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.file.size || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.body.is_none() {
+            self.open()?;
+        }
+        let len = (self.file.size - self.pos).min(buf.len() as u64) as usize;
+        let n = self.body.as_mut().unwrap().read(&mut buf[..len])?;
+        if n == 0 {
+            return Err(io::Error::other("truncated Auvren audio"));
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.file.size.checked_add_signed(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+        }
+        .ok_or_else(|| io::Error::other("invalid byte offset"))?;
+        if self.pos != pos {
+            self.pos = pos;
+            self.body = None;
+        }
+        Ok(pos)
+    }
+}
+
+impl MediaSource for Source {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.file.size)
+    }
+}
+
+struct Block {
+    samples: Vec<i16>,
+    rate: u32,
+    channels: u32,
+}
+
+type Packet = Result<Block, String>;
+
+fn decode(http: ureq::Agent, file: File, out: &SyncSender<Packet>) -> Result<(), String> {
+    let source = Source {
+        http,
+        file,
+        pos: 0,
+        body: None,
+        etag: None,
+    };
+    let stream = MediaSourceStream::new(Box::new(source), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(&Hint::new(), stream, Default::default(), Default::default())
+        .map_err(|e| e.to_string())?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or("no audio track")?;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or("unknown codec")?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params, &Default::default())
+        .map_err(|e| e.to_string())?;
+    let id = track.id;
+    let mut decoded = false;
+    while let Some(packet) = format.next_packet().map_err(|e| e.to_string())? {
+        if packet.track_id != id {
+            continue;
+        }
+        let audio = decoder.decode(&packet).map_err(|e| e.to_string())?;
+        if audio.frames() == 0 {
+            continue;
+        }
+        let channels = audio.spec().channels().count() as u32;
+        let rate = audio.spec().rate();
+        if !(1..=8).contains(&channels) || !(8000..=384000).contains(&rate) {
+            return Err("unsupported channel count or sample rate".into());
+        }
+        let mut samples = vec![0i16; audio.samples_interleaved()];
+        audio.copy_to_slice_interleaved(&mut samples);
+        if out
+            .send(Ok(Block {
+                samples,
+                rate,
+                channels,
+            }))
+            .is_err()
+        {
+            return Ok(());
+        }
+        decoded = true;
+    }
+    if !decoded {
+        return Err("no audio samples".into());
+    }
+    Ok(())
+}
+
+pub(super) struct Start {
+    pub rid: u64,
+    pub file: File,
+    pub controls: Receiver<String>,
+}
+
+const POLL: Duration = Duration::from_millis(20);
+
+fn play(
+    start: Start,
+    blocks: Receiver<Packet>,
+    pcm: Option<&str>,
+    tx: &Sender<Msg>,
+) -> Result<(), String> {
+    let mut output: Option<Pcm> = None;
+    let mut paused = false;
+    let mut position = Duration::ZERO;
+    let mut reported = None;
+    let mut current: Option<Block> = None;
+    let mut offset = 0;
+    let mut stalls = 0;
+    let report = |state, pos: Duration| {
+        let _ = tx.send(Msg::Auvren(Event::Progress(
+            start.rid,
+            state,
+            pos.as_millis() as u64,
+        )));
+    };
+    loop {
+        // Dropping the control sender (stop, replacement or shutdown) also
+        // drops the block receiver, releasing a decoder blocked on a full FIFO.
+        match start.controls.try_recv() {
+            Err(TryRecvError::Disconnected) => return Ok(()),
+            Ok(cmd) if cmd == "pause" => {
+                output = None;
+                paused = true;
+                report(PlayState::Paused, position);
+            }
+            Ok(cmd) if cmd == "play" => {
+                paused = false;
+                reported = None;
+            }
+            _ => {}
+        }
+        if paused {
+            thread::sleep(POLL);
+            continue;
+        }
+        if current.is_none() {
+            match blocks.recv_timeout(POLL) {
+                Ok(block) => {
+                    current = Some(block?);
+                    offset = 0;
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(mut out) = output {
+                        out.drain();
+                    }
+                    report(PlayState::Stopped, position);
+                    return Ok(());
+                }
+            }
+        }
+        let block = current.as_ref().unwrap();
+        let channels = block.channels as usize;
+        let count = (block.rate / 50) as usize * channels;
+        let end = (offset + count).min(block.samples.len());
+        let frames = if let Some(name) = pcm {
+            if output
+                .as_ref()
+                .is_none_or(|o| o.rate != block.rate || o.channels != block.channels)
+            {
+                alsa::clear_stale_dmix(1024);
+                output = Some(Pcm::open(
+                    name,
+                    Direction::Playback,
+                    block.channels,
+                    block.rate,
+                    100_000,
+                )?);
+            }
+            output
+                .as_mut()
+                .unwrap()
+                .write(&block.samples[offset..end])?
+        } else {
+            (end - offset) / channels
+        };
+        if frames == 0 {
+            stalls += 1;
+            if stalls > 50 {
+                return Err("ALSA accepts no samples".into());
+            }
+            continue;
+        }
+        stalls = 0;
+        if reported.is_none_or(|t| position >= t + Duration::from_secs(1)) {
+            report(PlayState::Playing, position);
+            reported = Some(position);
+        }
+        let elapsed = Duration::from_secs_f64(frames as f64 / block.rate as f64);
+        if pcm.is_none() {
+            thread::sleep(elapsed);
+        }
+        position += elapsed;
+        offset += frames * channels;
+        if offset == block.samples.len() {
+            current = None;
+        }
+    }
+}
+
+pub(super) fn spawn(
+    http: ureq::Agent,
+    pcm: Option<String>,
+    tx: Sender<Msg>,
+) -> (Sender<Start>, thread::JoinHandle<()>) {
+    let (jobs, queue) = mpsc::channel::<Start>();
+    let (decode_tx, decode_rx) = mpsc::channel::<(File, SyncSender<Packet>)>();
+    thread::spawn(move || {
+        for (file, out) in decode_rx {
+            if let Err(e) = decode(http.clone(), file, &out) {
+                let _ = out.send(Err(e));
+            }
+        }
+    });
+    let writer = thread::spawn(move || {
+        for start in queue {
+            let rid = start.rid;
+            let (out, blocks) = mpsc::sync_channel(24);
+            if decode_tx.send((start.file.clone(), out)).is_err() {
+                break;
+            }
+            if let Err(e) = play(start, blocks, pcm.as_deref(), &tx) {
+                let _ = tx.send(Msg::Auvren(Event::Failed(rid, error("unavailable", e))));
+            }
+        }
+    });
+    (jobs, writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn seek_uses_the_file_etag_and_rejects_a_changed_version() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut source = Source {
+            http: ureq::Agent::config_builder().proxy(None).build().into(),
+            file: File {
+                url: format!("http://{}/v1/files/song.m4a", server.local_addr().unwrap()),
+                size: 6,
+            },
+            pos: 0,
+            body: None,
+            etag: None,
+        };
+        let worker = thread::spawn(move || {
+            for offset in [0, 4, 1] {
+                let (mut client, _) = server.accept().unwrap();
+                let headers = BufReader::new(&client)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_lowercase();
+                if offset > 0 {
+                    assert!(headers.contains("if-range: \"file-1\""));
+                    assert!(headers.contains(&format!("range: bytes={offset}-")));
+                }
+                let response = match offset {
+                    0 => "200 OK\r\nETag: \"file-1\"\r\nContent-Length: 6\r\n\r\nabcdef",
+                    4 => "206 Partial Content\r\nContent-Range: bytes 4-5/6\r\nContent-Length: 2\r\n\r\nef",
+                    _ => "200 OK\r\nETag: \"file-2\"\r\nContent-Length: 6\r\n\r\nxyzxyz",
+                };
+                write!(client, "HTTP/1.1 {response}").unwrap();
+            }
+        });
+        let mut buf = [0; 2];
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ab");
+        source.seek(SeekFrom::End(-2)).unwrap();
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ef");
+        source.seek(SeekFrom::Start(1)).unwrap();
+        assert!(source.read_exact(&mut buf).is_err());
+        worker.join().unwrap();
+    }
+}

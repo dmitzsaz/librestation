@@ -113,7 +113,9 @@ impl Pcm {
                 SND_PCM_ACCESS_RW_INTERLEAVED,
                 channels,
                 rate,
-                0,
+                // Orion mixes at 48 kHz. Let the playback plug convert music
+                // at its native rate, while capture must match VQE exactly.
+                c_int::from(dir == Direction::Playback),
                 latency_us,
             )
         };

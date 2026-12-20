@@ -16,6 +16,7 @@
 //! answered later: mediad sends `provider.request {rid, method, params, deadline_ms}` to the
 //! adapter and answers the caller when `provider.reply {rid, result|error}` comes back.
 
+mod auvren;
 mod coordinator;
 mod ducker;
 mod music;
@@ -31,6 +32,7 @@ use music::{Current, Music, Out};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -52,12 +54,16 @@ struct Config {
 struct MusicConfig {
     /// Provider for `music.*` requests that name none.
     default_provider: String,
+    fallback_providers: Vec<String>,
+    auvren: Option<auvren::Config>,
 }
 
 impl Default for MusicConfig {
     fn default() -> Self {
         MusicConfig {
             default_provider: "tidal".into(),
+            fallback_providers: vec![],
+            auvren: None,
         }
     }
 }
@@ -78,6 +84,7 @@ impl Default for Config {
 enum Msg {
     Api(ServerMsg),
     Maind(LinkEvent),
+    Auvren(auvren::Event),
 }
 
 struct Daemon {
@@ -85,6 +92,7 @@ struct Daemon {
     coord: Coordinator,
     visuals: visual::Visuals,
     music: Music,
+    auvren: Option<auvren::Provider>,
     ducker: ducker::Ducker,
     maind: Link,
 }
@@ -111,6 +119,10 @@ impl Daemon {
                     cmd,
                 } => {
                     log::info!("-> {player}: {cmd}");
+                    if client == auvren::CLIENT {
+                        self.auvren_command(cmd);
+                        continue;
+                    }
                     self.api.send_to(
                         client,
                         "player.command",
@@ -148,6 +160,11 @@ impl Daemon {
     fn run_music(&mut self, out: Vec<Out>) {
         for o in out {
             match o {
+                Out::Send {
+                    client: auvren::CLIENT,
+                    event,
+                    data,
+                } => self.auvren_request(event, data),
                 Out::Send {
                     client,
                     event,
@@ -271,6 +288,13 @@ impl Daemon {
                 }
                 let block = p.get("provider").cloned();
                 let p: P = params(p)?;
+                if self.auvren.is_some()
+                    && client != auvren::CLIENT
+                    && (p.player == "auvren"
+                        || block.as_ref().is_some_and(|b| b["name"] == "auvren"))
+                {
+                    return Err(RpcError::refused("auvren is a built-in player"));
+                }
                 if let Some(d) = &p.duck {
                     self.ducker.register(&d.control, d.max);
                 }
@@ -282,8 +306,10 @@ impl Daemon {
                 let out = self.music.register(client, &p.player, block.as_ref());
                 self.run_music(out);
                 // Tell the adapter the current global volume right away.
-                if let Ok(v) = self.maind.call("volume.get", Value::Null) {
-                    self.api.send_to(client, "media.volume", v);
+                if client != auvren::CLIENT {
+                    if let Ok(v) = self.maind.call("volume.get", Value::Null) {
+                        self.api.send_to(client, "media.volume", v);
+                    }
                 }
                 Ok(json!({ "player": p.player }))
             }
@@ -385,6 +411,12 @@ fn duck() -> FocusMode {
     FocusMode::Duck
 }
 
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
 fn main() {
     ls_ipc::init_logging("mediad");
     let args: Vec<String> = std::env::args().collect();
@@ -411,6 +443,20 @@ fn main() {
         (HwMode::Sim, _) => Box::new(SimMixer::default()),
     };
     let (tx, rx) = mpsc::channel();
+    let auvren = cfg.music.auvren.map(|config| {
+        let output = cfg.mode == HwMode::Device && cfg.outputs.audio;
+        if output {
+            // Close the shared speaker dmix on a supervisor restart.
+            unsafe {
+                libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+                libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+            }
+        }
+        auvren::Provider::spawn(config, output, tx.clone()).unwrap_or_else(|e| {
+            log::error!("Auvren config: {e}");
+            std::process::exit(2);
+        })
+    });
     let api = match Server::bind(socket_path(services::MEDIAD), tx.clone(), Msg::Api) {
         Ok(s) => s,
         Err(e) => {
@@ -430,11 +476,16 @@ fn main() {
         coord: Coordinator::new(cfg.duck_fraction),
         visuals: visual::Visuals::default(),
         music: Music::new(&cfg.music.default_provider),
+        auvren,
         ducker: ducker::Ducker::new(mixer, Duration::from_millis(cfg.duck_ramp_ms)),
         maind,
     };
+    d.music.fallback_providers = cfg.music.fallback_providers;
+    if d.auvren.is_some() {
+        d.register_auvren();
+    }
     log::info!("mediad ready on {}", d.api.path().display());
-    loop {
+    while !STOP.load(Ordering::Relaxed) {
         let mut timeout = if d.ducker.busy() {
             Duration::from_millis(20)
         } else {
@@ -444,6 +495,7 @@ fn main() {
             timeout = timeout.min(t.saturating_duration_since(Instant::now()));
         }
         match rx.recv_timeout(timeout) {
+            Ok(Msg::Auvren(event)) => d.auvren_event(event),
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
                 if let Some(r) = d.handle(client, req.id, &req.method, &req.params) {
                     if let Err(e) = &r {
@@ -476,5 +528,8 @@ fn main() {
         let out = d.music.tick(Instant::now());
         d.run_music(out);
         d.ducker.tick(Instant::now());
+    }
+    if let Some(a) = d.auvren {
+        a.shutdown();
     }
 }
