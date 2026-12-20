@@ -90,6 +90,10 @@ impl Assistant {
         self.pending_delegations
     }
 
+    pub fn can_announce(&self, dnd: bool) -> bool {
+        self.state == State::Idle && !self.mic_muted && !dnd
+    }
+
     pub fn input(&mut self, i: Input) -> Vec<Cmd> {
         use Input::*;
         use State::*;

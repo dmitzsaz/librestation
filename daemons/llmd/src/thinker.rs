@@ -279,7 +279,13 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
 impl Thinker {
     /// Answers one delegated request or ends the current conversation.
     /// `context`: facts about the place and time for the instructions.
-    pub fn answer(&self, request: &str, recent: &[Turn], context: &str) -> Result<Answer, String> {
+    pub fn answer(
+        &self,
+        request: &str,
+        recent: &[Turn],
+        context: &str,
+        mcp: &crate::mcp::Catalog,
+    ) -> Result<Answer, String> {
         let mut prompt = String::new();
         if !recent.is_empty() {
             prompt += "<conversation>\n";
@@ -318,6 +324,9 @@ impl Thinker {
         if home.is_some() {
             instructions.push_str(hass::THINK);
         }
+        if !mcp.is_empty() {
+            instructions.push_str(crate::mcp::THINK);
+        }
         let mut input = vec![
             json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": prompt }] }),
         ];
@@ -333,6 +342,7 @@ impl Thinker {
                 if home.is_some() {
                     tools.extend(hass::definitions());
                 }
+                tools.extend(mcp.definitions());
             }
             let items = self.respond(&instructions, &input, &tools)?;
             // A generic delegation may convey the user's intent in free text.
@@ -359,8 +369,11 @@ impl Thinker {
                             it["arguments"].as_str().unwrap_or("{}"),
                             it["call_id"].clone(),
                         );
-                        let args: Value = serde_json::from_str(args).unwrap_or(json!({}));
+                        let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
                         let out = match (&mut home, name) {
+                            (_, n) if n.starts_with("mcp__") && round < MAX_TOOL_ROUNDS => {
+                                mcp.call(n, &args)
+                            }
                             (Some(h), "hass_list" | "hass_control") => h.call(name, &args),
                             _ => self.tool(name, &args),
                         }

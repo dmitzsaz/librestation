@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ls-ipc",
+    "crates/ls-mcp",
     "crates/ls-hal",
     "crates/ls-vqe",
     "crates/ls-wake",
@@ -28,6 +29,7 @@ libc = "0.2"
 libloading = "0.8"
 log = { version = "0.4", features = ["std"] }
 ls-ipc = { path = "crates/ls-ipc" }
+ls-mcp = { path = "crates/ls-mcp" }
 ls-hal = { path = "crates/ls-hal" }
 ls-vqe = { path = "crates/ls-vqe" }
 ls-wake = { path = "crates/ls-wake" }

@@ -1,0 +1,303 @@
+use ls_mcp::{follow, oauth, Auth, Outcome, Server, Session, Store, Wake};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::thread;
+use url::{form_urlencoded, Url};
+
+struct Request {
+    headers: String,
+    body: Vec<u8>,
+}
+impl Request {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+    fn form(&self, key: &str) -> String {
+        form_urlencoded::parse(&self.body)
+            .find(|(k, _)| k == key)
+            .unwrap()
+            .1
+            .into_owned()
+    }
+}
+
+type Reply = (u16, String, String);
+fn json_reply(value: Value) -> Reply {
+    (
+        200,
+        "Content-Type: application/json".into(),
+        value.to_string(),
+    )
+}
+fn reply(req: &Request, result: Value) -> Reply {
+    json_reply(json!({"jsonrpc":"2.0","id":req.json()["id"],"result":result}))
+}
+
+fn serve(
+    count: usize,
+    f: impl Fn(usize, &str, Request) -> Reply + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    let join = thread::spawn(move || {
+        for (i, s) in listener.incoming().take(count).enumerate() {
+            let mut s = s.unwrap();
+            let mut reader = BufReader::new(&s);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+            }
+            let headers = headers.to_ascii_lowercase();
+            let n = headers
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap_or("0")
+                .parse()
+                .unwrap();
+            let mut body = vec![0; n];
+            reader.read_exact(&mut body).unwrap();
+            let (code, extra, text) = f(i, &base, Request { headers, body });
+            write!(s,"HTTP/1.1 {code} Test\r\n{extra}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len()).unwrap();
+        }
+    });
+    (url, join)
+}
+
+fn init() -> Value {
+    json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})
+}
+
+#[test]
+fn http_session_pagination_sse_allowlist_and_no_repeat_after_failure() {
+    let (url, join) = serve(7, |i, _, req| {
+        assert!(req.headers.contains("authorization: bearer test-only"));
+        if i != 0 {
+            assert!(req.headers.contains("mcp-session-id: test-session"));
+            assert!(req.headers.contains("mcp-protocol-version: 2025-06-18"));
+        }
+        if i == 6 {
+            assert!(req.headers.starts_with("delete "));
+            return (204, "X-Test: done".into(), String::new());
+        }
+        let msg = req.json();
+        assert_eq!(msg["jsonrpc"], "2.0");
+        match i {
+            0 => {
+                assert_eq!(msg["method"], "initialize");
+                let mut r = reply(&req, init());
+                r.1.push_str("\r\nMcp-Session-Id: test-session");
+                r
+            }
+            1 => {
+                assert_eq!(msg["method"], "notifications/initialized");
+                assert!(msg.get("id").is_none());
+                (202, "X-Test: accepted".into(), String::new())
+            }
+            2 => reply(
+                &req,
+                json!({"tools":[{"name":"disabled","inputSchema":{"type":"object"}}],"nextCursor":"p2"}),
+            ),
+            3 => {
+                assert_eq!(msg["params"]["cursor"], "p2");
+                reply(
+                    &req,
+                    json!({"tools":[{"name":"echo.one","inputSchema":{"type":"object"}}]}),
+                )
+            }
+            4 => {
+                assert_eq!(
+                    msg["params"],
+                    json!({"name":"echo.one","arguments":{"value":15}})
+                );
+                let r = reply(
+                    &req,
+                    json!({"structuredContent":{"runId":"r"},"content":[{"type":"image","data":"ignored"}]}),
+                );
+                (200,"Content-Type: text/event-stream; charset=utf-8".into(),
+                 format!(": keepalive\r\n\r\ndata: \r\n\r\ndata: {{\"method\":\"notifications/progress\"}}\r\n\r\ndata: {}\r\n\r\n",r.2))
+            }
+            _ => (
+                500,
+                "Content-Type: text/plain".into(),
+                "secret bearer test-only".into(),
+            ),
+        }
+    });
+    let server = Server {
+        url,
+        auth: Auth::Bearer("test-only".into()),
+        allowed_tools: Some(["echo.one".into()].into()),
+        ..Server::default()
+    };
+    let mut session = Session::connect(&Store::default(), "demo", &server).unwrap();
+    assert_eq!(session.tools().len(), 1);
+    assert!(session.call("disabled", &json!({})).is_err());
+    assert!(session.call("echo.one", &json!(null)).is_err());
+    let (text, id) = session
+        .call_tracked("echo.one", &json!({"value":15}))
+        .unwrap();
+    assert_eq!(id.as_deref(), Some("r"));
+    assert!(!text.contains("ignored"));
+    assert_eq!(
+        session.call("echo.one", &json!({})).unwrap_err(),
+        "MCP HTTP 500"
+    );
+    drop(session);
+    join.join().unwrap();
+}
+
+#[test]
+fn authorization_code_pkce_and_rotating_refresh_on_401() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ring::digest::{digest, SHA256};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, join) = serve(10, move |i, base, req| {
+        let endpoint = format!("{base}/mcp");
+        match i {
+            0 => (
+                401,
+                format!(
+                    "WWW-Authenticate: Bearer resource_metadata=\"{base}/prm\", scope=\"read\""
+                ),
+                String::new(),
+            ),
+            1 => {
+                assert!(req.headers.starts_with("get /prm "));
+                json_reply(json!({"resource":endpoint,"authorization_servers":[base]}))
+            }
+            2 => json_reply(
+                json!({"issuer":base,"authorization_endpoint":format!("{base}/auth"),
+                "token_endpoint":format!("{base}/token"),"registration_endpoint":format!("{base}/register"),
+                "code_challenge_methods_supported":["S256"]}),
+            ),
+            3 => {
+                assert_eq!(req.json()["token_endpoint_auth_method"], "none");
+                json_reply(json!({"client_id":"test-app"}))
+            }
+            4 => {
+                assert_eq!(req.form("grant_type"), "authorization_code");
+                assert_eq!(req.form("resource"), endpoint);
+                assert_eq!(req.form("client_id"), "test-app");
+                assert_eq!(req.form("code"), "ok");
+                assert_eq!(
+                    rx.recv().unwrap(),
+                    URL_SAFE_NO_PAD.encode(digest(&SHA256, req.form("code_verifier").as_bytes()))
+                );
+                json_reply(
+                    json!({"access_token":"token1","refresh_token":"rotate1","token_type":"Bearer"}),
+                )
+            }
+            5 => {
+                assert!(req.headers.contains("authorization: bearer token1"));
+                (401, "Content-Type: text/plain".into(), String::new())
+            }
+            6 => {
+                assert_eq!(req.form("grant_type"), "refresh_token");
+                assert_eq!(req.form("refresh_token"), "rotate1");
+                assert_eq!(req.form("resource"), endpoint);
+                json_reply(
+                    json!({"access_token":"token2","refresh_token":"rotate2","token_type":"Bearer"}),
+                )
+            }
+            7 => {
+                assert!(req.headers.contains("authorization: bearer token2"));
+                reply(&req, init())
+            }
+            8 => (202, "X-Test: accepted".into(), String::new()),
+            _ => reply(&req, json!({"tools":[]})),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().join("mcp.json"));
+    let mut s = Server {
+        url: format!("{url}/mcp"),
+        ..Server::default()
+    };
+    let login = oauth::Login::start(&s, None, oauth::REDIRECT, None).unwrap();
+    let query = |key: &str| {
+        login
+            .authorization_url
+            .query_pairs()
+            .find(|(k, _)| k == key)
+            .unwrap()
+            .1
+            .into_owned()
+    };
+    assert_eq!(query("scope"), "read");
+    tx.send(query("code_challenge")).unwrap();
+    let mut redirect = Url::parse(oauth::REDIRECT).unwrap();
+    redirect.query_pairs_mut().extend_pairs([
+        ("state", query("state").as_str()),
+        ("code", "ok"),
+        ("iss", &url),
+    ]);
+    s.auth = Auth::OAuth(Some(login.finish(redirect.as_str()).unwrap()));
+    store
+        .edit(|cfg| {
+            cfg.servers.insert("test".into(), s.clone());
+            Ok(())
+        })
+        .unwrap();
+    Session::connect(&store, "test", &s).unwrap();
+    let file = std::fs::read_to_string(&store.0).unwrap();
+    assert!(file.contains("rotate2") && !file.contains("rotate1"));
+    assert_eq!(
+        std::fs::metadata(&store.0).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    join.join().unwrap();
+}
+
+#[test]
+fn t3_stream_filters_and_resumes_from_heartbeat() {
+    let (url, join) = serve(2, |i, _, req| {
+        assert!(req.headers.contains("mcp-name: thread.run_settled"));
+        assert!(req.headers.contains("mcp-method: events/stream"));
+        assert!(req.headers.contains("mcp-protocol-version: 2026-07-28"));
+        let args = &req.json()["params"];
+        assert_eq!(args["arguments"]["projectIds"], json!(["abc"]));
+        assert_eq!(
+            args["cursor"],
+            if i == 0 { Value::Null } else { json!("next") }
+        );
+        let event = |kind: &str, project: &str, cursor: &str| {
+            let data = json!({"jsonrpc":"2.0","method":format!("notifications/events/{kind}"),
+                "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1},"cursor":cursor,
+                    "name":"thread.run_settled","data":{"type":"thread.run_settled","projectId":project,
+                    "runId":"run1","outcome":"completed"}}});
+            format!("data: {data}\n\n")
+        };
+        let mut body = event("active", "", "active");
+        if i == 0 {
+            body += &event("event", "different", "event");
+            body += &event("heartbeat", "", "next");
+        } else {
+            body += &event("event", "abc", "done");
+        }
+        (200, "Content-Type: text/event-stream".into(), body)
+    });
+    let s = Server {
+        url,
+        wake: Wake::Project("abc".into()),
+        ..Server::default()
+    };
+    let mut cursor = None;
+    let store = Store::default();
+    assert!(follow(&store, "test", &s, &mut cursor, |e| {
+        assert!(e.is_none());
+        true
+    })
+    .is_err());
+    let mut received = None;
+    follow(&store, "test", &s, &mut cursor, |e| {
+        received = e;
+        received.is_none()
+    })
+    .unwrap();
+    assert_eq!(received.unwrap().outcome, Outcome::Completed);
+    assert_eq!(cursor.as_deref(), Some("done"));
+    join.join().unwrap();
+}

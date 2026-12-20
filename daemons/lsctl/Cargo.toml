@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 ls-ipc.workspace = true
+ls-mcp.workspace = true
 rpassword = "7.5"
 serde_json.workspace = true
 

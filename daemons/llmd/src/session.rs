@@ -82,10 +82,7 @@ impl LiveSession for LoopbackSession {
             Some(VadEvent::Start) => self.pending.push(SessionEvent::UserSpeaking),
             Some(VadEvent::EndAfter(800)) => {
                 self.pending.push(SessionEvent::UserTurn(String::new()));
-                self.pending.push(SessionEvent::AssistantSpeaking);
-                self.pending.push(SessionEvent::Audio(chime(24000)));
-                self.pending
-                    .push(SessionEvent::AssistantTurn("(chime)".into()));
+                self.append("", Channel::Speak, None);
             }
             _ => {}
         }
@@ -100,7 +97,15 @@ impl LiveSession for LoopbackSession {
     fn output_rate(&self) -> u32 {
         24000
     }
-    fn append(&mut self, _text: &str, _channel: Channel, _delegation: Option<&str>) {}
+    fn append(&mut self, _text: &str, channel: Channel, _delegation: Option<&str>) {
+        if !self.closed && channel == Channel::Speak {
+            self.pending.push(SessionEvent::AssistantSpeaking);
+            self.pending
+                .push(SessionEvent::Audio(chime(self.output_rate())));
+            self.pending
+                .push(SessionEvent::AssistantTurn("(chime)".into()));
+        }
+    }
     fn close(&mut self) {
         self.closed = true;
         self.pending.clear();

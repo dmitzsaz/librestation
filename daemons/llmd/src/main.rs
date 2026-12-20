@@ -28,6 +28,7 @@ mod debug;
 mod g711;
 mod gptlive;
 mod hass;
+mod mcp;
 mod net;
 mod search;
 mod session;
@@ -245,6 +246,10 @@ struct Daemon {
     assistant: Assistant,
     factory: Box<dyn SessionFactory>,
     thinker: Option<Arc<Thinker>>,
+    mcp: mcp::Registry,
+    announcement: Option<ls_mcp::Outcome>,
+    next_announcement: Instant,
+    dnd: bool,
     /// The start-of-conversation sound (mono samples, rate) and the player still playing it.
     earcon: Vec<(Vec<i16>, u32)>,
     earcon_player: Option<Player>,
@@ -375,6 +380,13 @@ impl Daemon {
     }
 
     fn input(&mut self, i: Input) {
+        if self.announcement.is_some()
+            && self.assistant.state != State::Idle
+            && i == Input::Activate
+        {
+            // Button/wake word starts a normal conversation, with its own session.
+            self.input(Input::Cancel);
+        }
         let before = self.assistant.state;
         let cmds = self.assistant.input(i.clone());
         if self.assistant.state != before {
@@ -451,7 +463,9 @@ impl Daemon {
                 }
             }
             Cmd::OpenSession => {
-                self.play_earcon();
+                if self.announcement.is_none() {
+                    self.play_earcon();
+                }
                 self.open_session();
             }
             Cmd::CloseSession => {
@@ -459,6 +473,7 @@ impl Daemon {
                     s.close();
                 }
                 self.call_started = None;
+                self.announcement = None;
                 self.typed = None;
                 self.finish_pending = false;
             }
@@ -499,15 +514,23 @@ impl Daemon {
     }
 
     fn open_session(&mut self) {
-        match self.factory.open(&developer_brief(&format!(
-            "{}{}",
-            persona(&self.cfg),
-            self.place_text()
-        ))) {
+        let brief = if self.announcement.is_some() {
+            "This is a one-way notification. Speak only the supplied announcement once. Never delegate, ask questions or take actions.".into()
+        } else {
+            developer_brief(&format!(
+                "{}{}\n{}",
+                persona(&self.cfg),
+                self.place_text(),
+                self.mcp.brief()
+            ))
+        };
+        match self.factory.open(&brief) {
             Ok(mut s) => {
                 self.gen += 1;
-                let pre: Vec<i16> = self.preroll.iter().copied().collect();
-                s.send_audio(&pre);
+                if self.announcement.is_none() {
+                    let pre: Vec<i16> = self.preroll.iter().copied().collect();
+                    s.send_audio(&pre);
+                }
                 self.session = Some(s);
                 self.history.clear();
                 self.call_started = Some(Instant::now());
@@ -531,10 +554,11 @@ impl Daemon {
         }
         // (The wake word gets the microphone straight from the capture thread.)
         let now = Instant::now();
-        let gate = self.cfg.half_duplex
-            && self.loud_until.is_some_and(|t| {
-                now < t + PLAYBACK_SLACK + Duration::from_millis(self.cfg.echo_tail_ms as u64)
-            });
+        let gate = self.announcement.is_some()
+            || self.cfg.half_duplex
+                && self.loud_until.is_some_and(|t| {
+                    now < t + PLAYBACK_SLACK + Duration::from_millis(self.cfg.echo_tail_ms as u64)
+                });
         let out = if gate { vec![0; pcm.len()] } else { pcm };
         if let Some(s) = self.session.as_mut() {
             if let Some(d) = &self.debug {
@@ -598,9 +622,10 @@ impl Daemon {
         };
         let recent: Vec<Turn> = self.history.iter().cloned().collect();
         let context = format!("{}{}", persona(&self.cfg), self.place_text());
+        let mcp = self.mcp.snapshot();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let result = t.answer(&text, &recent, &context);
+            let result = t.answer(&text, &recent, &context, &mcp);
             match &result {
                 Ok(Answer::Speak(a)) => {
                     log::info!("thought ({:.1}s): {a}", started.elapsed().as_secs_f32())
@@ -672,6 +697,15 @@ impl Daemon {
     }
 
     fn tick(&mut self, now: Instant) {
+        if self.assistant.can_announce(self.dnd) && now >= self.next_announcement {
+            if let Some(outcome) = self.mcp.take_notice() {
+                self.next_announcement = now + Duration::from_secs(15);
+                self.api
+                    .emit("assistant.mcp_completion", json!({"outcome":outcome}));
+                self.announcement = Some(outcome);
+                self.input(Input::Activate);
+            }
+        }
         let events = self.session.as_mut().map(|s| s.poll()).unwrap_or_default();
         for e in events {
             match e {
@@ -683,6 +717,20 @@ impl Daemon {
                 SessionEvent::Ready => {
                     log::info!("conversation started");
                     self.input(Input::Ready);
+                    if let Some(outcome) = self.announcement {
+                        // Only fixed text derived from the validated outcome reaches the voice.
+                        // The callback cannot provide a prompt or invoke a tool.
+                        let text = match outcome {
+                            ls_mcp::Outcome::Completed => "Задача в T3 Code выполнена.",
+                            ls_mcp::Outcome::Failed => "Задача в T3 Code завершилась с ошибкой.",
+                            ls_mcp::Outcome::Interrupted => "Выполнение задачи в T3 Code прервано.",
+                            ls_mcp::Outcome::Cancelled => "Задача в T3 Code отменена.",
+                        };
+                        self.input(Input::UserTurn);
+                        if let Some(session) = self.session.as_mut() {
+                            session.append(text, Channel::Speak, None);
+                        }
+                    }
                 }
                 SessionEvent::UserSpeaking => {
                     self.user_speaking = true;
@@ -700,6 +748,9 @@ impl Daemon {
                 SessionEvent::AssistantTurn(t) => {
                     self.remember(false, t);
                     self.input(Input::AssistantTurn);
+                    if self.announcement.is_some() {
+                        self.finish_pending = true;
+                    }
                 }
                 SessionEvent::Audio(_) if self.suppress_answer => {}
                 SessionEvent::Audio(pcm) => {
@@ -728,6 +779,7 @@ impl Daemon {
                         self.input(Input::AnswerAudio);
                     }
                 }
+                SessionEvent::Delegation { .. } if self.announcement.is_some() => {}
                 SessionEvent::Delegation { id, text } => self.delegation(id, text),
                 SessionEvent::Closed(why) => {
                     log::warn!("session closed: {why}");
@@ -1168,7 +1220,7 @@ fn main() {
     let maind = Link::spawn(
         "maind",
         socket_path(services::MAIND),
-        vec!["assistant.".into(), "mic.".into()],
+        vec!["assistant.".into(), "mic.".into(), "dnd.".into()],
         tx.clone(),
         Msg::Maind,
     );
@@ -1303,6 +1355,10 @@ fn main() {
         assistant: Assistant::default(),
         factory,
         thinker,
+        mcp: mcp::Registry::default(),
+        announcement: None,
+        next_announcement: Instant::now(),
+        dnd: true,
         debug,
         earcon: Vec::new(),
         earcon_player: None,
@@ -1326,6 +1382,9 @@ fn main() {
         delegations_seen: 0,
         typed: None,
     };
+    if let Err(e) = d.mcp.reload() {
+        log::warn!("MCP disabled: {e}");
+    }
     d.earcon = load_earcons(&d.cfg.earcon);
     log::info!(
         "llmd ready on {} (session {}, voice from {})",
@@ -1337,6 +1396,8 @@ fn main() {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
                 let r = match req.method.as_str() {
+                    "mcp.status" => Ok(d.mcp.status()),
+                    "mcp.reload" => d.mcp.reload().map_err(RpcError::refused),
                     "assistant.status" => Ok(json!({
                         "state": d.assistant.state,
                         "focus": d.focus_token.map(|(_, t)| t),
@@ -1352,6 +1413,9 @@ fn main() {
                         Ok(Value::Null)
                     }
                     // Typed input for testing; `context: true` adds silent background facts.
+                    "assistant.say" if d.announcement.is_some() => {
+                        Err(RpcError::refused("announcement in progress"))
+                    }
                     "assistant.say" => match (req.params["text"].as_str(), d.session.as_mut()) {
                         (Some(t), Some(s)) if req.params["context"].as_bool() == Some(true) => {
                             s.append(t, Channel::Silent, None);
@@ -1394,12 +1458,22 @@ fn main() {
                 "assistant.activate" => d.input(Input::Activate),
                 "assistant.cancel" => d.input(Input::Cancel),
                 "mic.muted" => d.input(Input::MicMuted(e.data["muted"].as_bool().unwrap_or(false))),
+                "dnd.changed" => {
+                    d.dnd = e.data["on"] != false;
+                    if d.dnd && d.announcement.is_some() {
+                        d.input(Input::Cancel);
+                    }
+                }
                 _ => {}
             },
             Ok(Msg::Maind(LinkEvent::Connected)) => {
                 if let Ok(v) = d.maind.call("mic.get", Value::Null) {
                     d.input(Input::MicMuted(v["muted"].as_bool().unwrap_or(false)));
                 }
+                d.dnd = !d
+                    .maind
+                    .call("dnd.get", Value::Null)
+                    .is_ok_and(|v| v["on"] == false);
                 if let Ok(v) = d.maind.call("geo.get", Value::Null) {
                     let s = |x: &Value| x.as_str().map(str::to_string);
                     let place = Place {
@@ -1445,7 +1519,13 @@ fn main() {
                     d.exec(Cmd::AcquireFocus);
                 }
             }
-            Ok(Msg::Maind(_)) | Ok(Msg::Mediad(_)) => {}
+            Ok(Msg::Maind(LinkEvent::Disconnected)) => {
+                d.dnd = true;
+                if d.announcement.is_some() {
+                    d.input(Input::Cancel);
+                }
+            }
+            Ok(Msg::Mediad(_)) => {}
             Ok(Msg::Voice(pcm)) => d.on_voice(pcm),
             Ok(Msg::Wake(hit)) => {
                 log::info!("wake word «{}» ({:.3})", hit.word, hit.probability);

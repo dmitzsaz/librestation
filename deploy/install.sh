@@ -31,7 +31,7 @@ put "$ROOT/deploy/config/daemons" /data/librestation/etc/daemons
 for c in "$ROOT"/deploy/config/*.json; do
   name=$(basename "$c")
   case "$name" in
-    hassd.json) continue ;; # The station owns its TLS private key and pairing token.
+    hassd.json|mcp.json) continue ;; # The station owns its private keys and tokens.
     usb.json) put "$c" "/data/librestation/etc/$name" 644 seed ;; # Preserve lsctl usb settings.
     *) put "$c" "/data/librestation/etc/$name" ;;
   esac

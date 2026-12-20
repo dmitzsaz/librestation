@@ -17,6 +17,7 @@ audio-debug = []
 # Time zones for the world_time/holidays tools; the tz database is bundled (no zoneinfo on the station).
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-fat", "tzdb-bundle-always"] }
 ls-ipc.workspace = true
+ls-mcp.workspace = true
 ls-hal.workspace = true
 ls-wake.workspace = true
 serde.workspace = true

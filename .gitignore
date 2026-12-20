@@ -8,6 +8,7 @@ __pycache__/
 # Vendor-derived files (Yandex Quasar configs) and local machine settings: never committed.
 /deploy/private/
 /deploy/config/hassd.json
+/deploy/config/mcp.json
 /tools/station.env
 # Docs stay local until they are reviewed for publishing.
 /docs/

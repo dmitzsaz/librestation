@@ -7,9 +7,11 @@
 //! lsctl wifi --help                         manage the station's saved Wi-Fi networks
 //! lsctl usb --help                          configure USB Host at boot on Orion
 //! lsctl show <art.txt> [seconds=5]           show 12×21 ASCII art (`#` on, `+` half) on the screen
+//! lsctl mcp --help                          manage the voice assistant's MCP servers
 //! ```
 //! `<service>` is `maind`, `mediad`, `ambilightd`, `llmd`, `hassd` or a socket path.
 
+mod mcp;
 mod usb;
 mod wifi;
 
@@ -30,6 +32,9 @@ fn sock(s: &str) -> PathBuf {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "mcp") {
+        return mcp::run(&args[1..]).map_err(|e| format!("mcp: {e}"));
+    }
     if args.first().is_some_and(|s| s == "wifi") {
         return wifi::run(&args[1..]).map_err(|e| format!("wifi: {e}"));
     }
@@ -37,7 +42,7 @@ fn run() -> Result<(), String> {
         return usb::run(&args[1..]).map_err(|e| format!("usb: {e}"));
     }
     let (Some(service), Some(cmd)) = (args.first(), args.get(1)) else {
-        return Err("usage: lsctl <service> <method> [json] | lsctl <service> watch [topics] | lsctl voice <seconds> <out.raw> [history_ms] | lsctl show <art.txt> [seconds] | lsctl wifi --help | lsctl usb --help".into());
+        return Err("usage: lsctl <service> <method> [json] | lsctl <service> watch [topics] | lsctl voice <seconds> <out.raw> [history_ms] | lsctl show <art.txt> [seconds] | lsctl wifi --help | lsctl usb --help | lsctl mcp --help".into());
     };
     if service == "voice" {
         let secs: f64 = cmd.parse().map_err(|_| "seconds")?;
