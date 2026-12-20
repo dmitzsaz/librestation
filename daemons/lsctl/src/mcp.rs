@@ -7,7 +7,7 @@ use std::time::Duration;
 
 const HELP: &str = "\
 lsctl mcp [list]                    Saved servers (no credentials or URL paths)
-lsctl mcp status                    Live tool names and errors from llmd
+lsctl mcp status                    Live descriptions, tools and errors from llmd
 lsctl mcp add NAME URL [options]    Register a Streamable HTTP(S) endpoint
 lsctl mcp set NAME [options]        Change settings without changing the URL
 lsctl mcp enable|disable NAME       Connect or pause without removing settings
@@ -19,7 +19,7 @@ lsctl mcp call NAME TOOL [JSON]     Execute an allowed tool with JSON arguments
 lsctl mcp reload                    Reload the file after manual edits
 
 Options for add/set:
-  --description TEXT                Tell the voice assistant when to delegate
+  --description TEXT                Override the MCP description ('' resets)
   --allow TOOL,TOOL                 Allow only these names (default '*' = all)
   --timeout-ms N                    Request deadline (default 15000)
   --wake own|all|project:ID|thread:ID|off

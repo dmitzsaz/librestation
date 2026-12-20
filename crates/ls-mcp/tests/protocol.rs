@@ -84,7 +84,10 @@ fn connection_loss_retries_discovery_but_never_replays_a_tool() {
             }
             1 => {
                 assert_eq!(method, "initialize");
-                reply(&req, init())
+                let mut data = init();
+                data["serverInfo"] =
+                    json!({"name":"jobs","title":"Studio","description":"Render video"});
+                reply(&req, data)
             }
             2 => (202, "X-Test: accepted".into(), String::new()),
             _ => {
@@ -101,8 +104,10 @@ fn connection_loss_retries_discovery_but_never_replays_a_tool() {
         ..Server::default()
     };
     let mut session = Session::connect(&Store::default(), "test", &server).unwrap();
+    assert_eq!(session.description(), "Studio — Render video");
     assert!(session.call("launch", &json!({})).is_err());
     session.refresh().unwrap();
+    assert_eq!(session.description(), "Studio — Render video");
     join.join().unwrap();
 }
 
@@ -140,7 +145,7 @@ fn http_session_pagination_sse_allowlist_and_no_repeat_after_failure() {
                 assert_eq!(msg["params"]["cursor"], "p2");
                 reply(
                     &req,
-                    json!({"tools":[{"name":"echo.one","inputSchema":{"type":"object"}}]}),
+                    json!({"tools":[{"name":"echo.one","description":"Echo one value. Include a number.","inputSchema":{"type":"object"}}]}),
                 )
             }
             4 => {
@@ -170,6 +175,7 @@ fn http_session_pagination_sse_allowlist_and_no_repeat_after_failure() {
     };
     let mut session = Session::connect(&Store::default(), "demo", &server).unwrap();
     assert_eq!(session.tools().len(), 1);
+    assert_eq!(session.description(), "Echo one value");
     assert!(session.call("disabled", &json!({})).is_err());
     assert!(session.call("echo.one", &json!(null)).is_err());
     let (text, id) = session

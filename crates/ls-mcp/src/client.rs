@@ -10,6 +10,7 @@ const VERSION: &str = "2025-11-25";
 const EVENTS_VERSION: &str = "2026-07-28";
 const SETTLED: &str = "thread.run_settled";
 const BODY_LIMIT: u64 = 2 << 20;
+const VOICE_LIMIT: usize = 12000;
 const ACCEPT: &str = "application/json, text/event-stream";
 const BAD_REPLY: &str = "invalid or oversized MCP response";
 
@@ -19,6 +20,72 @@ pub struct Tool {
     pub description: String,
     #[serde(rename = "inputSchema")]
     pub schema: Value,
+}
+
+// Keep server-provided text on one line and bound it before it enters the
+// voice context. Never serialize the entire initialize reply or client config.
+fn snippet(text: &str, limit: usize) -> String {
+    text.split_whitespace()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+#[derive(Default)]
+struct ServerInfo {
+    title: String,
+    description: String,
+}
+
+impl ServerInfo {
+    fn from_init(init: &Value, configured: &str) -> Self {
+        let info = &init["serverInfo"];
+        let title = [info["title"].as_str(), info["name"].as_str()]
+            .into_iter()
+            .flatten()
+            .map(|s| snippet(s, 100))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        let description = [
+            Some(configured),
+            info["description"].as_str(),
+            init["instructions"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|s| snippet(s, 512))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+        Self { title, description }
+    }
+
+    fn describe(&self, tools: &[Tool]) -> String {
+        let description = if self.description.is_empty() {
+            tools
+                .iter()
+                .take(6)
+                .map(|t| {
+                    let summary = t.description.split(". ").next().unwrap_or_default().trim();
+                    if summary.is_empty() || summary.chars().count() > 80 {
+                        snippet(&t.name, 80)
+                    } else {
+                        snippet(summary, 80)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        } else {
+            self.description.clone()
+        };
+        match (self.title.is_empty(), description.is_empty()) {
+            (true, _) => description,
+            (_, true) => self.title.clone(),
+            _ => format!("{} — {description}", self.title),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
@@ -35,6 +102,18 @@ pub struct Completion {
     pub outcome: Outcome,
 }
 
+impl Wake {
+    // The thread.run_settled extension also returns run IDs on reads.
+    // Only track calls that actually start a run on this speaker's behalf.
+    pub fn tracks_launch(&self, tool: &str) -> bool {
+        *self == Self::Own
+            && matches!(
+                tool,
+                "t3_thread_launch" | "t3_thread_send" | "t3_thread_send_attachments"
+            )
+    }
+}
+
 pub struct Session {
     store: Store,
     name: String,
@@ -43,6 +122,7 @@ pub struct Session {
     session_id: Option<String>,
     version: Option<String>,
     next_id: u64,
+    info: ServerInfo,
     tools: Vec<Tool>,
     expired: bool,
 }
@@ -61,6 +141,7 @@ impl Session {
             session_id: None,
             version: None,
             next_id: 1,
+            info: ServerInfo::default(),
             tools: Vec::new(),
             expired: false,
         })
@@ -82,6 +163,7 @@ impl Session {
             return Err("unsupported MCP protocol version".into());
         }
         s.version = Some(version.into());
+        s.info = ServerInfo::from_init(&init, &server.description);
         s.post(
             &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             deadline,
@@ -95,6 +177,10 @@ impl Session {
 
     pub fn tools(&self) -> &[Tool] {
         &self.tools
+    }
+
+    pub fn description(&self) -> String {
+        self.info.describe(&self.tools)
     }
 
     pub fn expired(&self) -> bool {
@@ -159,7 +245,7 @@ impl Session {
     }
 
     pub fn call(&mut self, name: &str, arguments: &Value) -> Result<String> {
-        output(&self.invoke(name, arguments)?, None)
+        output(&self.invoke(name, arguments)?, false)
     }
 
     fn invoke(&mut self, name: &str, arguments: &Value) -> Result<Value> {
@@ -182,7 +268,7 @@ impl Session {
         arguments: &Value,
     ) -> Result<(String, Option<String>)> {
         let result = self.invoke(name, arguments)?;
-        let text = output(&result, Some(name))?;
+        let text = output(&result, true)?;
         let run = result["structuredContent"]["runId"]
             .as_str()
             .map(str::to_owned)
@@ -475,22 +561,41 @@ fn read_events<T>(
     Err("MCP event stream ended before the response".into())
 }
 
-/// A single T3 project's trackedFolders can fill the entire voice context.
-/// Keep identifiers and titles for matching, and the original pagination cursor.
-fn compact_projects(raw: &str) -> Option<String> {
+/// A single nested record can crowd out later matches and the pagination
+/// cursor. Only shorten oversized pages of named records for voice lookup.
+fn compact_list(raw: &str) -> Option<String> {
     let mut page: Value = serde_json::from_str(raw).ok()?;
-    for project in page.get_mut("projects")?.as_array_mut()? {
-        project.as_object_mut()?.retain(|k, v| {
-            matches!(
-                k.as_str(),
-                "id" | "title" | "name" | "environmentId" | "archivedAt" | "deletedAt"
-            ) && !v.is_null()
-        });
+    let mut shortened = false;
+    for rows in page
+        .as_object_mut()?
+        .values_mut()
+        .filter_map(Value::as_array_mut)
+    {
+        if !rows.iter().all(|row| {
+            (row["id"].is_string() || row["id"].is_number())
+                && (row["name"].is_string() || row["title"].is_string())
+        }) {
+            continue;
+        }
+        for row in rows {
+            let fields = row.as_object_mut()?;
+            let before = fields.len();
+            fields.retain(|key, v| {
+                !v.is_null()
+                    && (matches!(
+                        key.as_str(),
+                        "id" | "name" | "title" | "status" | "state" | "archivedAt" | "deletedAt"
+                    ) || key.ends_with("Id")
+                        || key.ends_with("_id")
+                        || v.is_boolean())
+            });
+            shortened |= fields.len() != before;
+        }
     }
-    Some(page.to_string())
+    shortened.then(|| page.to_string())
 }
 
-fn output(result: &Value, voice_tool: Option<&str>) -> Result<String> {
+fn output(result: &Value, voice: bool) -> Result<String> {
     let mut parts = Vec::new();
     if let Some(data) = result.get("structuredContent").filter(|d| d.is_object()) {
         parts.push(data.to_string());
@@ -515,16 +620,16 @@ fn output(result: &Value, voice_tool: Option<&str>) -> Result<String> {
         parts.push("[]".into());
     }
     let mut raw = parts.join("\n");
-    if voice_tool == Some("t3_project_list") && result["isError"] != true {
-        if let Some(compact) = compact_projects(&raw) {
+    // The CLI gets the complete, parseable result (already bounded by BODY_LIMIT).
+    if !voice && result["isError"] != true {
+        return Ok(raw);
+    }
+    if result["isError"] != true && raw.chars().nth(VOICE_LIMIT).is_some() {
+        if let Some(compact) = compact_list(&raw) {
             raw = compact;
         }
     }
-    // The CLI gets the complete, parseable result (already bounded by BODY_LIMIT).
-    if voice_tool.is_none() && result["isError"] != true {
-        return Ok(raw);
-    }
-    let mut text: String = raw.chars().take(12000).collect();
+    let mut text: String = raw.chars().take(VOICE_LIMIT).collect();
     if text.len() < raw.len() {
         text.push_str("\n[truncated]");
     }
@@ -539,23 +644,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_lookup_preserves_late_matches_and_cursor_before_voice_limit() {
-        let page = json!({"projects":[
-            {"id":"1","title":"other","trackedFolders":["x".repeat(15000)]},
-            {"id":"2","title":"Example","scripts":["do not read"],"archivedAt":null}
+    fn server_description_priority_and_limits() {
+        let init = json!({
+            "serverInfo":{"name":"archive", "title":"  Library\n \tOne", "description":"Find\u{001b} books"},
+            "instructions":"server hints",
+        });
+        assert_eq!(
+            ServerInfo::from_init(&init, "").describe(&[]),
+            "Library One — Find books"
+        );
+        assert_eq!(
+            ServerInfo::from_init(&init, "Каталог").describe(&[]),
+            "Library One — Каталог"
+        );
+        let init =
+            json!({"serverInfo":{"name":"archive","title":" "},"instructions":"я".repeat(1000)});
+        let text = ServerInfo::from_init(&init, "  ").describe(&[]);
+        assert_eq!(text, format!("archive — {}", "я".repeat(512)));
+    }
+
+    #[test]
+    fn only_launches_are_tracked_for_own_announcements() {
+        assert!(Wake::Own.tracks_launch("t3_thread_launch"));
+        assert!(Wake::Own.tracks_launch("t3_thread_send"));
+        assert!(!Wake::Own.tracks_launch("t3_thread_read"));
+        assert!(!Wake::Off.tracks_launch("t3_thread_send"));
+    }
+
+    #[test]
+    fn oversized_named_lists_preserve_late_matches_and_cursor_for_voice_only() {
+        let page = json!({"records":[
+            {"id":"1","title":"other","details":["x".repeat(15000)]},
+            {"id":2,"name":"Example","ownerId":"org","enabled":false,"attachments":["large"],"archivedAt":null}
         ],"nextCursor":2});
         for reply in [
             json!({"structuredContent":page}),
             json!({"content":[{"type":"text","text":page.to_string()}]}),
         ] {
-            let voice = output(&reply, Some("t3_project_list")).unwrap();
+            let voice = output(&reply, true).unwrap();
             let data: Value = serde_json::from_str(&voice).unwrap();
-            assert_eq!(data["projects"][1], json!({"id":"2","title":"Example"}));
+            assert_eq!(
+                data["records"][1],
+                json!({"id":2,"name":"Example","ownerId":"org","enabled":false})
+            );
             assert_eq!(data["nextCursor"], 2);
-            assert_eq!(output(&reply, None).unwrap(), page.to_string());
-            assert!(output(&reply, Some("other"))
-                .unwrap()
-                .ends_with("[truncated]"));
+            assert_eq!(output(&reply, false).unwrap(), page.to_string());
         }
+        let small = json!({"records":[{"id":"a","name":"Small","details":[1,2]}]});
+        assert_eq!(
+            output(&json!({"structuredContent":small}), true).unwrap(),
+            small.to_string()
+        );
+        let large = json!({"structuredContent":{"messages":[{"id":4,"body":"x".repeat(15000)}]}});
+        assert!(output(&large, true).unwrap().ends_with("[truncated]"));
     }
 }
