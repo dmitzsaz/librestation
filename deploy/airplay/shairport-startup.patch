@@ -1,0 +1,111 @@
+--- a/player.h
++++ b/player.h
+@@ -522,2 +522,3 @@
+   uint64_t audio_format;
++  uint32_t buffered_setup_rate; // /feedback until the first buffered packet identifies its rate
+   uint64_t compression;
+--- a/rtsp.c
++++ b/rtsp.c
+@@ -111,2 +111,3 @@
+ #include "ptp-utilities.h"
++#include "orion-setup.h"
+ #include <plist/plist.h>
+@@ -390,2 +391,6 @@
++#ifdef CONFIG_AIRPLAY_2
++static void set_client_as_ptp_clock(rtsp_conn_info *conn);
++#endif
++
+ play_lock_r get_play_lock(rtsp_conn_info *conn, int allow_session_interruption) {
+   play_lock_r response = play_lock_aquisition_failed;
+@@ -453,4 +458,12 @@
+       response = play_lock_acquired_by_breaking_in;
+     }
++#ifdef CONFIG_AIRPLAY_2
++    // Let NQPTP collect samples during phase one, under the same lock as
++    // sender handoff. A second T in stream SETUP would discard those samples.
++    if (conn->airplay_stream_category == ptp_stream &&
++        (response == play_lock_acquired_without_breaking_in ||
++         response == play_lock_acquired_by_breaking_in))
++      set_client_as_ptp_clock(conn);
++#endif
+     //    if ((principal_conn != NULL) && (response != play_lock_already_acquired))
+     if (response != play_lock_already_acquired) {
+@@ -677,3 +690,3 @@
+ #ifdef CONFIG_AIRPLAY_2
+-void set_client_as_ptp_clock(rtsp_conn_info *conn) {
++static void set_client_as_ptp_clock(rtsp_conn_info *conn) {
+   char timing_list_message[4096] = "";
+@@ -2180,4 +2193,10 @@
+     type = principal_conn->type;
+     rate = 1.0 * principal_conn->input_rate;
++    if (type == 103 && rate == 0) {
++      rate = principal_conn->buffered_setup_rate;
++      // Unknown format: acknowledge the keepalive without inventing a rate.
++      if (rate == 0)
++        is_playing = 0;
++    }
+   }
+   pthread_cleanup_pop(1); // release the principal_conn lock
+@@ -2779,5 +2798,3 @@
+               if (timing_peer_info) {
+-                plist_t timingPeerInfoPlist = plist_new_dict();
+-                plist_t addresses = plist_new_array(); // to hold the device's interfaces
+-                plist_array_append_item(addresses, plist_new_string(conn->self_ip_string));
++                const char *interface = config.interface ? config.interface : "wlan0";
+                 //            debug(1,"self ip: \"%s\"", conn->self_ip_string);
+@@ -2785,31 +2802,14 @@
+                 int oldState;
+-                pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldState); // make this un-cancellable
+-                struct ifaddrs *addrs, *iap;
+-                getifaddrs(&addrs);
+-                for (iap = addrs; iap != NULL; iap = iap->ifa_next) {
+-                  // debug(1, "Interface index %d, name: \"%s\"",if_nametoindex(iap->ifa_name),
+-                  // iap->ifa_name);
+-                  if ((iap->ifa_addr) && (iap->ifa_netmask) && (iap->ifa_flags & IFF_UP) &&
+-                      ((iap->ifa_flags & IFF_LOOPBACK) == 0)) {
+-                    char buf[INET6_ADDRSTRLEN + 1]; // +1 for a NUL
+-                    memset(buf, 0, sizeof(buf));
+-                    if (iap->ifa_addr->sa_family == AF_INET6) {
+-                      struct sockaddr_in6 *addr6 = (struct sockaddr_in6 *)(iap->ifa_addr);
+-                      inet_ntop(AF_INET6, (void *)&addr6->sin6_addr, buf, sizeof(buf));
+-                      plist_array_append_item(addresses, plist_new_string(buf));
+-                    } else {
+-                      struct sockaddr_in *addr = (struct sockaddr_in *)(iap->ifa_addr);
+-                      inet_ntop(AF_INET, (void *)&addr->sin_addr, buf, sizeof(buf));
+-                      plist_array_append_item(addresses, plist_new_string(buf));
+-                    }
+-                  }
++                pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldState);
++                struct ifaddrs *addrs;
++                if (getifaddrs(&addrs) == 0) {
++                  plist_t peer = orion_timing_peer(addrs, interface, conn->self_ip_string);
++                  freeifaddrs(addrs);
++                  if (peer)
++                    plist_dict_set_item(setupResponsePlist, "timingPeerInfo", peer);
++                  else
++                    debug(1, "No timing peer addresses on %s.", interface);
+                 }
+-                freeifaddrs(addrs);
+                 pthread_setcancelstate(oldState, NULL);
+-                // Add the newly created timingPeerInfo iin the response
+-                plist_dict_set_item(timingPeerInfoPlist, "Addresses", addresses);
+-                plist_dict_set_item(timingPeerInfoPlist, "ID",
+-                                    plist_new_string(conn->self_ip_string));
+-                plist_dict_set_item(setupResponsePlist, "timingPeerInfo", timingPeerInfoPlist);
+               } else {
+                 debug(1, "SETUP on Connection %d: PTP setup -- no timingPeerInfo plist.",
+@@ -2918,3 +2918,2 @@
+-          set_client_as_ptp_clock(conn);
+           ptp_send_control_message_string(
+               "B"); // signify clock dependability period is "B"eginning (or continuing)
+@@ -3094,2 +3093,3 @@
+             // get the audio format code
++            conn->audio_format = 0;
+             item = plist_dict_get_item(stream0, "audioFormat"); // audio format
+@@ -3104,2 +3104,6 @@
++            conn->buffered_setup_rate = orion_buffered_rate(stream0, conn->audio_format);
++            // A previous stream can have been torn down on the same connection.
++            if (!conn->player_thread)
++              conn->input_rate = 0;
+             // bind a new TCP port and get a socket
+             conn->local_buffered_audio_port = 0; // any port

@@ -24,7 +24,8 @@ trap 'limactl shell "$VM" -- rm -rf "$work"' EXIT
 for archive in shairport-sync.tgz nqptp.tgz; do
   limactl copy "$OUT/$archive" "$VM:$work/$archive"
 done
-for config in asound.conf shairport-sync.conf shairport-metadata.patch shairport-orion.patch; do
+for config in asound.conf shairport-sync.conf shairport-metadata.patch shairport-orion.patch \
+              shairport-startup.patch orion-setup.h test-setup.c; do
   limactl copy "$ROOT/deploy/airplay/$config" "$VM:$work/$config"
 done
 limactl shell "$VM" -- sh -seu -- "$work" <<'BUILD'
@@ -32,6 +33,8 @@ cd "$1"
 sudo apk add --no-cache build-base patch autoconf automake libtool pkgconf linux-headers patchelf \
   openssl-dev ffmpeg-dev avahi-dev alsa-lib-dev glib-dev libplist-dev libplist-util \
   libsodium-dev util-linux-dev libgcrypt-dev xxd soxr-dev popt-dev libconfig-dev
+cc -Wall -Wextra -Werror test-setup.c -o test-setup $(pkg-config --cflags --libs libplist-2.0)
+./test-setup
 mkdir -p package/lib package/licenses
 for name in nqptp shairport-sync; do
   tar xzf "$name.tgz"
@@ -47,6 +50,8 @@ for name in nqptp shairport-sync; do
     else
       patch -p1 < ../shairport-metadata.patch
       patch -p1 < ../shairport-orion.patch
+      patch -F0 -p1 < ../shairport-startup.patch
+      cp ../orion-setup.h .
       LDFLAGS="-Wl,-z,stack-size=2097152" ./configure --with-alsa --with-avahi --with-soxr \
         --with-ssl=openssl --with-airplay-2 --with-dbus-interface --with-mpris-interface --with-mrp-relay
     fi
