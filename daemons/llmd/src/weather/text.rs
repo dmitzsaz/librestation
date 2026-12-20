@@ -1,6 +1,25 @@
 //! Small Russian forecast vocabulary. The transcript is a stream of arbitrary
 //! UTF-8 fragments, including split words and punctuation attached to a word.
-use super::{Plan, Scene};
+use super::{Plan, Readings, Scene};
+use std::ops::Range;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Label {
+    Humidity,
+    Temperature,
+    Other,
+    Unspecified,
+}
+
+pub(super) fn mentions_humidity(text: &str) -> bool {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .any(humidity_word)
+}
+
+fn humidity_word(word: &str) -> bool {
+    matches!(word, "влажность" | "влажности" | "влажностью" | "humidity")
+}
 
 pub(super) fn weather_request(text: &str) -> bool {
     let lower = text.to_lowercase().replace('ё', "е");
@@ -131,7 +150,7 @@ impl Words {
 
     pub fn scenes<'a>(&'a self, plan: Option<&'a Plan>) -> impl Iterator<Item = (u64, Scene)> + 'a {
         let (forecast, home): (&[Scene], _) = match plan {
-            Some(Plan::Home(values)) => (&[], Some(values.as_slice())),
+            Some(Plan::Home(values)) => (&[], Some(values)),
             Some(Plan::Forecast(values)) => (values, None),
             None => (&[], None),
         };
@@ -139,9 +158,9 @@ impl Words {
             .iter()
             .enumerate()
             .filter_map(move |(i, (at, _))| {
-                let temperature = self.temperature(i, forecast, home);
-                if temperature.is_some() || home.is_some() {
-                    return temperature;
+                let measurement = self.measurement(i, forecast, home);
+                if measurement.is_some() || home.is_some() {
+                    return measurement;
                 }
                 let mut condition = self.condition(i)?;
                 if self.negated(i) {
@@ -337,7 +356,128 @@ impl Words {
         Some((digit, i))
     }
 
-    fn temperature(&self, i: usize, plan: &[Scene], home: Option<&[i16]>) -> Option<(u64, Scene)> {
+    // Keep an unrelated percent in the same reply (e.g. sensor battery)
+    // from showing up as humidity, even if the numeric values coincide.
+    fn reading_label(&self, i: usize) -> Label {
+        let mut label = Label::Unspecified;
+        for (_, word) in self.tokens[..i].iter().rev().take(7) {
+            match word.as_str() {
+                "." | "а" | "и" | "но" => break,
+                w if humidity_word(w) => label = Label::Humidity,
+                "температура" | "temperature" => label = Label::Temperature,
+                "заряд"
+                | "заряда"
+                | "батарея"
+                | "батареи"
+                | "батарейки"
+                | "аккумулятора"
+                | "яркость"
+                | "мощность"
+                | "вероятность"
+                | "задано"
+                | "цель"
+                | "целевая"
+                | "целевую"
+                | "заданная"
+                | "установлена"
+                | "установлено"
+                | "battery"
+                | "target" => return Label::Other,
+                _ => {}
+            }
+        }
+        label
+    }
+
+    fn home_scene(
+        &self,
+        span: Range<usize>,
+        last_digit: usize,
+        signed: bool,
+        scene: Scene,
+        readings: &Readings,
+    ) -> Option<(u64, Scene)> {
+        let start = span.start + usize::from(signed);
+        let first = self.word(start);
+        let next = self.word(span.end);
+        let label = self.reading_label(span.start);
+        let tenths = scene.tenths()?;
+        let whole = tenths / 10;
+        let unfinished = next.is_empty() || self.decimal_point;
+        let tens = is_tens(first) && span.end == start + 1;
+        let bare = matches!(next, "" | ".");
+        let percent = matches!(
+            next,
+            "%" | "процент" | "процента" | "процентов" | "проценты" | "percent"
+        ) || (label == Label::Humidity
+            && self.in_word
+            && span.end + 1 == self.tokens.len()
+            && ("процентов".starts_with(next) || "percent".starts_with(next)));
+
+        if label == Label::Other {
+            return None;
+        }
+        if percent || (bare && label == Label::Humidity) {
+            if signed || label == Label::Temperature || !(0..=1000).contains(&tenths) {
+                return None;
+            }
+            let value = ((tenths + 5) / 10) as u8;
+            // "сорок" can still grow into "сорок пять".
+            if unfinished
+                && readings.humidity.iter().any(|&v| {
+                    v != value
+                        && ((tens && v / 10 == value / 10)
+                            || (first.is_ascii() && v.to_string().starts_with(first)))
+                })
+            {
+                return None;
+            }
+            // In a short reply without "влажность", the unit is what
+            // identifies the number. Its first fragment can be much later.
+            let cue = if label == Label::Unspecified {
+                span.end
+            } else {
+                last_digit
+            };
+            return readings
+                .humidity
+                .contains(&value)
+                .then_some((self.tokens[cue].0, Scene::Humidity(value)));
+        }
+
+        if !(degree(next) || bare) || !readings.temperatures.contains(&tenths) {
+            return None;
+        }
+        // Wait for the unit if a number could denote either measurement.
+        if next.is_empty()
+            && label == Label::Unspecified
+            && !signed
+            && readings.humidity.contains(&(whole as u8))
+        {
+            return None;
+        }
+        // In a multi-room answer "двадцать" may still grow into
+        // "двадцать два", or "22," into "22,4".
+        if tenths % 10 == 0
+            && unfinished
+            && readings
+                .temperatures
+                .iter()
+                .any(|&v| v != tenths && (v / 10 == whole || (tens && v / 100 == whole / 10)))
+        {
+            return None;
+        }
+        // A long fraction can outlast the late-mark window. Align measured
+        // values with the last digit, once we can check the entire number.
+        Some((self.tokens[last_digit].0, scene))
+    }
+
+    fn measurement(
+        &self,
+        i: usize,
+        plan: &[Scene],
+        home: Option<&Readings>,
+    ) -> Option<(u64, Scene)> {
         let at = self.tokens[i].0;
         let sign = |w: &str| match w {
             "минус" | "-" | "minus" => Some(-1),
@@ -356,7 +496,11 @@ impl Words {
         let start = i + usize::from(signed.is_some());
         let token = self.word(start);
         let (first, decimal) = token.split_once('.').unwrap_or((token, ""));
-        let Some(mut n) = number(first) else {
+        let whole = match first {
+            "сто" | "ста" | "100" if home.is_some() => Some(100),
+            _ => number(first),
+        };
+        let Some(mut n) = whole else {
             // The sign may arrive well before the number. Only infer a value
             // when the forecast has a single possible temperature of this sign.
             let sign = signed?;
@@ -408,27 +552,7 @@ impl Words {
             Scene::Tenths(i16::from(value) * 10 + i16::from(sign) * i16::from(fraction))
         };
         if let Some(readings) = home {
-            let tenths = scene.tenths()?;
-            if !readings.contains(&tenths) || !(degree(next) || matches!(next, "" | ".")) {
-                return None;
-            }
-            // In a multi-room answer "двадцать" may still grow into
-            // "двадцать два", or "22," into "22,4".
-            if fraction == 0
-                && (next.is_empty() || self.decimal_point)
-                && readings.iter().any(|&v| {
-                    v != tenths
-                        && (v / 10 == i16::from(value)
-                            || (is_tens(first)
-                                && end == start + 1
-                                && v / 100 == i16::from(value / 10)))
-                })
-            {
-                return None;
-            }
-            // A long fraction can outlast the late-mark window. Align measured
-            // values with the last digit, once we can check the entire number.
-            return Some((self.tokens[last_digit].0, scene));
+            return self.home_scene(i..end, last_digit, signed.is_some(), scene, readings);
         }
         let planned = plan.contains(&scene);
         if signed.is_none() && !degree(next) {

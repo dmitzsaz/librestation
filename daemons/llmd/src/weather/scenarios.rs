@@ -1,6 +1,13 @@
 //! Forecast and actual spoken text can differ. These are synthetic splits,
 //! not recordings. Assert the sequence a listener sees, including the last word.
-use super::{Scene, Scene::*, Weather};
+use super::{Readings, Scene, Scene::*, Weather};
+
+fn temperatures(values: Vec<i16>) -> Readings {
+    Readings {
+        temperatures: values,
+        ..Readings::default()
+    }
+}
 
 pub(super) const REPORTS: &[(&str, &str, &[Scene])] = &[
     (
@@ -105,7 +112,8 @@ pub(super) fn rooms(answer: &str) -> Weather {
     let readings = crate::hass::test_readings(serde_json::json!({"entities":[
         {"entity_id":"sensor.one","area":"Kitchen","device_class":"temperature","state":"22.42","unit_of_measurement":"°C"},
         {"entity_id":"sensor.two","area":"Kitchen","device_class":"humidity","state":"45","unit_of_measurement":"%"},
-        {"entity_id":"climate.three","area":"Bedroom","state":"heat","current_temperature":20.5,"temperature":24}
+        {"entity_id":"climate.three","area":"Bedroom","state":"heat","current_temperature":20.5,"temperature":24,
+         "current_humidity":52.9,"humidity":60}
     ]}));
     let mut w = Weather::default();
     w.request("А на кухне?");
@@ -116,6 +124,209 @@ pub(super) fn rooms(answer: &str) -> Weather {
 pub(super) const ROOMS_PLAN: &str = "На кухне 22,4 °C. В спальне 20,5 °C.";
 pub(super) const ROOMS_SPOKEN: &str =
     "На кухне двадцать две целых и четыре десятых градуса. В спальне двадцать с половиной.";
+
+pub(super) const AIR_PLAN: &str = "На кухне 22,4 °C и влажность 45%. В спальне влажность 53%.";
+pub(super) const AIR_SPOKEN: &str = "На кухне двадцать две целых четыре десятых градуса, влажность сорок пять процентов. В спальне пятьдесят три процента.";
+
+#[test]
+fn humidity_tracks_the_spoken_value_and_room() {
+    assert_stream(
+        || rooms(AIR_PLAN),
+        AIR_SPOKEN,
+        &[Tenths(224), Humidity(45), Humidity(53)],
+    );
+    assert_stream(
+        || rooms(AIR_PLAN),
+        "В спальне влажность 53%. На кухне 45% и 22,4 градуса.",
+        &[Humidity(53), Humidity(45), Tenths(224)],
+    );
+    for spoken in [
+        "Влажность воздуха сорок пять процентов.",
+        "На кухне около сорока пяти процентов.",
+        "Влажность сейчас 45.",
+        "Сорок пять процентов.",
+        "45 %.",
+        "Влажность — 45 процентов, батарея 53 процента.",
+    ] {
+        assert_stream(|| rooms("На кухне влажность 45%."), spoken, &[Humidity(45)]);
+    }
+}
+
+#[test]
+fn a_humidity_question_can_have_a_short_answer() {
+    assert_stream(
+        || {
+            let mut w = Weather::default();
+            w.request("А какая влажность на кухне?");
+            w.home(
+                "Сорок пять процентов.",
+                Readings {
+                    humidity: vec![45],
+                    ..Readings::default()
+                },
+            );
+            w
+        },
+        "45%.",
+        &[Humidity(45)],
+    );
+}
+
+#[test]
+fn humidity_is_distinct_from_temperature_and_other_percentages() {
+    for speech in [
+        "Заряд батареи 45%.",
+        "Яркость сорок пять процентов.",
+        "Влажность 46%.",
+        "Целевая влажность 45%.",
+        "Влажность 60%.",
+        "Влажность неизвестна.",
+    ] {
+        assert_stream(|| rooms("Влажность сорок пять процентов."), speech, &[]);
+    }
+    assert_stream(|| rooms("Заряд 45%."), "Сорок пять процентов.", &[]);
+    assert_stream(
+        || rooms("В спальне влажность 60%."),
+        "Влажность шестьдесят процентов.",
+        &[],
+    );
+    for spoken in [
+        "Влажность двадцать два процента. Температура двадцать два градуса.",
+        "22% и 22°.",
+    ] {
+        assert_stream(
+            || {
+                let mut w = Weather::default();
+                w.home(
+                    "В комнате 22°, влажность 22%.",
+                    Readings {
+                        temperatures: vec![220],
+                        humidity: vec![22],
+                    },
+                );
+                w
+            },
+            spoken,
+            &[Humidity(22), Temperature(22)],
+        );
+    }
+}
+
+#[test]
+fn all_humidity_values_as_digits_and_spoken_percentages() {
+    let units = [
+        "ноль",
+        "один",
+        "два",
+        "три",
+        "четыре",
+        "пять",
+        "шесть",
+        "семь",
+        "восемь",
+        "девять",
+        "десять",
+        "одиннадцать",
+        "двенадцать",
+        "тринадцать",
+        "четырнадцать",
+        "пятнадцать",
+        "шестнадцать",
+        "семнадцать",
+        "восемнадцать",
+        "девятнадцать",
+    ];
+    let tens = [
+        "",
+        "",
+        "двадцать",
+        "тридцать",
+        "сорок",
+        "пятьдесят",
+        "шестьдесят",
+        "семьдесят",
+        "восемьдесят",
+        "девяносто",
+        "сто",
+    ];
+    for n in 0..=100usize {
+        let word = match n {
+            0..20 => units[n].to_owned(),
+            _ if n.is_multiple_of(10) => tens[n / 10].to_owned(),
+            _ => format!("{} {}", tens[n / 10], units[n % 10]),
+        };
+        let unit = match (n / 10, n % 10) {
+            (1, _) => "процентов",
+            (_, 1) => "процент",
+            (_, 2..=4) => "процента",
+            _ => "процентов",
+        };
+        for speech in [
+            format!("В комнате {word} {unit}."),
+            format!("Влажность {word} {unit}."),
+            format!("Влажность {n}%."),
+        ] {
+            assert_stream(
+                || {
+                    let mut w = Weather::default();
+                    w.home(
+                        &format!("Влажность {n}%."),
+                        Readings {
+                            humidity: vec![n as u8],
+                            ..Readings::default()
+                        },
+                    );
+                    w
+                },
+                &speech,
+                &[Humidity(n as u8)],
+            );
+        }
+    }
+}
+
+#[test]
+fn humidity_extremes_and_shared_prefixes() {
+    for (n, phrase) in [
+        (0, "ноль процентов"),
+        (1, "один процент"),
+        (4, "четыре процента"),
+        (21, "двадцать один процент"),
+        (99, "девяносто девять процентов"),
+        (100, "сто процентов"),
+    ] {
+        assert_stream(
+            || {
+                let mut w = Weather::default();
+                w.home(
+                    &format!("Влажность {n}%."),
+                    Readings {
+                        humidity: vec![n],
+                        ..Readings::default()
+                    },
+                );
+                w
+            },
+            &format!("Влажность воздуха {phrase}."),
+            &[Humidity(n)],
+        );
+    }
+    assert_stream(
+        || {
+            let mut w = Weather::default();
+            w.home(
+                "Влажность 45%, а в спальне 40%.",
+                Readings {
+                    humidity: vec![40, 45],
+                    ..Readings::default()
+                },
+            );
+            w
+        },
+        "Влажность сорок пять процентов. В спальне сорок процентов.",
+        &[Humidity(45), Humidity(40)],
+    );
+}
 
 #[test]
 fn current_measurements_follow_the_spoken_room() {
@@ -154,7 +365,7 @@ fn no_household_icons_or_unverified_values() {
         || {
             let mut w = Weather::default();
             w.request("Сколько градусов в помещении?");
-            w.home("Датчик недоступен. Задано 24 градуса.", vec![]);
+            w.home("Датчик недоступен. Задано 24 градуса.", Readings::default());
             w
         },
         "Задано двадцать четыре градуса.",
@@ -171,7 +382,10 @@ fn overlapping_measurements_do_not_flash_a_prefix() {
         assert_stream(
             || {
                 let mut w = Weather::default();
-                w.home("На кухне 22,4. В спальне 20°.", vec![200, 224]);
+                w.home(
+                    "На кухне 22,4. В спальне 20°.",
+                    temperatures(vec![200, 224]),
+                );
                 w
             },
             spoken,
@@ -218,7 +432,7 @@ fn measured_values_survive_different_spoken_forms() {
         assert_stream(
             || {
                 let mut w = Weather::default();
-                w.home(answer, vec![reading]);
+                w.home(answer, temperatures(vec![reading]));
                 w
             },
             speech,
@@ -258,7 +472,10 @@ fn all_tenths_at_different_word_boundaries() {
             assert_stream(
                 || {
                     let mut w = Weather::default();
-                    w.home(&format!("В комнате 21,{n} °C."), vec![210 + n as i16]);
+                    w.home(
+                        &format!("В комнате 21,{n} °C."),
+                        temperatures(vec![210 + n as i16]),
+                    );
                     w
                 },
                 &speech,

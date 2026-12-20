@@ -35,13 +35,15 @@ lsctl hassd hass.control '{"entity_ids":["light.desk"],"action":"turn_on","data"
 
 GPT Live delegates smart home requests to the thinker. It must discover every target during the current delegation. Home Assistant checks exposure, entity availability and the action allowlist again at execution. A successful service call can precede physical completion. A lost response means the outcome is unknown. Never automatically replay writes.
 
-### Room temperature on the speaker display
+### Room temperature and humidity on the speaker display
 
-Assign a room air sensor or thermostat to an area in Home Assistant and expose it to Assist. Check that the speaker can see it with `lsctl hassd hass.list '{"domain":"sensor"}'` or `lsctl hassd hass.list '{"domain":"climate"}'`. Ask «Сколько градусов в спальне?» or follow up with «А на кухне?».
+Assign a room air sensor, thermostat or humidifier to an area in Home Assistant and expose it to Assist. Check that the speaker can see it with `lsctl hassd hass.list '{"domain":"sensor"}'`, using the corresponding domain for `climate` or `humidifier`. Ask «Какая температура и влажность в спальне?» or follow up with «А на кухне?».
 
 For each request, `llmd` reads a temperature sensor's numeric `state` or a thermostat's `current_temperature`. The bridge reports the thermostat target separately as `temperature`. Explicit °F and K readings are converted to °C. When HA omits the unit on a temperature entity, the speaker assumes °C. The local `hass_list` tool adds `measured_celsius` rounded to tenths for the voice response. The wire protocol is unchanged.
 
-With `weather_display` enabled, the speaker shows the measurements as they are spoken, in room order. Only values present in both the current lookup and the answer qualify. Unavailable readings and control confirmations leave the display alone. The speaker keeps no temperature history for subsequent requests.
+For relative humidity, the speaker uses the numeric state of a `sensor` with `device_class: humidity` or the `current_humidity` attribute of a thermostat or humidifier. The `humidity` attribute is the target setting. The tool rounds measurements in the range 0–100% to whole percentages in `measured_humidity_pct`. A percent unit alone is ambiguous because batteries and soil moisture sensors also use it.
+
+With `weather_display` enabled, the speaker shows the measurements as they are spoken, switching between degrees and percent in a combined answer. Only values present in both the current lookup and the answer qualify. Unavailable readings and control confirmations leave the display alone. Each new request needs a fresh lookup.
 
 ## Wire protocol v1
 

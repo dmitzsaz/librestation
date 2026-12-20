@@ -9,6 +9,7 @@ mod screen;
 mod tests;
 mod text;
 
+use crate::hass::Readings;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -16,6 +17,7 @@ enum Scene {
     Temperature(i8),
     /// Signed tenths of a degree, rendered with compact digits.
     Tenths(i16),
+    Humidity(u8),
     Cloud,
     PartlyCloudy,
     Sun,
@@ -44,12 +46,13 @@ impl Scene {
 #[derive(Clone, Debug, PartialEq)]
 enum Plan {
     Forecast(Vec<Scene>),
-    Home(Vec<i16>),
+    Home(Readings),
 }
 
 #[derive(Default)]
 pub struct Weather {
     requested: bool,
+    humidity_requested: bool,
     next_plan: Option<Plan>,
     turn: Turn,
     screen: screen::Screen,
@@ -78,20 +81,28 @@ impl Weather {
     /// can directly put a picture on the screen.
     pub fn request(&mut self, text: &str) {
         self.requested |= text::weather_request(text);
+        self.humidity_requested |= text::mentions_humidity(text);
     }
 
-    pub fn home(&mut self, answer: &str, readings: Vec<i16>) {
+    pub fn home(&mut self, answer: &str, mut readings: Readings) {
         // A list may cover many rooms. Keep only measurements selected for
         // this answer, then wait for the voice to actually say each value.
+        if !self.humidity_requested && !text::mentions_humidity(answer) {
+            readings.humidity.clear();
+        }
         let measurements = Plan::Home(readings);
-        let scenes: Vec<_> = text::Words::answer(answer)
-            .scenes(Some(&measurements))
-            .filter_map(|(_, scene)| scene.tenths())
-            .collect();
-        log::info!("weather: home, {} measured temperatures", scenes.len());
-        self.requested |= !scenes.is_empty();
+        let mut selected = Readings::default();
+        for (_, scene) in text::Words::answer(answer).scenes(Some(&measurements)) {
+            match scene {
+                Scene::Humidity(percent) => selected.humidity.push(percent),
+                _ => selected.temperatures.extend(scene.tenths()),
+            }
+        }
+        let count = selected.temperatures.len() + selected.humidity.len();
+        log::info!("weather: home, {count} measurements");
+        self.requested |= count != 0;
         // An empty plan also blocks generic "сколько градусов" matching.
-        self.next_plan = Some(Plan::Home(scenes));
+        self.next_plan = Some(Plan::Home(selected));
     }
 
     pub fn forecast(&mut self, answer: &str, from_tool: bool) {

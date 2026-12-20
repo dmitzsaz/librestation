@@ -44,8 +44,8 @@ pub enum Answer {
     Speak(String),
     /// A successful forecast lookup also identifies location-only follow-ups.
     Forecast(String),
-    /// Measured tenths of a degree Celsius from this delegation only.
-    Home(String, Vec<i16>),
+    /// Live room measurements from this delegation only.
+    Home(String, hass::Readings),
     EndSession,
 }
 

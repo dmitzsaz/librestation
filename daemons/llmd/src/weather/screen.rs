@@ -30,7 +30,7 @@ impl Screen {
         // Even a still picture doubles as a heartbeat for the short lease.
         let step = match scene {
             Scene::Rain | Scene::Snow | Scene::Wind | Scene::Thunder | Scene::Precipitation => 120,
-            Scene::Temperature(_) | Scene::Tenths(_) => 500,
+            Scene::Temperature(_) | Scene::Tenths(_) | Scene::Humidity(_) => 500,
             _ => 240,
         };
         let phase = elapsed_ms.saturating_sub(SCROLL_MS) / step;
@@ -176,8 +176,8 @@ pub(super) fn frame(scene: Scene, phase: u64) -> ScreenFrame {
     let drift = [0, 1, 1, 0, -1, -1][phase as usize % 6];
     match scene {
         Scene::Tenths(n) => {
-            // Three-column digits leave room for the sign, comma and degree
-            // even for "−52,5°" on a 21-column screen.
+            // Three-column digits leave room for the sign, point and degree
+            // even for "−52.5°" on a 21-column screen.
             const DIGITS: [[u8; 7]; 10] = [
                 [7, 5, 5, 5, 5, 5, 7],
                 [2, 6, 2, 2, 2, 2, 7],
@@ -219,7 +219,7 @@ pub(super) fn frame(scene: Scene, phase: u64) -> ScreenFrame {
                     }
                 }
             }
-            stamp(&mut f, start + 3, 8, &[".#", ".#", "#."]);
+            f.set(start + 4, 8, 255);
             stamp(&mut f, start + 10, 1, &[".#.", "#.#", ".#."]);
         }
         Scene::Temperature(n) => {
@@ -237,6 +237,21 @@ pub(super) fn frame(scene: Scene, phase: u64) -> ScreenFrame {
             }
             gfx::draw_text(&mut f, x + sign, 2, &digits, 255);
             stamp(&mut f, x + sign + width + 1, 1, &[".#.", "#.#", ".#."]);
+        }
+        Scene::Humidity(percent) => {
+            // 100% uses exactly 21 columns including the gap before the sign.
+            let digits = percent.to_string();
+            let width = gfx::text_width(&digits);
+            let left = (SCREEN_W as i32 - width - 7) / 2;
+            gfx::draw_text(&mut f, left, 2, &digits, 255);
+            stamp(
+                &mut f,
+                left + width + 2,
+                2,
+                &[
+                    "##..#", "##..#", "...#.", "..#..", ".#...", "#..##", "#..##",
+                ],
+            );
         }
         Scene::Cloud => stamp(&mut f, 3 + drift, 2, CLOUD),
         Scene::Precipitation => {
@@ -393,15 +408,44 @@ mod tests {
     }
 
     #[test]
-    fn fractional_temperatures_fit_with_sign_comma_and_degree() {
-        for value in [525, 45, 5, 999] {
+    fn fractional_temperatures_fit_with_sign_decimal_point_and_degree() {
+        for value in [224, 525, 45, 5, 999] {
             let positive = frame(Tenths(value), 0);
             let negative = frame(Tenths(-value), 0);
             let left = if value >= 100 { 0 } else { 2 };
             assert_ne!(positive, negative);
             assert_eq!(negative.get(left, 5), 255);
-            assert_eq!(negative.get(11 - left, 10), 255);
+            for f in [&positive, &negative] {
+                assert_eq!(f.get(12 - left, 8), 255);
+                assert_eq!(f.get(12 - left, 9), 0);
+                assert_eq!(f.get(11 - left, 10), 0);
+            }
             assert_eq!(negative.get(20 - left, 2), 255);
+        }
+    }
+
+    #[test]
+    fn humidity_has_a_visible_percent_sign_from_zero_to_one_hundred() {
+        let mut frames = Vec::new();
+        for value in 0..=100 {
+            let f = frame(Humidity(value), 0);
+            assert!(!frames.contains(&f));
+            assert_eq!(f, frame(Humidity(value), 2));
+            let right = match value {
+                0..=9 => 15,
+                10..=99 => 17,
+                _ => 20,
+            };
+            for (x, y) in [
+                (right - 4, 2),
+                (right, 2),
+                (right - 2, 5),
+                (right - 4, 8),
+                (right, 8),
+            ] {
+                assert_eq!(f.get(x, y), 255, "{value}%");
+            }
+            frames.push(f);
         }
     }
 
