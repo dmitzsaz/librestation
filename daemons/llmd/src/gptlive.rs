@@ -775,6 +775,24 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
             Some("assistant") => vec![SessionEvent::AssistantSpeaking],
             _ => vec![],
         },
+        // This stream includes the first fragment (often before turn.created).
+        // turn.delta mirrors the rest. Preserve whitespace across fragments.
+        "output_transcript.added" => match (
+            v["start_ms"].as_u64(),
+            v["end_ms"].as_u64(),
+            v["item"]["text"].as_str(),
+        ) {
+            (Some(start_ms), Some(end_ms), Some(text))
+                if start_ms < end_ms && !text.is_empty() && text.len() <= 4096 =>
+            {
+                vec![SessionEvent::OutputText {
+                    start_ms,
+                    end_ms,
+                    text: text.into(),
+                }]
+            }
+            _ => vec![],
+        },
         "turn.done" => match v["turn"]["role"].as_str() {
             Some("user") => vec![SessionEvent::UserTurn(s(&v["turn"]["transcript"]))],
             Some("assistant") => vec![SessionEvent::AssistantTurn(s(&v["turn"]["transcript"]))],
@@ -819,6 +837,29 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_speech_preserves_spaces_and_ignores_mirrors_and_bad_ranges() {
+        let started = AtomicBool::new(true);
+        let parse = |v: Value| parse_event(v.to_string().as_bytes(), &started);
+        let mut v = json!({"type":"output_transcript.added", "start_ms":1600, "end_ms":1800,
+            "item":{"type":"output_transcript","text":" Об"}});
+        assert_eq!(
+            parse(v.clone()),
+            [SessionEvent::OutputText {
+                start_ms: 1600,
+                end_ms: 1800,
+                text: " Об".into()
+            }]
+        );
+        v["type"] = json!("turn.delta");
+        assert!(parse(v.clone()).is_empty());
+        v["type"] = json!("output_transcript.added");
+        for end in [Value::Null, json!(-10), json!(1600), json!(1400)] {
+            v["end_ms"] = end;
+            assert!(parse(v.clone()).is_empty());
+        }
+    }
 
     #[test]
     fn model_is_only_reported_when_confirmed_by_server() {

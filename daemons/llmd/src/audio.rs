@@ -320,10 +320,12 @@ pub fn apply_gain(pcm: &mut [i16], gain_db: f32) {
     }
 }
 
-/// Answer playback in its own thread; `finished()` turns true when the queue has drained.
+/// The two ends of the same mono sample timeline, including streaming silence.
 pub struct Player {
     tx: Option<Sender<Vec<i16>>>,
-    busy: Arc<AtomicBool>,
+    rate: u32,
+    queued: u64,
+    played: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
 
@@ -338,9 +340,9 @@ pub enum Sink {
 impl Player {
     pub fn start(sink: &Sink, rate: u32) -> Result<Player, String> {
         let (tx, rx) = mpsc::channel::<Vec<i16>>();
-        let busy = Arc::new(AtomicBool::new(false));
+        let played = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (b, s) = (busy.clone(), stop.clone());
+        let (progress, s) = (played.clone(), stop.clone());
         match sink {
             Sink::Alsa(name) => {
                 // Opened with the first sound and closed after a second of quiet (see `Speaker`).
@@ -350,7 +352,7 @@ impl Player {
                     let out = std::cell::RefCell::new(Speaker::new(name, rate));
                     play_loop(
                         rx,
-                        b,
+                        progress,
                         s,
                         |chunk| out.borrow_mut().write(chunk, &s2),
                         || out.borrow_mut().idle(),
@@ -376,7 +378,7 @@ impl Player {
                 std::thread::spawn(move || {
                     play_loop(
                         rx,
-                        b,
+                        progress,
                         s,
                         move |chunk| {
                             if let Some(w) = w2.lock().unwrap().as_mut() {
@@ -386,8 +388,9 @@ impl Player {
                             std::thread::sleep(Duration::from_secs_f64(
                                 chunk.len() as f64 / rate as f64,
                             ));
+                            Some(0)
                         },
-                        || {},
+                        || Some(0),
                         move || {
                             if let Some(w) = w3.lock().unwrap().take() {
                                 let _ = w.finish();
@@ -397,19 +400,29 @@ impl Player {
                 });
             }
             Sink::Null => {
-                std::thread::spawn(move || play_loop(rx, b, s, |_| {}, || {}, || {}));
+                std::thread::spawn(move || play_loop(rx, progress, s, |_| None, || None, || {}));
             }
         }
         Ok(Player {
             tx: Some(tx),
-            busy,
+            rate,
+            queued: 0,
+            played,
             stop,
         })
     }
 
-    pub fn enqueue(&self, pcm: Vec<i16>) {
-        self.busy.store(true, Ordering::SeqCst);
+    pub fn queued_ms(&self) -> u64 {
+        self.queued * 1000 / u64::from(self.rate)
+    }
+
+    pub fn played_ms(&self) -> u64 {
+        self.played.load(Ordering::Relaxed) * 1000 / u64::from(self.rate)
+    }
+
+    pub fn enqueue(&mut self, pcm: Vec<i16>) {
         if let Some(tx) = &self.tx {
+            self.queued += pcm.len() as u64;
             let _ = tx.send(pcm);
         }
     }
@@ -433,7 +446,7 @@ fn write_all(
     mut chunk: &[i16],
     stop: &AtomicBool,
     mut write: impl FnMut(&[i16]) -> Result<usize, String>,
-) {
+) -> bool {
     let mut stalls = 0;
     while !chunk.is_empty() && !stopping(stop) {
         match write(chunk) {
@@ -441,7 +454,7 @@ fn write_all(
                 stalls += 1;
                 if stalls > 50 {
                     log::error!("playback: device accepts no data, dropping the rest");
-                    return;
+                    return false;
                 }
             }
             Ok(n) => {
@@ -450,22 +463,29 @@ fn write_all(
             }
             Err(e) => {
                 log::error!("playback: {e}");
-                return;
+                return false;
             }
         }
     }
+    chunk.is_empty()
 }
 
 /// `idle` runs whenever the queue has been empty for 50 ms; `finish` once the player is done
 /// (not after `stop` or a shutdown: whatever is queued is cut then).
 fn play_loop(
     rx: Receiver<Vec<i16>>,
-    busy: Arc<AtomicBool>,
+    played: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-    mut write: impl FnMut(&[i16]),
-    mut idle: impl FnMut(),
+    mut write: impl FnMut(&[i16]) -> Option<u64>,
+    mut idle: impl FnMut() -> Option<u64>,
     finish: impl FnOnce(),
 ) {
+    let mut position = 0u64;
+    let advance = |end: u64, delay: Option<u64>| {
+        if let Some(delay) = delay {
+            played.fetch_max(end.saturating_sub(delay), Ordering::Relaxed);
+        }
+    };
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(pcm) => {
@@ -473,12 +493,14 @@ fn play_loop(
                     if stopping(&stop) {
                         break;
                     }
-                    write(chunk);
+                    // Dropped chunks still occupy space on the source timeline. Only
+                    // publish a playhead when the sink actually took the audio.
+                    position += chunk.len() as u64;
+                    advance(position, write(chunk));
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                busy.store(false, Ordering::SeqCst);
-                idle();
+                advance(position, idle());
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -486,7 +508,6 @@ fn play_loop(
             break;
         }
     }
-    busy.store(false, Ordering::SeqCst);
     if !stopping(&stop) {
         finish();
     }
@@ -538,7 +559,7 @@ impl Speaker {
         }
     }
 
-    fn write(&mut self, chunk: &[i16], stop: &AtomicBool) {
+    fn write(&mut self, chunk: &[i16], stop: &AtomicBool) -> Option<u64> {
         self.last = std::time::Instant::now();
         if self.pcm.is_none() {
             if ls_hal::alsa::clear_stale_dmix(SPEAKER_DMIX_KEY) {
@@ -555,19 +576,20 @@ impl Speaker {
                         log::error!("playback: {e}");
                     }
                     self.failed = true; // logged once per failure streak, the sound is dropped
-                    return;
+                    return None;
                 }
             }
         }
-        if let Some(p) = self.pcm.as_mut() {
-            write_all(chunk, stop, |c| p.write(c));
-        }
+        let p = self.pcm.as_mut()?;
+        write_all(chunk, stop, |c| p.write(c)).then(|| p.playback_delay().unwrap_or(0))
     }
 
-    fn idle(&mut self) {
-        if self.pcm.is_some() && self.last.elapsed() >= SPEAKER_IDLE_CLOSE {
+    fn idle(&mut self) -> Option<u64> {
+        let delay = self.pcm.as_mut()?.playback_delay();
+        if self.last.elapsed() >= SPEAKER_IDLE_CLOSE {
             self.close(true);
         }
+        delay
     }
 
     /// `drain`: let what is buffered play out first.
@@ -643,6 +665,31 @@ mod tests {
         };
         assert!(peak(1000.0) > 9500, "{}", peak(1000.0)); // passband
         assert!(peak(12000.0) < 300, "{}", peak(12000.0)); // would alias to 4 kHz
+    }
+
+    #[test]
+    fn playback_progress_subtracts_device_delay_without_rewinding() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..4 {
+            tx.send(vec![0; 960]).unwrap();
+        }
+        drop(tx);
+        let pos = Arc::new(AtomicU64::new(0));
+        let mut delays = [Some(480), Some(1600), None, Some(960)].into_iter();
+        let mut before = vec![];
+        play_loop(
+            rx,
+            pos.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |_| {
+                before.push(pos.load(Ordering::Relaxed));
+                delays.next().unwrap()
+            },
+            || unreachable!(),
+            || {},
+        );
+        assert_eq!(before, [0, 480, 480, 480]);
+        assert_eq!(pos.load(Ordering::Relaxed), 2880);
     }
 
     #[test]

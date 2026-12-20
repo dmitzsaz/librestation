@@ -1,0 +1,246 @@
+use super::{text, Scene::*, Weather};
+
+// One synthetic GPT-Live response. Positions in decoded 20 ms packets, with
+// (receive position, transcript start, fragment) and voiced intervals in ms.
+// This fixture needs no credentials, recordings or network connection.
+const EVENTS: &[(u64, u64, &str)] = &[
+    (1160, 200, "Сейчас"),
+    (1500, 600, " плюс"),
+    (1900, 1000, " вос"),
+    (2640, 1400, "емь"),
+    (2640, 1600, ". Об"),
+    (2940, 2000, "ла"),
+    (3100, 2200, "чно"),
+    (3540, 2600, "."),
+    (3780, 2800, " В"),
+    (3880, 3000, "ечером"),
+    (4340, 3400, " дожд"),
+    (4480, 3600, "ь"),
+    (4920, 4000, "."),
+    (5300, 4400, " А завтра"),
+    (5740, 4800, " ясно"),
+    (6280, 5400, "."),
+];
+const VOICED: &[(u64, u64)] = &[
+    (1260, 1440),
+    (1480, 1860),
+    (1940, 2240),
+    (2260, 2840),
+    (3200, 3580),
+    (3620, 3720),
+    (3760, 3940),
+    (4100, 4300),
+    (4340, 5100),
+    (5160, 5180),
+    (5620, 5940),
+    (6020, 6500),
+    (6520, 6700),
+];
+
+fn replay(mut tick: impl FnMut(&mut Weather, u64)) {
+    let mut w = Weather::default();
+    w.request("Какая погода?");
+    w.forecast("Сейчас +8 °C. Облачно. Вечером дождь. А завтра ясно.");
+    for now in (0..7800).step_by(20) {
+        for &(received, start, part) in EVENTS {
+            if now == received {
+                w.fragment(start, start + 200, part);
+                if received == EVENTS[0].0 {
+                    w.created(); // the first fragment precedes turn.created
+                }
+            }
+        }
+        if VOICED.iter().any(|&(a, b)| a <= now && now < b) {
+            w.voice(now);
+        }
+        tick(&mut w, now);
+    }
+}
+
+#[test]
+fn cues_follow_buffered_speech_and_clear_before_late_turn_done() {
+    let mut changes = vec![];
+    let mut previous = None;
+    replay(|w, queued| {
+        let played = queued.saturating_sub(180);
+        let scene = w.turn.picture(played).map(|p| p.0);
+        if scene != previous {
+            changes.push((played, scene));
+            previous = scene;
+        }
+    });
+    assert_eq!(
+        changes,
+        [
+            (1940, Some(Temperature(8))),
+            (3200, Some(Cloud)),
+            (4660, Some(Rain)),
+            (6060, Some(Sun)),
+            (7280, None)
+        ]
+    );
+}
+
+#[test]
+fn only_spoken_forecasts_get_pictures() {
+    for question in [
+        "Включи песню Дождь",
+        "Включи шум дождя",
+        "Кто пел это?",
+        "Всё ясно?",
+    ] {
+        let mut w = Weather::default();
+        w.request(question);
+        w.forecast("Ясно, включаю Дождь.");
+        w.fragment(200, 400, "Ясно, включаю Дождь.");
+        w.voice(1000);
+        assert_eq!(w.turn.picture(1000), None);
+    }
+    let mut w = Weather::default();
+    w.request("А завтра?");
+    w.forecast("Завтра минус три градуса, снег.");
+    w.voice(1000);
+    assert_eq!(w.turn.picture(1000), None);
+    w.fragment(100, 300, "Снег");
+    w.voice(1020);
+    assert_eq!(w.turn.picture(1020), Some((Snow, 0)));
+}
+
+#[test]
+fn preamble_stale_events_and_negated_conditions() {
+    let mut w = Weather::default();
+    w.request("Брать ли зонт?");
+    w.created();
+    w.fragment(20, 220, "Сейчас посмотрю");
+    w.voice(1000);
+    w.done();
+    w.forecast("Облачно, без дождя. Снега не будет.");
+    w.fragment(60, 260, "Об");
+    w.created();
+    w.fragment(60, 260, "Об"); // duplicate
+    w.fragment(30, 230, "не"); // out of order
+    w.fragment(260, 460, "лачно,");
+    w.voice(7000);
+    assert_eq!(w.turn.picture(7000), Some((Cloud, 0)));
+    w.fragment(460, 660, " дождя");
+    w.voice(7600);
+    w.fragment(660, 860, " не будет.");
+    w.voice(7800);
+    assert_eq!(w.turn.picture(7800), Some((Cloud, 800)));
+    w.done();
+    w.fragment(0, 200, "Облачно");
+    w.created();
+    w.voice(9000);
+    assert_eq!(w.turn.picture(9000), Some((Cloud, 0)));
+    // A very late mark must not fire in an unrelated part of the sentence.
+    w.fragment(200, 400, " облачно");
+    w.voice(12000);
+    assert_eq!(w.turn.picture(12000), Some((Cloud, 3000)));
+    w.voice(13500);
+    assert_eq!(w.turn.picture(13500), None);
+}
+
+#[test]
+fn reads_forecasts_and_avoids_unrelated_numbers() {
+    let scenes = |s: &str| {
+        let mut words = text::Words::default();
+        words.append(s, 0);
+        words.scenes(None).map(|(_, s)| s).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        scenes("В 12:30 +18°C, ощущается как −2°. Ноль градусов."),
+        [Temperature(18), Temperature(-2), Temperature(0)]
+    );
+    assert_eq!(
+        scenes("Плюс двадцать три градуса. Минус пять. Восемь градусов мороза."),
+        [Temperature(23), Temperature(-5), Temperature(-8)]
+    );
+    assert_eq!(
+        scenes("Юго-западный ветер 8 м/с, влажность 60%, 755 мм."),
+        [Wind]
+    );
+    assert_eq!(
+        scenes("Переменная облачность, облачно с прояснениями."),
+        [PartlyCloudy, PartlyCloudy]
+    );
+    assert_eq!(
+        scenes("Туман, затем гроза со снегом. К вечеру солнечно."),
+        [Fog, Thunder, Snow, Sun]
+    );
+    assert!(scenes("Без сильного дождя, снега не будет, нет тумана.").is_empty());
+}
+
+#[test]
+fn split_numbers_never_flash_a_partial_value() {
+    let mut words = text::Words::default();
+    words.append("Плюс двадцать", 100);
+    assert!(words.scenes(None).next().is_none());
+    words.append(" тр", 300);
+    assert!(words.scenes(None).next().is_none());
+    words.append("и, вечером +1", 500);
+    words.append("2.", 700);
+    assert_eq!(
+        words.scenes(None).collect::<Vec<_>>(),
+        [(100, Temperature(23)), (500, Temperature(12))]
+    );
+    let mut w = Weather::default();
+    w.request("Какая погода?");
+    w.forecast("Минус двадцать");
+    w.fragment(40, 240, "Минус");
+    w.voice(2000);
+    assert_eq!(w.turn.picture(2000), Some((Temperature(-20), 0)));
+}
+
+// Opt-in end-to-end display test against an idle ls-maind, including its
+// actual compositor. No microphone, speaker or live session is opened.
+#[test]
+#[ignore = "shows a silent forecast on the ls-maind screen in LS_RUN_DIR"]
+fn replay_on_maind() {
+    use ls_ipc::{services, socket_path, Client};
+    use serde_json::Value;
+    use std::time::{Duration, Instant};
+    let client = Client::connect(socket_path(services::MAIND), |_| {}, || {}).unwrap();
+    let read = |method| {
+        client
+            .call(method, Value::Null, Duration::from_secs(1))
+            .unwrap()
+    };
+    let check = |expected| {
+        let v = read("display.get");
+        if let Some((scene, phase)) = expected {
+            assert_eq!(v["owner"]["app"], "llmd.weather");
+            assert_eq!(v["ascii"], super::screen::frame(scene, phase).to_ascii());
+            println!("display.get confirmed {scene:?} frame {phase}");
+        } else {
+            assert_eq!(v["owner"]["kind"], "clock");
+            println!("display.get confirmed clock");
+        }
+    };
+    assert_eq!(read("dnd.get")["on"], false);
+    check(None);
+    let start = Instant::now();
+    replay(|w, now| {
+        std::thread::sleep(Duration::from_millis(now).saturating_sub(start.elapsed()));
+        w.render(now);
+        match now {
+            2040 => check(Some((Temperature(8), 0))),
+            3300 => check(Some((Cloud, 0))),
+            3540 => check(Some((Cloud, 1))),
+            4840 => check(Some((Rain, 1))),
+            5080 => check(Some((Rain, 3))),
+            6160 => check(Some((Sun, 0))),
+            7480 => check(None),
+            _ => {}
+        }
+    });
+    let mut w = Weather::default();
+    w.request("Погода");
+    w.fragment(200, 400, "Облачно");
+    w.voice(100);
+    w.render(100);
+    std::thread::sleep(Duration::from_millis(150));
+    check(Some((Cloud, 0)));
+    drop(w); // interrupted before the next audio packet
+    std::thread::sleep(Duration::from_millis(150));
+    check(None);
+}

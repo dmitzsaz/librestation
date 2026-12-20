@@ -44,6 +44,7 @@ mod tcng;
 mod thinker;
 mod timer;
 mod tools;
+mod weather;
 mod xsearch;
 
 use assistant::{Assistant, Cmd, Input, State, Timeout};
@@ -91,6 +92,8 @@ struct Config {
     /// Opt in to maind's two synchronized VQE outputs on Orion.
     dual_vqe: bool,
     reply: reply::Config,
+    /// Show forecast pictures in sync with GPT-Live playback on the built-in display.
+    weather_display: bool,
     /// Quiet this long after the last answer ends the conversation.
     idle_close_ms: u32,
     /// Hard limit per conversation (voice minutes are metered).
@@ -194,6 +197,7 @@ impl Default for Config {
             mic_gain_db: 0.0,
             dual_vqe: false,
             reply: reply::Config::default(),
+            weather_display: true,
             idle_close_ms: 3000,
             max_call_s: 600,
             answer_timeout_ms: 20_000,
@@ -295,6 +299,7 @@ struct Daemon {
     /// Incremented per session: late delegation answers of an old one are dropped.
     gen: u64,
     player: Option<Player>,
+    weather: weather::Weather,
     /// mediad focus token and the mediad connection generation it belongs to.
     focus_token: Option<(u64, u64)>,
     /// Direct tidal-connect-ng controller (`tcng_socket`), used instead of mediad.
@@ -444,6 +449,12 @@ impl Daemon {
         }
         let before = self.assistant.state;
         let cmds = self.assistant.input(i.clone());
+        if i == Input::UserSpeaking {
+            self.weather = weather::Weather::default();
+        } else if before == State::Speaking && self.assistant.state != State::Speaking {
+            // The short preamble can finish after the forecast was queued.
+            self.weather.clear_turn();
+        }
         if self.assistant.state != before {
             log::info!("{before:?} -> {:?} ({i:?})", self.assistant.state);
             if self.announcement.is_none()
@@ -538,6 +549,7 @@ impl Daemon {
                 self.finish_pending = false;
             }
             Cmd::StopPlayback => {
+                self.weather = weather::Weather::default();
                 if let Some(mut p) = self.player.take() {
                     p.stop();
                 }
@@ -564,7 +576,7 @@ impl Daemon {
             % self.earcon.len();
         let (pcm, rate) = self.earcon[pick].clone();
         match Player::start(&self.sink(), rate) {
-            Ok(p) => {
+            Ok(mut p) => {
                 self.played(&pcm, rate, true);
                 p.enqueue(pcm);
                 self.earcon_player = Some(p); // dropping it would cut the sound
@@ -742,6 +754,7 @@ impl Daemon {
 
     /// Answers a request with the thinking model in the background (`id`: the delegation).
     fn think(&mut self, id: Option<String>, text: String) {
+        self.weather.request(&text);
         self.input(Input::DelegationStarted);
         let (tx, gen) = (self.tx.clone(), self.gen);
         let Some(t) = self.thinker.clone() else {
@@ -793,6 +806,7 @@ impl Daemon {
                 "Tell the user that looking this up failed, so you cannot answer right now.".into()
             }
         };
+        self.weather.forecast(&text);
         if let Some(s) = self.session.as_mut() {
             s.append(&text, Channel::Speak, id.as_deref());
         }
@@ -902,6 +916,11 @@ impl Daemon {
                 }
                 SessionEvent::UserSpeaking => self.input(Input::UserSpeaking),
                 SessionEvent::UserTurn(t) => {
+                    if self.assistant.state == State::Listening && !self.assistant.user_speaking() {
+                        // Some turns arrive without a preceding user turn.created.
+                        self.weather = weather::Weather::default();
+                    }
+                    self.weather.request(&t);
                     if self.announcement.is_none() && self.reply.decide() {
                         self.whisper_hint();
                     }
@@ -910,9 +929,18 @@ impl Daemon {
                 }
                 SessionEvent::AssistantSpeaking => {
                     self.suppress_answer = false; // a new answer
+                    self.weather.created();
                     self.input(Input::AssistantSpeaking);
                 }
+                SessionEvent::OutputText {
+                    start_ms,
+                    end_ms,
+                    text,
+                } => {
+                    self.weather.fragment(start_ms, end_ms, &text);
+                }
                 SessionEvent::AssistantTurn(t) => {
+                    self.weather.done();
                     self.remember(false, t);
                     self.input(Input::AssistantTurn);
                     if self.announcement.is_some() {
@@ -944,7 +972,10 @@ impl Daemon {
                     if self.announcement.is_none() {
                         self.reply.process(&mut pcm, rate, level);
                     }
-                    if let Some(p) = &self.player {
+                    if let Some(p) = &mut self.player {
+                        if loud {
+                            self.weather.voice(p.queued_ms());
+                        }
                         p.enqueue(pcm);
                     }
                     if loud && self.assistant.state != State::Speaking {
@@ -962,6 +993,11 @@ impl Daemon {
         let playing = self.voice_out_recent(now);
         if self.assistant.state == State::Speaking && !playing {
             self.input(Input::PlaybackFinished);
+        }
+        if self.cfg.weather_display && self.announcement.is_none() {
+            if let Some(p) = &self.player {
+                self.weather.render(p.played_ms());
+            }
         }
         if self.finish_pending
             && !playing
@@ -1479,6 +1515,7 @@ fn main() {
         session: None,
         gen: 0,
         player: None,
+        weather: weather::Weather::default(),
         focus_token: None,
         tcng: tcng.clone(),
         preroll: VecDeque::new(),
@@ -1540,6 +1577,8 @@ fn main() {
                             Ok(Value::Null)
                         }
                         (Some(t), Some(s)) => {
+                            d.weather = weather::Weather::default();
+                            d.weather.request(t);
                             s.append(&format!("The user typed: {t}"), Channel::Speak, None);
                             d.typed = Some((t.to_string(), Instant::now(), d.delegations_seen));
                             d.remember(true, t.to_string());

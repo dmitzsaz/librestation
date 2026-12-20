@@ -1,7 +1,6 @@
 //! Minimal ALSA PCM access through `dlopen("libasound.so.2")`.
 //!
-//! Only `snd_pcm_open` / `snd_pcm_set_params` / `readi` / `writei` / `recover` are used:
-//! `set_params` avoids the `snd_pcm_hw_params_*` symbol-versioning trap described for some
+//! `snd_pcm_set_params` avoids the `snd_pcm_hw_params_*` symbol-versioning trap described for some
 //! Yandex firmwares. Nothing is opened until [`Pcm::open`] is called, and the daemons call it
 //! only when capture/playback is enabled in their config.
 //!
@@ -24,6 +23,7 @@ struct Api {
     recover: unsafe extern "C" fn(PcmPtr, c_int, c_int) -> c_int,
     close: unsafe extern "C" fn(PcmPtr) -> c_int,
     drain: unsafe extern "C" fn(PcmPtr) -> c_int,
+    delay: Option<unsafe extern "C" fn(PcmPtr, *mut c_long) -> c_int>,
     strerror: unsafe extern "C" fn(c_int) -> *const c_char,
 }
 
@@ -51,6 +51,7 @@ fn api() -> Result<&'static Api, String> {
                 writei: *lib.get(b"snd_pcm_writei\0").map_err(|e| e.to_string())?,
                 recover: *lib.get(b"snd_pcm_recover\0").map_err(|e| e.to_string())?,
                 close: *lib.get(b"snd_pcm_close\0").map_err(|e| e.to_string())?,
+                delay: lib.get(b"snd_pcm_delay\0").ok().map(|symbol| *symbol),
                 drain: *lib.get(b"snd_pcm_drain\0").map_err(|e| e.to_string())?,
                 strerror: *lib.get(b"snd_strerror\0").map_err(|e| e.to_string())?,
             }
@@ -166,6 +167,15 @@ impl Pcm {
             return Ok(0);
         }
         Ok(n as usize)
+    }
+
+    /// Frames ahead of the DAC in this PCM's sample rate. Some plug-ins lack a clock.
+    pub fn playback_delay(&mut self) -> Option<u64> {
+        let delay = self.api.delay?;
+        let mut frames = 0;
+        // SAFETY: valid PCM and a writable snd_pcm_sframes_t (signed long).
+        let rc = unsafe { delay(self.pcm, &mut frames) };
+        (rc >= 0).then_some(frames.max(0) as u64)
     }
 
     pub fn drain(&mut self) {

@@ -21,6 +21,12 @@ pub enum SessionEvent {
     UserTurn(String),
     /// The assistant started an answer.
     AssistantSpeaking,
+    /// GPT-Live's time ranges cover fragments, sometimes only part of a word.
+    OutputText {
+        start_ms: u64,
+        end_ms: u64,
+        text: String,
+    },
     /// The assistant finished an answer (its transcript). Audio may still be playing.
     AssistantTurn(String),
     /// Assistant audio, mono S16 at [`LiveSession::output_rate`].
