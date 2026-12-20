@@ -1583,6 +1583,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ls-radiod"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "socket2",
+]
+
+[[package]]
 name = "ls-vqe"
 version = "0.1.0"
 dependencies = [

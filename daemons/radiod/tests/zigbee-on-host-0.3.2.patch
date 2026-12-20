@@ -1,0 +1,12 @@
+--- a/dist/drivers/ot-rcp-driver.js
++++ b/dist/drivers/ot-rcp-driver.js
+@@ -461,5 +461,8 @@
+         await this.setProperty((0, spinel_js_1.writePropertyS)(53 /* SpinelPropertyId.MAC_15_4_SADDR */, 0 /* ZigbeeConsts.COORDINATOR_ADDRESS */));
+         await this.setProperty((0, spinel_js_1.writePropertyS)(54 /* SpinelPropertyId.MAC_15_4_PANID */, this.context.netParams.panId));
+-        await this.setProperty((0, spinel_js_1.writePropertyb)(59 /* SpinelPropertyId.MAC_RX_ON_WHEN_IDLE_MODE */, true));
++        // RCP API 9 starts reception via MAC_RAW_STREAM_ENABLED. Property 59 arrived in API 10.
++        if (this.rcpAPIVersion >= 10) {
++            await this.setProperty((0, spinel_js_1.writePropertyb)(59 /* SpinelPropertyId.MAC_RX_ON_WHEN_IDLE_MODE */, true));
++        }
+         await this.setProperty((0, spinel_js_1.writePropertyb)(55 /* SpinelPropertyId.MAC_RAW_STREAM_ENABLED */, true));
+         const txPower = await this.getPHYTXPower();

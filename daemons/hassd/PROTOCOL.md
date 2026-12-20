@@ -1,5 +1,8 @@
 # Librestation and Home Assistant
 
+For Orion's built-in Zigbee coordinator and Thread radio, see the separate
+[Zigbee2MQTT and OpenThread Border Router setup](../radiod/HOME_ASSISTANT.md).
+
 The [Home Assistant component](https://github.com/dmitzsaz/librestation-hass) opens one local TLS WebSocket to the station. The speaker needs no Home Assistant account or access token. Matter pairing and room assignments stay in Home Assistant.
 
 ## Pairing

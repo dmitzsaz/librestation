@@ -1,0 +1,10 @@
+[package]
+name = "ls-radiod"
+description = "Orion Telink Zigbee coordinator and OpenThread RCP bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+socket2 = { version = "0.6", features = ["all"] }

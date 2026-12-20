@@ -24,9 +24,10 @@ put() {
     chmod ${3:-644} \"\$t.new\"; sync; mv -f \"\$t.new\" \"\$t\"" < "$1"
 }
 
-for b in ls-bled ls-maind mediad ambilightd llmd hassd tidal-adapter lsctl; do
+for b in ls-bled ls-maind mediad ambilightd llmd hassd tidal-adapter lsctl ls-radiod; do
   put "$BIN/$b" "/data/librestation/bin/$b" 755
 done
+put "$ROOT/deploy/init/ls-radio" /data/librestation/bin/ls-radio 755
 put "$ROOT/deploy/config/daemons" /data/librestation/etc/daemons
 for c in "$ROOT"/deploy/config/*.json; do
   name=$(basename "$c")

@@ -8,12 +8,21 @@
 # Yandex updates still blocked: deploy/rollback.sh <ssh target>.
 BASE=/data/librestation
 export LS_RUN_DIR=/run/librestation
-ALL="hassd llmd tidal-adapter mediad ambilightd ls-maind"
+ALL="ls-radiod hassd llmd tidal-adapter mediad ambilightd ls-maind"
 run() { start-stop-daemon -S -b -m -p "$LS_RUN_DIR/$1.pid" -x /bin/sh -- "$BASE/init/supervise.sh" "$@"; }
 # Only paired installations have this file. Keep the network listener off by default.
 start_hassd() {
   if [ -s "$BASE/etc/hassd.json" ]; then
     run hassd "$BASE/bin/hassd" --config "$BASE/etc/hassd.json"
+  fi
+}
+start_radio() {
+  # Only an explicit ls-radio enable creates this file. Never source its contents.
+  if [ -s "$BASE/etc/radio.conf" ]; then
+    mkdir -p "$LS_RUN_DIR"
+    read -r mode address allowed < "$BASE/etc/radio.conf" || return 1
+    "$BASE/bin/ls-radiod" --check "$mode" "$address" "$allowed" || return 1
+    run ls-radiod "$BASE/bin/ls-radiod" "$mode" "$address" "$allowed"
   fi
 }
 start_one() {
@@ -53,8 +62,11 @@ case "$1" in
     list=$(cat "$BASE/etc/daemons" 2>/dev/null)
     for n in ${list:-ls-maind}; do start_one "$n"; done
     start_hassd
+    start_radio
     ;;
   start-hassd) start_hassd ;;
+  start-radio) start_radio ;;
+  stop-radio) /bin/sh "$BASE/init/supervise.sh" --stop "$LS_RUN_DIR/ls-radiod.pid" ;;
   stop)
     for n in $ALL; do
       /bin/sh "$BASE/init/supervise.sh" --stop "$LS_RUN_DIR/$n.pid"
@@ -62,5 +74,5 @@ case "$1" in
     done
     ;;
   restart) "$0" stop; sleep 1; "$0" start ;;
-  *) echo "usage: $0 start|stop|restart|start-hassd" >&2; exit 1 ;;
+  *) echo "usage: $0 start|stop|restart|start-hassd|start-radio|stop-radio" >&2; exit 1 ;;
 esac

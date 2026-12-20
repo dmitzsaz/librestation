@@ -1,0 +1,64 @@
+#!/bin/sh
+# Manage only the Telink bridge. The configuration survives LibreStation updates.
+set -eu
+base=/data/librestation
+config=$base/etc/radio.conf
+init=$base/init/S96librestation
+
+usage() {
+  echo "usage: ls-radio enable dual|zigbee|thread|zoh STATION_IPV4 CLIENT_IPV4[/PREFIX]" >&2
+  echo "       ls-radio status | disable" >&2
+  exit 2
+}
+
+status() {
+  if [ ! -s "$config" ]; then echo "Radio bridge disabled"; return; fi
+  read -r mode address allowed < "$config"
+  echo "Mode $mode, plain TCP, clients $allowed"
+  case "$mode" in
+    dual|zigbee) echo "Zigbee2MQTT (zigate) tcp://$address:6638" ;;
+    zoh) echo "Exclusive RCP (experimental zoh) tcp://$address:6638" ;;
+  esac
+  case "$mode" in
+    dual|thread) echo "OpenThread RCP (OTBR network_device) $address:6639" ;;
+  esac
+  if pidof ls-radiod >/dev/null; then
+    echo "ls-radiod running"
+    case "$mode" in
+      dual|zigbee)
+        sed -n 's/^.*Zigbee network true, channel \([0-9][0-9]*\)$/Zigbee channel \1/p' \
+          "$base/log/ls-radiod.log" | tail -n 1
+        ;;
+    esac
+  else
+    echo "ls-radiod not running. Check $base/log/ls-radiod.log" >&2
+    return 1
+  fi
+}
+
+case "${1:-}" in
+  enable)
+    [ "$#" = 4 ] || usage
+    "$base/bin/ls-radiod" --check "$2" "$3" "$4"
+    if [ -e /etc/init.d/S97quasar ]; then
+      echo "Stock Quasar must be disabled before using the radio bridge" >&2
+      exit 1
+    fi
+    umask 077
+    tmp=$(mktemp "$config.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s %s %s\n' "$2" "$3" "$4" > "$tmp"
+    "$init" stop-radio
+    mv -f "$tmp" "$config"
+    "$init" start-radio
+    sleep 1
+    status
+    ;;
+  disable)
+    rm -f "$config"
+    "$init" stop-radio
+    status
+    ;;
+  status) status ;;
+  *) usage ;;
+esac
