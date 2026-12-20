@@ -5,7 +5,7 @@
     "ring_order": "bgr",
     "blank_on_start": true
   },
-  "display": { "animations_dir": "/system/vendor/quasar/ledpatterns/screen", "time_format": "24h" },
+  "display": { "animations_dir": "/system/vendor/quasar/ledpatterns/screen", "time_format": "24h", "music_ring": "auto" },
   "timer": { "state_file": "/data/librestation/var/timers.json" },
   "dnd": { "schedule": [] },
   "geo": { "enabled": true, "cache_file": "/data/librestation/var/geo.json" },

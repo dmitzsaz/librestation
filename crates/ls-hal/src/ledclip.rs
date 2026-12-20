@@ -5,27 +5,49 @@
 //! `W×H` pixels as `RRGGBB` hex tokens (row-major) and, usually, the frame duration in ms as the
 //! last token. Screen clips are 21×12 grey; we keep one brightness byte per pixel (max channel).
 
-use crate::frame::{ScreenFrame, SCREEN_H, SCREEN_W};
+use crate::frame::{Rgb, RingFrame, ScreenFrame, RING_LEDS, SCREEN_H, SCREEN_W};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
-pub struct ScreenClip {
-    pub frames: Vec<ScreenFrame>,
+pub struct Clip<F> {
+    pub frames: Vec<F>,
     pub ms: Vec<u32>,
 }
 
-fn hex6(t: &str) -> Option<u8> {
+pub type ScreenClip = Clip<ScreenFrame>;
+pub type RingClip = Clip<RingFrame>;
+
+fn hex6(t: &str) -> Option<Rgb> {
     if t.len() != 6 {
         return None;
     }
     let v = u32::from_str_radix(t, 16).ok()?;
-    Some(((v >> 16) & 0xff).max((v >> 8) & 0xff).max(v & 0xff) as u8)
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
-impl ScreenClip {
-    pub fn parse(text: &str) -> Result<ScreenClip, String> {
-        let n = SCREEN_W * SCREEN_H;
-        let mut clip = ScreenClip {
+pub trait LedFrame: Default {
+    const PIXELS: usize;
+    fn put(&mut self, i: usize, rgb: Rgb);
+}
+
+impl LedFrame for ScreenFrame {
+    const PIXELS: usize = SCREEN_W * SCREEN_H;
+    fn put(&mut self, i: usize, [r, g, b]: Rgb) {
+        self.px[i] = r.max(g).max(b);
+    }
+}
+
+impl LedFrame for RingFrame {
+    const PIXELS: usize = RING_LEDS;
+    fn put(&mut self, i: usize, rgb: Rgb) {
+        self.px[i] = rgb;
+    }
+}
+
+impl<F: LedFrame> Clip<F> {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let n = F::PIXELS;
+        let mut clip = Self {
             frames: Vec::new(),
             ms: Vec::new(),
         };
@@ -47,9 +69,12 @@ impl ScreenClip {
                     ))
                 }
             };
-            let mut f = ScreenFrame::default();
+            let mut f = F::default();
             for (i, tok) in t[..n].iter().enumerate() {
-                f.px[i] = hex6(tok).ok_or_else(|| format!("line {}: bad pixel {tok:?}", no + 1))?;
+                f.put(
+                    i,
+                    hex6(tok).ok_or_else(|| format!("line {}: bad pixel {tok:?}", no + 1))?,
+                );
             }
             clip.frames.push(f);
             clip.ms.push(ms);
@@ -60,10 +85,21 @@ impl ScreenClip {
         Ok(clip)
     }
 
-    pub fn load(path: impl AsRef<Path>) -> Result<ScreenClip, String> {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref();
         let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        ScreenClip::parse(&text).map_err(|e| format!("{}: {e}", p.display()))
+        Self::parse(&text).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    /// One pass in wall-clock time, with no hold on the final frame.
+    pub fn frame_at(&self, mut elapsed_ms: u64) -> Option<&F> {
+        for (frame, &ms) in self.frames.iter().zip(&self.ms) {
+            if elapsed_ms < ms as u64 {
+                return Some(frame);
+            }
+            elapsed_ms -= ms as u64;
+        }
+        None
     }
 
     pub fn len(&self) -> usize {
@@ -89,6 +125,15 @@ mod tests {
             s.push_str(&format!(" {m}"));
         }
         s
+    }
+
+    #[test]
+    fn ring_preserves_rgb_and_timing() {
+        let row = vec!["a315f7"; RING_LEDS].join(" ");
+        let c = RingClip::parse(&format!("{row} 10\n{row} 30")).unwrap();
+        assert_eq!(c.frame_at(39).unwrap().px[35], [163, 21, 247]);
+        assert!(c.frame_at(40).is_none());
+        assert!(ScreenClip::parse(&row).is_err());
     }
 
     #[test]

@@ -201,14 +201,8 @@ impl ScreenAnim {
             State::Clip { which, start } => {
                 let (w, s) = (*which, *start);
                 let c = self.clip(w)?;
-                let mut t = now.duration_since(s).as_millis() as u64;
-                c.ms.iter()
-                    .position(|&m| {
-                        let hit = t < m as u64;
-                        t = t.saturating_sub(m as u64);
-                        hit
-                    })
-                    .map(|i| c.frames[i].clone())
+                c.frame_at(now.duration_since(s).as_millis() as u64)
+                    .cloned()
             }
             State::Still { frame, until } => (now < *until).then(|| (**frame).clone()),
         };

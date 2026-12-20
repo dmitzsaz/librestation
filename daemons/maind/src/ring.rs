@@ -4,9 +4,9 @@
 //! 2. timer alarm — pulsing orange;
 //! 3. assistant state set by the assistant (`listening`, `processing`, `speaking`, `error`);
 //! 4. microphones muted — steady red;
-//! 5. idle — off.
+//! 5. music clips and visualization, otherwise off.
 //!
-//! "Do not disturb" turns 4 off; 1–3 are reactions to the user and stay unless
+//! "Do not disturb" turns 4–5 off; 1–3 are reactions to the user and stay unless
 //! `dnd.feedback` is off, in which case the ring stays dark.
 
 use ls_hal::frame::{Rgb, RingFrame};
@@ -108,7 +108,7 @@ impl Ring {
         self.overlay = Some((Overlay::Flash { color }, until));
     }
 
-    pub fn render(&mut self, now: Instant) -> RingFrame {
+    pub fn render(&mut self, now: Instant, music: RingFrame) -> RingFrame {
         if self.overlay.as_ref().is_some_and(|(_, t)| *t <= now) {
             self.overlay = None;
         }
@@ -148,7 +148,7 @@ impl Ring {
             AssistantState::Error => RingFrame::fill(COLOR_ERROR),
             AssistantState::Idle if self.dnd => RingFrame::default(),
             AssistantState::Idle if self.mic_muted => RingFrame::fill(COLOR_MUTE).scaled(0.6),
-            AssistantState::Idle => RingFrame::default(),
+            AssistantState::Idle => music,
         }
     }
 }
@@ -161,17 +161,24 @@ mod tests {
     fn layers() {
         let t0 = Instant::now();
         let mut r = Ring::new(t0);
-        assert_eq!(r.render(t0), RingFrame::default());
+        let music = RingFrame::fill([1, 2, 3]);
+        assert_eq!(r.render(t0, music.clone()), music);
+        r.set_dnd(true, true);
+        assert_eq!(r.render(t0, music.clone()), RingFrame::default());
+        r.set_dnd(false, true);
         r.set_mic_muted(true);
-        assert_eq!(r.render(t0).px[0][0], 153);
+        assert_eq!(r.render(t0, music.clone()).px[0][0], 153);
         r.set_assistant(t0, AssistantState::Listening);
-        assert!(r.render(t0).px[0][2] > 0);
+        assert!(r.render(t0, music.clone()).px[0][2] > 3);
         r.show_volume(t0 + Duration::from_secs(1), 50, false);
-        let f = r.render(t0);
+        let f = r.render(t0, music.clone());
         assert_eq!(f.px[0], COLOR_VOLUME);
         assert_eq!(f.px[35], [0, 0, 0]);
         // Overlay gone → listening again.
-        assert_ne!(r.render(t0 + Duration::from_secs(2)).px[35], [0, 0, 0]);
+        assert_ne!(
+            r.render(t0 + Duration::from_secs(2), music).px[35],
+            [0, 0, 0]
+        );
     }
 
     #[test]
@@ -179,8 +186,8 @@ mod tests {
         let t0 = Instant::now();
         let mut r = Ring::new(t0);
         r.set_assistant(t0, AssistantState::Error);
-        assert_eq!(r.render(t0).px[0], COLOR_ERROR);
-        r.render(t0 + Duration::from_secs(3));
+        assert_eq!(r.render(t0, RingFrame::default()).px[0], COLOR_ERROR);
+        r.render(t0 + Duration::from_secs(3), RingFrame::default());
         assert_eq!(r.assistant(), AssistantState::Idle);
     }
 }

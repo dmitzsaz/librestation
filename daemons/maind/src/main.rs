@@ -12,8 +12,10 @@ mod display;
 mod dnd;
 mod geo;
 mod gestures;
+mod music;
 mod ring;
 mod screen_anim;
+mod spectrum;
 mod timer;
 mod tzdb;
 mod voice;
@@ -74,6 +76,7 @@ struct Maind {
     out: Outputs,
     sim: Option<Sim>,
     mediad: Link,
+    music: music::Music,
     ambilightd: Link,
     mic_muted: bool,
     last_screen: Option<ScreenFrame>,
@@ -495,8 +498,18 @@ impl Maind {
                     .flash(now + Duration::from_millis(p.ms.min(5000)), p.color);
                 Ok(Value::Null)
             }
+            "ring.music" => {
+                #[derive(Deserialize)]
+                struct P {
+                    style: music::Style,
+                }
+                let p: P = params(p)?;
+                self.music.style = p.style;
+                Ok(json!({ "style": self.music.style, "effect": self.music.effect() }))
+            }
             "ring.get" => Ok(json!({
                 "state": self.ring.assistant(),
+                "music": { "playing": self.music.playing, "style": self.music.style, "effect": self.music.effect() },
                 "leds": self.last_ring.as_ref().map(|r| r.px.to_vec()),
             })),
             "brightness.get" => Ok(json!({
@@ -652,6 +665,22 @@ impl Maind {
             h
         };
         let countdown = self.timers.countdown(timer::now_ms());
+        let sample = self.voice_status.as_ref().and_then(|status| {
+            let mut s = status.lock().unwrap();
+            let volume = self.volume.state();
+            s.analyze_music = self.music.playing
+                && self.music.style != music::Style::Off
+                && !self.dnd.on()
+                && !self.mic_muted
+                && !volume.muted
+                && volume.level > 0;
+            if !s.analyze_music || !s.running {
+                s.spectrum = None;
+            }
+            s.spectrum
+        });
+        let (media, music_ring) = self.music.render(now, sample);
+        self.compositor.media = media.filter(|_| countdown.is_none() && !self.dnd.on());
         let idle = |v: u8| match countdown {
             Some(r) => gfx::countdown(r, v),
             None if show_clock => gfx::clock(hour, m, colon, v),
@@ -685,7 +714,7 @@ impl Maind {
             self.emit("display.owner", json!(owner));
             self.last_owner = Some(owner);
         }
-        let ring = self.ring.render(now);
+        let ring = self.ring.render(now, music_ring);
         let (sink, order) = (&mut self.out.ring, self.cfg.hardware.ring_order);
         self.ring_out.deliver(&ring, now, "ring", || {
             sink::write_frame(sink.as_mut(), &ring.encode(order))
@@ -1080,7 +1109,7 @@ fn run(cfg: Config) -> Result<(), String> {
     let mediad = Link::spawn(
         "mediad",
         socket_path(services::MEDIAD),
-        vec![],
+        vec!["media.visual".into()],
         tx.clone(),
         Msg::Media,
     );
@@ -1107,6 +1136,10 @@ fn run(cfg: Config) -> Result<(), String> {
         },
         sim: (!device).then_some(Sim { light: sim_light }),
         mediad,
+        music: music::Music::new(
+            cfg.display.animations_dir.as_deref(),
+            cfg.display.music_ring,
+        ),
         ambilightd,
         mic_muted: false,
         last_screen: None,
@@ -1200,6 +1233,16 @@ fn run(cfg: Config) -> Result<(), String> {
                 let _ = d
                     .ambilightd
                     .notify("ambient.dnd", json!({ "on": d.dnd.on() }));
+            }
+            Ok(Msg::Media(LinkEvent::Connected)) => {
+                let _ = d.mediad.notify("media.visual.sync", Value::Null);
+            }
+            Ok(Msg::Media(LinkEvent::Disconnected)) => d.music.disconnected(),
+            Ok(Msg::Media(LinkEvent::Event(e))) if e.event == "media.visual" => {
+                match serde_json::from_value(e.data) {
+                    Ok(update) => d.music.update(Instant::now(), update),
+                    Err(e) => log::warn!("media.visual: {e}"),
+                }
             }
             Ok(Msg::Media(e)) | Ok(Msg::Ambient(e)) => log::debug!("link: {e:?}"),
             Ok(Msg::Geo(g)) => d.on_geo(g),

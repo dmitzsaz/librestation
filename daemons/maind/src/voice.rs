@@ -7,6 +7,7 @@
 //! word), then live audio. A client that cannot keep up is disconnected; it may reconnect.
 
 use crate::config::VoiceCfg;
+use crate::spectrum::{Analyzer, Levels};
 use ls_hal::alsa::{Direction, Pcm};
 use ls_hal::wav;
 use ls_vqe::framer::Framer;
@@ -48,6 +49,10 @@ pub struct VoiceStatus {
     pub level_db: f32,
     pub engine: String,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub analyze_music: bool,
+    #[serde(skip)]
+    pub spectrum: Option<(Instant, Levels)>,
 }
 
 impl Hub {
@@ -305,6 +310,8 @@ pub fn start(
         level_db: -120.0,
         engine: String::new(),
         error: None,
+        analyze_music: false,
+        spectrum: None,
     }));
     let st = status.clone();
     std::thread::Builder::new()
@@ -378,6 +385,7 @@ fn run(
     let mut out = Vec::with_capacity(info.frame);
     let mut err = None;
     let mut level_sent = None;
+    let mut analyzer = None;
     while !stop.load(Ordering::Relaxed) {
         let level = speaker_level.load(Ordering::Relaxed);
         if level_sent != Some(level) {
@@ -393,6 +401,14 @@ fn run(
                 err = Some(e);
                 return;
             }
+            let bands = if status.lock().unwrap().analyze_music {
+                analyzer
+                    .get_or_insert_with(|| Analyzer::new(info.input_rate))
+                    .push(s, info.speakers)
+            } else {
+                analyzer = None;
+                None
+            };
             out.clear();
             out.extend(
                 engine
@@ -406,6 +422,9 @@ fn run(
             st.position = h.position();
             st.clients = h.clients();
             st.level_db = h.level_db;
+            if let Some(levels) = bands {
+                st.spectrum = Some((Instant::now(), levels));
+            }
         });
         if let Some(e) = err.take() {
             return Err(e);

@@ -6,7 +6,7 @@
 //! * `display.show {lease, art|pixels}` updates the lease's frame;
 //! * `display.release {lease}`, lease expiry or the client's disconnect return the screen;
 //! * system overlays (volume, mic mute) temporarily cover everything;
-//! * with no lease the clock is shown.
+//! * with no lease the clock is shown, briefly replaced by media feedback.
 
 use ls_hal::frame::ScreenFrame;
 use serde::Serialize;
@@ -32,6 +32,7 @@ pub struct Owner {
 
 pub struct Compositor {
     leases: Vec<Lease>,
+    pub media: Option<ScreenFrame>,
     overlay: Option<(ScreenFrame, Instant)>,
     next_id: u64,
     seq: u64,
@@ -42,6 +43,7 @@ impl Compositor {
     pub fn new(max_lease: Duration) -> Self {
         Compositor {
             leases: Vec::new(),
+            media: None,
             overlay: None,
             next_id: 1,
             seq: 0,
@@ -137,7 +139,11 @@ impl Compositor {
                 lease: Some(l.id),
             },
             None => Owner {
-                kind: "clock",
+                kind: if self.media.is_some() {
+                    "media"
+                } else {
+                    "clock"
+                },
                 app: None,
                 lease: None,
             },
@@ -152,7 +158,7 @@ impl Compositor {
         }
         match self.top() {
             Some(l) => l.frame.clone(),
-            None => clock(),
+            None => self.media.clone().unwrap_or_else(clock),
         }
     }
 }
@@ -228,6 +234,22 @@ mod tests {
             1
         );
         assert_eq!(c.owner().kind, "clock");
+    }
+
+    #[test]
+    fn media_yields_to_leases_and_system_overlays() {
+        let now = Instant::now();
+        let mut c = Compositor::new(Duration::from_secs(20));
+        c.media = Some(lit(2));
+        assert_eq!(c.owner().kind, "media");
+        assert_eq!(c.compose(now, || lit(1)), lit(2));
+        let id = c.acquire(now, 1, "app", 1, Duration::from_secs(5));
+        c.show(id, 1, lit(3)).unwrap();
+        assert_eq!(c.compose(now, || lit(1)), lit(3));
+        c.overlay(lit(4), now + Duration::from_secs(1));
+        assert_eq!(c.compose(now, || lit(1)), lit(4));
+        c.media = None;
+        assert_eq!(c.compose(now + Duration::from_secs(6), || lit(1)), lit(1));
     }
 
     #[test]

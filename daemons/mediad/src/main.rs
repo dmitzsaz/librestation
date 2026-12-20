@@ -6,7 +6,7 @@
 //! connection. Controllers use `media.command {cmd: play|pause|play_pause|stop|next|previous,
 //! player?}`, `media.status`, and the assistant uses `focus.acquire {app, mode: duck|pause}` /
 //! `focus.release {token}`. Global volume is owned by maind: `player.volume_request` is
-//! forwarded there. Events: `media.changed`, `media.volume`.
+//! forwarded there. Events: `media.changed`, `media.volume`, `media.visual`.
 //!
 //! The bus contract is deliberately small so an MPRIS/D-Bus bridge can be added as one more
 //! adapter later (docs/architecture.md).
@@ -19,6 +19,7 @@
 mod coordinator;
 mod ducker;
 mod music;
+mod visual;
 
 use coordinator::{Coordinator, DuckControl, Effect, Extras, FocusMode, Metadata, PlayState};
 use ls_hal::mixer::{AmixerCli, Mixer, ReadOnlyMixer, SimMixer};
@@ -82,6 +83,7 @@ enum Msg {
 struct Daemon {
     api: Server,
     coord: Coordinator,
+    visuals: visual::Visuals,
     music: Music,
     ducker: ducker::Ducker,
     maind: Link,
@@ -131,7 +133,14 @@ impl Daemon {
                         log::warn!("maind volume.set: {e}");
                     }
                 }
-                Effect::Emit { event, data } => self.api.emit(&event, data),
+                Effect::Emit { event, data } => {
+                    if event == "media.changed" {
+                        if let Some(v) = self.visuals.changed(self.coord.active(), Instant::now()) {
+                            self.api.emit("media.visual", v);
+                        }
+                    }
+                    self.api.emit(&event, data);
+                }
             }
         }
     }
@@ -328,7 +337,20 @@ impl Daemon {
                     .coord
                     .command(&p.cmd, p.player.as_deref())
                     .map_err(err)?;
+                for effect in &fx {
+                    if let Effect::Command { player, cmd, .. } = effect {
+                        if let Some(v) = self.visuals.command(player, cmd, Instant::now()) {
+                            self.api.emit("media.visual", v);
+                        }
+                    }
+                }
                 self.run_effects(fx);
+                Ok(Value::Null)
+            }
+            // Same connection/order as future live events. No synchronous call back to maind.
+            "media.visual.sync" => {
+                self.api
+                    .send_to(client, "media.visual", self.visuals.snapshot());
                 Ok(Value::Null)
             }
             "media.status" => Ok(self.coord.status()),
@@ -406,6 +428,7 @@ fn main() {
     let mut d = Daemon {
         api,
         coord: Coordinator::new(cfg.duck_fraction),
+        visuals: visual::Visuals::default(),
         music: Music::new(&cfg.music.default_provider),
         ducker: ducker::Ducker::new(mixer, Duration::from_millis(cfg.duck_ramp_ms)),
         maind,
