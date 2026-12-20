@@ -1691,6 +1691,7 @@ dependencies = [
  "serde_json",
  "symphonia",
  "ureq",
+ "zbus",
 ]
 
 [[package]]

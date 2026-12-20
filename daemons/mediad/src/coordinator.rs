@@ -275,6 +275,21 @@ impl Coordinator {
         Ok(fx)
     }
 
+    /// A cast has ended. There is no queue to resume, even after a focus release.
+    pub fn end_session(&mut self, client: u64, id: &str) -> Result<Vec<Effect>, Error> {
+        self.owned(client, id)?;
+        let mut fx = Vec::new();
+        if let Some(d) = self.players.remove(id).and_then(|p| p.duck) {
+            fx.push(Effect::Duck {
+                control: d.control,
+                max: d.max,
+                fraction: 1.0,
+            });
+        }
+        self.changed(&mut fx);
+        Ok(fx)
+    }
+
     /// A client went away. Its players stay (disconnected): the stream may well keep playing
     /// (TIDAL's receiver runs without its adapter), so its ducking is kept while a focus is
     /// active and restored with the focus, and a pending focus resume is handed to the adapter
@@ -358,21 +373,23 @@ impl Coordinator {
         if position_ms.is_some() {
             p.position_ms = position_ms;
         }
-        // These two sources share the station speakers. Only a new start takes
+        // These sources share the station speakers. Only a new start takes
         // them over, never a delayed position update from the previous source.
-        let other = match id {
-            "auvren" => Some("tidal"),
-            "tidal" => Some("auvren"),
-            _ => None,
-        };
-        if let Some(other) = other.filter(|_| starting) {
-            if self
-                .players
-                .get(other)
-                .is_some_and(|p| p.state.is_playing() || p.paused_by_focus)
-            {
-                if let Ok(pause) = self.command("pause", Some(other)) {
-                    fx.extend(pause);
+        const SOURCES: [&str; 3] = ["auvren", "tidal", "airplay"];
+        if starting && SOURCES.contains(&id) {
+            for other in SOURCES {
+                if other != id
+                    && self
+                        .players
+                        .get(other)
+                        .is_some_and(|p| p.state.is_playing() || p.paused_by_focus)
+                {
+                    // A system audio stream may ignore remote Pause. Release its
+                    // session locally so it cannot play over the incoming source.
+                    let cmd = if other == "airplay" { "stop" } else { "pause" };
+                    if let Ok(commands) = self.command(cmd, Some(other)) {
+                        fx.extend(commands);
+                    }
                 }
             }
         }
@@ -635,6 +652,54 @@ mod tests {
             .unwrap();
         assert_eq!(cmds(&fx), vec![("auvren".into(), "pause".into())]);
         assert!(cmds(&c.release_focus(7, token).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn airplay_takes_focus_and_releases_the_speakers_on_handoff() {
+        for source in ["auvren", "tidal"] {
+            let mut c = Coordinator::new(0.5);
+            c.register(1, source, caps(), None).unwrap();
+            c.register(2, "airplay", caps(), duck()).unwrap();
+            c.update(1, source, Some(PlayState::Playing), None, None)
+                .unwrap();
+            let fx = c
+                .update(2, "airplay", Some(PlayState::Playing), None, None)
+                .unwrap();
+            assert_eq!(cmds(&fx), [(source.into(), "pause".into())]);
+            c.update(1, source, Some(PlayState::Paused), None, None)
+                .unwrap();
+            assert_eq!(c.active().unwrap().id, "airplay");
+            let (token, fx) = c.acquire_focus(9, "llmd", FocusMode::Duck);
+            assert!(fx
+                .iter()
+                .any(|e| matches!(e, Effect::Duck { fraction: 0.5, .. })));
+            c.release_focus(9, token).unwrap();
+            let fx = c
+                .update(1, source, Some(PlayState::Playing), None, None)
+                .unwrap();
+            assert_eq!(cmds(&fx), [("airplay".into(), "stop".into())]);
+            let stale = c
+                .update(2, "airplay", Some(PlayState::Playing), None, Some(1))
+                .unwrap();
+            assert!(cmds(&stale).is_empty());
+            assert!(c.end_session(1, "airplay").is_err());
+            c.end_session(2, "airplay").unwrap();
+            assert_eq!(c.active().unwrap().id, source);
+            assert_eq!(c.players().count(), 1);
+        }
+    }
+
+    #[test]
+    fn disconnected_sender_cannot_resume_after_a_focus_pause() {
+        let mut c = Coordinator::new(0.5);
+        c.register(1, "tidal", caps(), None).unwrap();
+        c.register(2, "airplay", caps(), None).unwrap();
+        c.update(2, "airplay", Some(PlayState::Playing), None, None)
+            .unwrap();
+        let (token, _) = c.acquire_focus(9, "llmd", FocusMode::Pause);
+        c.end_session(2, "airplay").unwrap();
+        assert!(cmds(&c.release_focus(9, token).unwrap()).is_empty());
+        assert_eq!(c.active().unwrap().id, "tidal");
     }
 
     #[test]

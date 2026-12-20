@@ -1,4 +1,4 @@
-//! One short-lived URL for the playing file's embedded picture. Never put
+//! One short-lived URL for the current track's cover. Never put
 //! image bytes on the event bus, and never serve a caller-supplied path.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
@@ -15,7 +15,7 @@ pub struct Artwork {
     _lease: Sender<()>,
 }
 
-fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -63,7 +63,7 @@ impl Artwork {
         let url = format!("http://{}{path}", listener.local_addr()?);
         let (lease, closed) = mpsc::channel();
         thread::Builder::new()
-            .name("auvren-cover".into())
+            .name("media-cover".into())
             .spawn(move || {
                 // A single worker, bounded headers and short timeouts. Neither
                 // the decoder nor the daemon waits for a slow client.

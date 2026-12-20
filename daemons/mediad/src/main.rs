@@ -8,14 +8,15 @@
 //! `focus.release {token}`. Global volume is owned by maind: `player.volume_request` is
 //! forwarded there. Events: `media.changed`, `media.volume`, `media.visual`.
 //!
-//! The bus contract is deliberately small so an MPRIS/D-Bus bridge can be added as one more
-//! adapter later (docs/architecture.md).
+//! AirPlay is a built-in receiver. Its player exists only while a sender owns a session.
 //!
 //! Music (`music.search|get|list|play|enqueue|queue|like|cancel|providers`, docs/music-api.md)
 //! goes to a provider: an adapter that registered with a `provider` block. Those requests are
 //! answered later: mediad sends `provider.request {rid, method, params, deadline_ms}` to the
 //! adapter and answers the caller when `provider.reply {rid, result|error}` comes back.
 
+mod airplay;
+mod artwork;
 mod auvren;
 mod coordinator;
 mod ducker;
@@ -46,6 +47,7 @@ struct Config {
     /// softvol is linear in dB: with `min_dB -40` (deploy/alsa/tidal-duck.conf) 0.5 = -20 dB.
     duck_fraction: f32,
     duck_ramp_ms: u64,
+    airplay: airplay::Config,
     music: MusicConfig,
 }
 
@@ -76,6 +78,7 @@ impl Default for Config {
             alsa_card: 0,
             duck_fraction: 0.5,
             duck_ramp_ms: 300,
+            airplay: airplay::Config::default(),
             music: MusicConfig::default(),
         }
     }
@@ -85,6 +88,7 @@ enum Msg {
     Api(ServerMsg),
     Maind(LinkEvent),
     Auvren(auvren::Event),
+    AirPlay(airplay::Status),
 }
 
 struct Daemon {
@@ -93,6 +97,7 @@ struct Daemon {
     visuals: visual::Visuals,
     music: Music,
     auvren: Option<auvren::Provider>,
+    airplay: Option<airplay::Receiver>,
     ducker: ducker::Ducker,
     maind: Link,
 }
@@ -121,6 +126,12 @@ impl Daemon {
                     log::info!("-> {player}: {cmd}");
                     if client == auvren::CLIENT {
                         self.auvren_command(cmd);
+                        continue;
+                    }
+                    if client == airplay::CLIENT {
+                        if let Err(e) = self.airplay_command(&cmd) {
+                            log::warn!("AirPlay {cmd}: {e}");
+                        }
                         continue;
                     }
                     self.api.send_to(
@@ -247,6 +258,11 @@ impl Daemon {
                     .as_str()
                     .map(str::to_string)
                     .or_else(|| self.coord.active().map(|a| a.id.clone()));
+                if player.as_deref() == Some(airplay::ID) && matches!(cmd, "repeat" | "shuffle") {
+                    if let Some(receiver) = &self.airplay {
+                        return Some(receiver.queue_mode(cmd, p));
+                    }
+                }
                 let (r, out) = self
                     .music
                     .transport(client, id, cmd, p, player.as_deref(), now);
@@ -279,6 +295,8 @@ impl Daemon {
 
     fn handle_sync(&mut self, client: u64, method: &str, p: &Value) -> RpcResult {
         match method {
+            "airplay.status" => Ok(self.airplay_status()),
+            "airplay.volume" => self.airplay_volume(p),
             "player.register" => {
                 #[derive(Deserialize)]
                 struct P {
@@ -288,6 +306,12 @@ impl Daemon {
                 }
                 let block = p.get("provider").cloned();
                 let p: P = params(p)?;
+                if self.airplay.is_some()
+                    && (p.player == airplay::ID
+                        || block.as_ref().is_some_and(|b| b["name"] == airplay::ID))
+                {
+                    return Err(RpcError::refused("airplay is a built-in player"));
+                }
                 if self.auvren.is_some()
                     && client != auvren::CLIENT
                     && (p.player == "auvren"
@@ -443,15 +467,15 @@ fn main() {
         (HwMode::Sim, _) => Box::new(SimMixer::default()),
     };
     let (tx, rx) = mpsc::channel();
-    let auvren = cfg.music.auvren.map(|config| {
-        let output = cfg.mode == HwMode::Device && cfg.outputs.audio;
-        if output {
-            // Close the shared speaker dmix on a supervisor restart.
-            unsafe {
-                libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-                libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-            }
+    let output = cfg.mode == HwMode::Device && cfg.outputs.audio;
+    if output && (cfg.music.auvren.is_some() || cfg.airplay.enabled) {
+        // Close the shared speaker dmix and the receiver on a supervisor restart.
+        unsafe {
+            libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
         }
+    }
+    let auvren = cfg.music.auvren.map(|config| {
         auvren::Provider::spawn(config, output, tx.clone()).unwrap_or_else(|e| {
             log::error!("Auvren config: {e}");
             std::process::exit(2);
@@ -464,6 +488,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let airplay = airplay::Receiver::start(cfg.airplay, output, cfg.outputs.mixer, tx.clone());
     let maind = Link::spawn(
         "maind",
         socket_path(services::MAIND),
@@ -477,6 +502,7 @@ fn main() {
         visuals: visual::Visuals::default(),
         music: Music::new(&cfg.music.default_provider),
         auvren,
+        airplay,
         ducker: ducker::Ducker::new(mixer, Duration::from_millis(cfg.duck_ramp_ms)),
         maind,
     };
@@ -496,6 +522,7 @@ fn main() {
         }
         match rx.recv_timeout(timeout) {
             Ok(Msg::Auvren(event)) => d.auvren_event(event),
+            Ok(Msg::AirPlay(status)) => d.airplay_event(status),
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
                 if let Some(r) = d.handle(client, req.id, &req.method, &req.params) {
                     if let Err(e) = &r {
@@ -528,6 +555,9 @@ fn main() {
         let out = d.music.tick(Instant::now());
         d.run_music(out);
         d.ducker.tick(Instant::now());
+    }
+    if let Some(a) = d.airplay {
+        a.shutdown();
     }
     if let Some(a) = d.auvren {
         a.shutdown();

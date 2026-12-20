@@ -1,11 +1,10 @@
 //! In-process provider. The daemon owns request cancellation and decides when
 //! a resolved play may take effect. Only worker threads touch HTTP and ALSA.
 
-mod artwork;
 mod audio;
 mod catalog;
 
-use super::{Daemon, Msg, PlayState};
+use super::{artwork, Daemon, Msg, PlayState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

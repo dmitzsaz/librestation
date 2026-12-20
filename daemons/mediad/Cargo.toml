@@ -14,3 +14,4 @@ log.workspace = true
 libc.workspace = true
 ureq = { version = "3.5", default-features = false }
 symphonia = { version = "0.6.1", default-features = false, features = ["flac", "alac", "aac", "isomp4", "mp3", "pcm", "wav", "ogg", "vorbis", "id3v2"] }
+zbus = "5"

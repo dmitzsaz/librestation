@@ -1,0 +1,37 @@
+--- a/dbus/property-preflight/property-preflight-mpris.c
++++ b/dbus/property-preflight/property-preflight-mpris.c
+@@ -179,8 +179,8 @@
+     int using_progress_string = 1; // guess it is the older progress string
+ #ifdef CONFIG_AIRPLAY_2
+-    // if we are playing an AirPlay 2 stream then
+-    // we will only use the progress strings if plists have been disabled
+-    // because the plist information is more reliable
++    // Some AirPlay 2 senders provide only RTP progress, even when the
++    // receiver advertises support for NowPlayingInfo plists.
+     if ((principal_conn->airplay_type == ap_2) &&
++        metadata_store.npi.elapsedTimeOnReceiptOfNowPlayingInfo.valid &&
+         ((config.airplay_features & ((uint64_t)1 << 50)) != 0)) {
+       using_progress_string = 0;
+@@ -190,3 +190,5 @@
+     if (using_progress_string != 0) {
++      if (metadata_store.progress_string == NULL)
++        position = 0;
+       // A playing state of 2 seems to mean "not really playing" even if audio (probably silence)
+       // is coming through from the player.
+--- a/metadata/hub.c
++++ b/metadata/hub.c
+@@ -730,4 +730,5 @@
+                  (metadata_store.player_thread_active == 1));
+       metadata_store.player_state = PS_STOPPED;
++      invalidate_string_record(&metadata_store.stream_type);
+       metadata_store.player_thread_active = 0;
+       break;
+--- a/dbus/dbus-service.c
++++ b/dbus/dbus-service.c
+@@ -143,3 +143,6 @@
+                                                     argc->stream_type);
+     }
++  } else {
++    // A new stream gets its type on the first frame, not at SETUP.
++    shairport_sync_remote_control_set_stream_type(shairportSyncRemoteControlSkeleton, "");
+   }
