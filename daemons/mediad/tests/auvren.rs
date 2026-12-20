@@ -11,6 +11,23 @@ use std::time::{Duration, Instant};
 
 struct Daemon(Child, PathBuf);
 
+const COVER: &[u8] = b"\xff\xd8\xfftest\xff\xd9";
+
+// Symphonia reads leading ID3v2 data before probing the underlying audio.
+fn tagged(wav: Vec<u8>) -> Vec<u8> {
+    let mut picture = b"\0image/jpeg\0\x03\0".to_vec();
+    picture.extend_from_slice(COVER);
+    let mut tag = b"ID3\x03\0\0".to_vec();
+    // Both lengths are below 128, so the tag size is already synchsafe.
+    tag.extend_from_slice(&(10 + picture.len() as u32).to_be_bytes());
+    tag.extend_from_slice(b"APIC");
+    tag.extend_from_slice(&(picture.len() as u32).to_be_bytes());
+    tag.extend_from_slice(&[0, 0]);
+    tag.extend(picture);
+    tag.extend(wav);
+    tag
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -23,27 +40,35 @@ impl Drop for Daemon {
 fn search_revalidate_stream_and_control() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.local_addr().unwrap());
-    let http = thread::spawn(move || {
-        let mut writer = WavWriter::new(
-            Cursor::new(vec![]),
-            WavSpec {
-                channels: 1,
-                rate: 16000,
-                format: SampleFormat::S16,
-            },
-        )
-        .unwrap();
-        writer.write_s16(&vec![500; 48000]).unwrap();
-        let wav = writer.finish().unwrap().into_inner();
+    let server_thread = thread::spawn(move || {
+        let audio = |frames| {
+            let mut writer = WavWriter::new(
+                Cursor::new(vec![]),
+                WavSpec {
+                    channels: 1,
+                    rate: 16000,
+                    format: SampleFormat::S16,
+                },
+            )
+            .unwrap();
+            writer.write_s16(&vec![500; frames]).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        let wav = tagged(audio(48000));
+        let intro = audio(8000);
         let catalog = json!({"tracks":[
             {"audio":{"path":"02. Ёж.wav","url":"/v1/files/02.%20%D0%81%D0%B6.wav",
                 "size":wav.len(), "sha256":"abc"},
-             "metadata":{"duration_ms":3000,"tags":{"artist":"Тест","title":"Ёж","album":"Лес"}},
+             "metadata":{"duration_ms":3000,"tags":{"artist":"Тест","title":"Ёж","album":"Лес","track":"10/10"}},
              "lyrics":[{"url":"/must-not-fetch"}],"embedding":{"url":"/must-not-fetch"}},
+            {"audio":{"path":"intro.wav","url":"/v1/files/intro.wav","size":intro.len(),"sha256":"intro"},
+             "metadata":{"duration_ms":500,"tags":{"artist":"Гость","album_artist":"Тест","title":"Вступление","album":"Лес","track":"2/10"}}},
+            {"audio":{"path":"other.wav","url":"/v1/files/other.wav","size":10,"sha256":"other"},
+             "metadata":{"tags":{"artist":"Другой","title":"Песня","album":"Лес"}}},
             {"audio":{"path":"Ежевика.flac","url":"/v1/files/b.flac","size":10,"sha256":"def"}},
             {"audio":{"path":"Ёж.mp3","url":"http://invalid.example/file","size":1000,"sha256":"bad"}}
         ]}).to_string();
-        for n in 0..5 {
+        for n in 0..11 {
             let (mut client, _) = server.accept().unwrap();
             let headers = BufReader::new(&client)
                 .lines()
@@ -59,7 +84,10 @@ fn search_revalidate_stream_and_control() {
                 .unwrap();
                 s.write_all(body).unwrap();
             };
-            if n == 4 {
+            if n == 9 {
+                assert_eq!(headers[0], "GET /v1/files/intro.wav HTTP/1.1");
+                reply(&mut client, "200 OK", "", &intro);
+            } else if n == 4 || n == 10 {
                 assert_eq!(headers[0], "GET /v1/files/02.%20%D0%81%D0%B6.wav HTTP/1.1");
                 reply(&mut client, "200 OK", "", &wav);
             } else {
@@ -139,7 +167,6 @@ fn search_revalidate_stream_and_control() {
     );
     assert_eq!(played["playing"], true);
     assert_eq!(played["now"], found["top_hit"]);
-    http.join().unwrap();
     let wait = |state: &str| {
         let until = Instant::now() + timeout;
         loop {
@@ -152,9 +179,64 @@ fn search_revalidate_stream_and_control() {
         }
     };
     let token = call("focus.acquire", json!({"app":"test"}));
-    assert_eq!(wait("paused")["item"], played["now"]);
+    let paused = wait("paused");
+    let url = paused["players"][0]["metadata"]["art_url"]
+        .as_str()
+        .unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    let mut now = played["now"].clone();
+    now["image"] = json!(url);
+    assert_eq!(paused["item"], now);
+    assert_eq!(paused["context"], now);
+    assert_eq!(call("music.get", json!({"ref":"current"})), now);
+    let http: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    let mut response = http.get(url).call().unwrap();
+    assert_eq!(response.headers()["content-type"], "image/jpeg");
+    assert_eq!(response.body_mut().read_to_vec().unwrap(), COVER);
     call("focus.release", token);
     assert_eq!(wait("playing")["active"], "auvren");
     call("media.command", json!({"cmd":"stop"}));
+    let stopped = wait("stopped");
+    assert!(stopped["item"].is_null());
+    assert!(stopped["players"][0]["metadata"]["art_url"].is_null());
+    assert!(http.get(url).call().is_err());
+
+    let albums = call(
+        "music.search",
+        json!({"query":"Тест Лес", "types":["album"], "provider":"auvren"}),
+    );
+    let album = &albums["top_hit"];
+    assert_eq!(album["tracks_count"], 2);
+    assert_eq!(album["ref"], played["now"]["album"]["ref"]);
+    assert_eq!(album["duration_ms"], 3500);
+    assert!(albums.get("tracks").is_none());
+    let list = call("music.list", json!({"ref":album["ref"]}));
+    assert_eq!(list["items"][0]["title"], "Вступление");
+    assert_eq!(list["items"][1]["title"], "Ёж");
+    let album_play = call(
+        "music.play",
+        json!({"ref":album["ref"],"start":{"index":0},"wait":"playing"}),
+    );
+    assert_eq!(album_play["context"], *album);
+    assert_eq!(album_play["now"], list["items"][0]);
+    assert!(wait("playing")["players"][0]["metadata"]["art_url"].is_null());
+    let until = Instant::now() + timeout;
+    loop {
+        let status = wait("playing");
+        if status["queue"]["index"] == 1 {
+            assert_eq!(status["item"]["title"], "Ёж");
+            assert_eq!(status["context"]["ref"], album["ref"]);
+            assert!(status["item"]["image"].is_string());
+            assert_ne!(status["item"]["image"], url);
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let queue = call("music.queue", Value::Null);
+    assert_eq!(queue["index"], 1);
+    assert_eq!(queue["length"], 2);
+    call("media.command", json!({"cmd":"next"}));
     assert!(wait("stopped")["item"].is_null());
+    server_thread.join().unwrap();
 }

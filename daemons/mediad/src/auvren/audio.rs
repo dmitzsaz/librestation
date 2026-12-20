@@ -2,15 +2,18 @@
 //! bounded PCM queue and one speaker writer. A stalled NAS cannot block the
 //! control loop, hold the speaker open on stop, or start a superseded song.
 
-use super::{error, Event, File, Msg};
+use super::{artwork, error, Event, File, Msg};
 use crate::PlayState;
 use ls_hal::alsa::{self, Direction, Pcm};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::net::IpAddr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::Duration;
+use symphonia::core::common::Limit;
 use symphonia::core::formats::{probe::Hint, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::meta::MetadataOptions;
 
 struct Source {
     http: ureq::Agent,
@@ -115,7 +118,12 @@ struct Block {
 
 type Packet = Result<Block, String>;
 
-fn decode(http: ureq::Agent, file: File, out: &SyncSender<Packet>) -> Result<(), String> {
+fn decode(
+    http: ureq::Agent,
+    file: File,
+    out: &SyncSender<Packet>,
+    picture: impl FnOnce(&'static str, Box<[u8]>),
+) -> Result<(), String> {
     let source = Source {
         http,
         file,
@@ -125,8 +133,16 @@ fn decode(http: ureq::Agent, file: File, out: &SyncSender<Packet>) -> Result<(),
     };
     let stream = MediaSourceStream::new(Box::new(source), Default::default());
     let mut format = symphonia::default::get_probe()
-        .probe(&Hint::new(), stream, Default::default(), Default::default())
+        .probe(
+            &Hint::new(),
+            stream,
+            Default::default(),
+            MetadataOptions::default().limit_visual_bytes(Limit::Maximum(artwork::MAX_BYTES)),
+        )
         .map_err(|e| e.to_string())?;
+    if let Some((mime, bytes)) = artwork::embedded(format.metadata()) {
+        picture(mime, bytes);
+    }
     let track = format
         .default_track(TrackType::Audio)
         .ok_or("no audio track")?;
@@ -290,13 +306,21 @@ fn play(
 pub(super) fn spawn(
     http: ureq::Agent,
     pcm: Option<String>,
+    artwork_ip: IpAddr,
     tx: Sender<Msg>,
 ) -> (Sender<Start>, thread::JoinHandle<()>) {
     let (jobs, queue) = mpsc::channel::<Start>();
-    let (decode_tx, decode_rx) = mpsc::channel::<(File, SyncSender<Packet>)>();
+    let (decode_tx, decode_rx) = mpsc::channel::<(u64, File, SyncSender<Packet>)>();
+    let events = tx.clone();
     thread::spawn(move || {
-        for (file, out) in decode_rx {
-            if let Err(e) = decode(http.clone(), file, &out) {
+        for (rid, file, out) in decode_rx {
+            let picture = |mime, bytes| match artwork::Artwork::publish(artwork_ip, mime, bytes) {
+                Ok(art) => {
+                    let _ = events.send(Msg::Auvren(Event::Artwork(rid, art)));
+                }
+                Err(e) => log::warn!("Auvren artwork: {e}"),
+            };
+            if let Err(e) = decode(http.clone(), file, &out, picture) {
                 let _ = out.send(Err(e));
             }
         }
@@ -305,7 +329,7 @@ pub(super) fn spawn(
         for start in queue {
             let rid = start.rid;
             let (out, blocks) = mpsc::sync_channel(24);
-            if decode_tx.send((start.file.clone(), out)).is_err() {
+            if decode_tx.send((rid, start.file.clone(), out)).is_err() {
                 break;
             }
             if let Err(e) = play(start, blocks, pcm.as_deref(), &tx) {

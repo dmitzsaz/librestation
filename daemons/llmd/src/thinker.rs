@@ -158,7 +158,7 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
         ),
         f(
             "media",
-            "Control playback on the speaker. Auvren supports play, pause and stop. For TIDAL, \
+            "Control playback on the speaker. Auvren supports play, pause, stop, next and previous. For TIDAL, \
              seek: position_ms (absolute) or delta_ms (+/- relative, e.g. -10000 = back 10 s); restart: current track from \
              the beginning (\"play it again\"); shuffle: on; repeat: mode off|all|one (\"repeat this song\" = one).",
             json!({
@@ -175,9 +175,10 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
             "Search for music. Names are searched as written: when the user said a Latin-script name in \
              Russian (\"Рэдиохэд\", \"Мьюз\"), pass the original spelling as query (\"Radiohead\") and other likely \
              spellings in alt_queries (tried in order until something is found). Returns top_hit and per-type pages of \
-             items, each with ref (pass it to music_play / music_list) and display (say that).",
+             items, each with ref (pass it to music_play / music_list) and display (say that). \
+             For an album by a known artist, include both artist and album in the query and request type album.",
             json!({
-                "provider": { "type": "string", "enum": ["tidal","auvren"], "description": "Only when the user names a service. Omit for automatic routing. Auvren searches tracks only." },
+                "provider": { "type": "string", "enum": ["tidal","auvren"], "description": "Only when the user names a service. Omit for automatic routing. Auvren searches tracks and albums." },
                 "query": { "type": "string", "minLength": 1, "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
                 "types": { "type": "array", "items": { "type": "string", "enum": ["track", "album", "artist", "playlist", "mix"] } },
@@ -192,12 +193,13 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
              or current / current:album / current:artist for what plays now) or query (+ kind; same transliteration \
              rules and alt_queries as music_search). kind any (default) takes the best hit. For an artist, mode: \
              top_tracks (default), radio (similar music), all (whole discography), latest (newest album). \
-             start: {index} (0-based) or {ref} of a track inside an album/playlist. then: stop (default) — set radio ONLY \
+             start: {index} (0-based) or {ref} of a track inside an album/playlist. For a single numbered song, \
+             find the album, use music_list to get that track, then play its ref. then: stop (default) — set radio ONLY \
              if the user asked to continue with similar music. takeover defaults to true (a phone casting gets \
              disconnected). Returns context, now (the first track), length and up to 3 alternatives — confirm briefly \
              with the display strings, mention an alternative only if the hit looks doubtful.",
             json!({
-                "provider": { "type": "string", "enum": ["tidal","auvren"], "description": "Only when the user names a service. Omit for automatic routing. Auvren plays single tracks only." },
+                "provider": { "type": "string", "enum": ["tidal","auvren"], "description": "Only when the user names a service. Omit for automatic routing. Auvren plays tracks and albums." },
                 "ref": { "type": "string" },
                 "query": { "type": "string", "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },

@@ -1,6 +1,7 @@
 //! In-process provider. The daemon owns request cancellation and decides when
 //! a resolved play may take effect. Only worker threads touch HTTP and ALSA.
 
+mod artwork;
 mod audio;
 mod catalog;
 
@@ -8,6 +9,7 @@ use super::{Daemon, Msg, PlayState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +22,8 @@ pub const CLIENT: u64 = u64::MAX;
 pub struct Config {
     pub url: String,
     pub pcm: Option<String>,
+    /// Local address reachable by clients of metadata.art_url. Loopback by default.
+    pub artwork_ip: Option<IpAddr>,
 }
 
 #[derive(Clone)]
@@ -30,11 +34,12 @@ pub struct File {
 
 pub enum Answer {
     Data(Value),
-    Play(File, Value),
+    Play(Queue, Value),
 }
 
 pub enum Event {
     Resolved(u64, Result<Answer, Value>),
+    Artwork(u64, artwork::Artwork),
     Progress(u64, PlayState, u64),
     Failed(u64, Value),
 }
@@ -46,10 +51,38 @@ struct Job {
     deadline: Instant,
 }
 
+pub struct Queue {
+    context: Value,
+    tracks: Vec<(File, Value)>,
+    index: usize,
+}
+
+impl Queue {
+    fn status(&self) -> Value {
+        json!({"index":self.index,"length":self.tracks.len(),"shuffle":false,"repeat":"off"})
+    }
+
+    fn window(&self, params: &Value) -> Value {
+        let n = |k, default| params[k].as_u64().unwrap_or(default).min(100) as usize;
+        let start = self.index.saturating_sub(n("before", 2));
+        let end = (self.index + 1 + n("after", 5)).min(self.tracks.len());
+        let mut status = self.status();
+        status["context"] = self.context.clone();
+        status["items"] = self.tracks[start..end]
+            .iter()
+            .map(|(_, item)| item.clone())
+            .collect();
+        status
+    }
+}
+
 struct Session {
-    rid: u64,
-    reference: Value,
+    // Every track gets its own id, even within the same album. Delayed audio
+    // and artwork events must never be applied to a newer track.
+    id: u64,
+    queue: Queue,
     controls: Sender<String>,
+    artwork: Option<artwork::Artwork>,
 }
 
 pub struct Provider {
@@ -58,6 +91,7 @@ pub struct Provider {
     player: Sender<audio::Start>,
     writer: thread::JoinHandle<()>,
     active: Option<Session>,
+    next_id: u64,
 }
 
 fn error(reason: &str, message: impl Into<String>) -> Value {
@@ -88,7 +122,11 @@ impl Provider {
             .build()
             .into();
         let pcm = audio_enabled.then(|| cfg.pcm.unwrap_or_else(|| "default".into()));
-        let (player, writer) = audio::spawn(http.clone(), pcm, tx.clone());
+        let ip = cfg.artwork_ip.unwrap_or(Ipv4Addr::LOCALHOST.into());
+        if ip.is_unspecified() || ip.is_multicast() {
+            return Err("music.auvren.artwork_ip must name one local address".into());
+        }
+        let (player, writer) = audio::spawn(http.clone(), pcm, ip, tx.clone());
         let (catalog, jobs) = mpsc::sync_channel::<Job>(16);
         thread::spawn(move || {
             let mut index = catalog::Catalog::default();
@@ -118,6 +156,7 @@ impl Provider {
             player,
             writer,
             active: None,
+            next_id: 0,
         })
     }
 
@@ -134,8 +173,8 @@ impl Daemon {
             CLIENT,
             "player.register",
             &json!({
-                "player":"auvren","caps":["play","pause","stop"],
-                "provider":{"name":"auvren","kinds":["track"],"features":["search","get","play"]}
+                "player":"auvren","caps":["play","pause","stop","next","previous"],
+                "provider":{"name":"auvren","kinds":["track","album"],"features":["search","get","list","play","queue"]}
             }),
         )
         .expect("valid internal player registration");
@@ -168,7 +207,16 @@ impl Daemon {
             return;
         }
         let method = data["method"].as_str().unwrap();
-        if !matches!(method, "search" | "play" | "get") {
+        if method == "queue" {
+            let result = a
+                .active
+                .as_ref()
+                .map(|s| s.queue.window(&data["params"]))
+                .ok_or_else(|| error("nothing_playing", "no active Auvren queue"));
+            self.auvren_reply(rid, result);
+            return;
+        }
+        if !matches!(method, "search" | "play" | "get" | "list") {
             self.auvren_reply(
                 rid,
                 Err(error("not_supported", format!("Auvren cannot {method}"))),
@@ -195,8 +243,52 @@ impl Daemon {
         if cmd == "stop" {
             a.active = None;
             self.auvren_stopped();
+        } else if cmd == "next" || cmd == "previous" {
+            self.auvren_step(cmd == "next");
         } else if let Some(s) = &a.active {
             let _ = s.controls.send(cmd);
+        }
+    }
+
+    fn auvren_begin(&mut self, queue: Queue) -> Result<(), Value> {
+        let a = self.auvren.as_mut().unwrap();
+        let (controls, rx) = mpsc::channel();
+        let (file, item) = &queue.tracks[queue.index];
+        let update = json!({"player":"auvren","state":"buffering",
+            "position_ms":0,"source":"local","app":"Auvren","context":queue.context,
+            "item":item,"queue":queue.status(),
+            "metadata":{"title":item["title"],"artist":item["artists"][0]["name"],
+                "album":item["album"]["title"],"duration_ms":item["duration_ms"]}});
+        a.next_id += 1;
+        a.player
+            .send(audio::Start {
+                rid: a.next_id,
+                file: file.clone(),
+                controls: rx,
+            })
+            .map_err(|_| error("provider_unavailable", "Auvren player stopped"))?;
+        a.active = Some(Session {
+            id: a.next_id,
+            queue,
+            controls,
+            artwork: None,
+        });
+        let _ = self.handle_sync(CLIENT, "player.update", &update);
+        Ok(())
+    }
+
+    fn auvren_step(&mut self, forward: bool) {
+        let Some(session) = self.auvren.as_mut().and_then(|a| a.active.take()) else {
+            return;
+        };
+        let mut queue = session.queue;
+        queue.index = if forward {
+            queue.index + 1
+        } else {
+            queue.index.saturating_sub(1)
+        };
+        if queue.index >= queue.tracks.len() || self.auvren_begin(queue).is_err() {
+            self.auvren_stopped();
         }
     }
 
@@ -221,46 +313,54 @@ impl Daemon {
                 }
                 match answer {
                     Err(e) => self.auvren_reply(rid, Err(e)),
-                    Ok(Answer::Data(data)) => self.auvren_reply(rid, Ok(data)),
-                    Ok(Answer::Play(file, data)) => {
-                        let (controls, rx) = mpsc::channel();
-                        let item = &data["now"];
-                        let update = json!({"player":"auvren","state":"buffering",
-                            "position_ms":0,"source":"local","app":"Auvren","context":item,
-                            "item":item,"queue":{"index":0,"length":1,"shuffle":false,"repeat":"off"},
-                            "metadata":{"title":item["title"],"artist":item["artists"][0]["name"],
-                                "album":item["album"]["title"],"duration_ms":item["duration_ms"]}});
-                        if a.player
-                            .send(audio::Start {
-                                rid,
-                                file,
-                                controls: rx,
+                    Ok(Answer::Data(mut data)) => {
+                        if let Some(art) = a
+                            .active
+                            .as_ref()
+                            .filter(|s| {
+                                s.queue.tracks[s.queue.index].1["ref"] == data["ref"]
+                                    || s.queue.context["ref"] == data["ref"]
                             })
-                            .is_err()
+                            .and_then(|s| s.artwork.as_ref())
                         {
-                            self.auvren_reply(
-                                rid,
-                                Err(error("provider_unavailable", "Auvren player stopped")),
-                            );
-                            return;
+                            data["image"] = json!(art.url);
                         }
-                        a.active = Some(Session {
-                            rid,
-                            reference: item["ref"].clone(),
-                            controls,
-                        });
-                        let _ = self.handle_sync(CLIENT, "player.update", &update);
                         self.auvren_reply(rid, Ok(data));
+                    }
+                    Ok(Answer::Play(queue, data)) => {
+                        let result = self.auvren_begin(queue).map(|_| data);
+                        self.auvren_reply(rid, result);
                     }
                 }
             }
+            Event::Artwork(rid, art) => {
+                let Some(session) = a.active.as_mut().filter(|s| s.id == rid) else {
+                    return;
+                };
+                let Some(player) = self.coord.players().find(|p| p.client == CLIENT) else {
+                    return;
+                };
+                let mut item = player.item.clone();
+                item["image"] = json!(art.url);
+                let mut context = player.context.clone();
+                context["image"] = json!(art.url);
+                let mut metadata = player.metadata.clone();
+                metadata.art_url = Some(art.url.clone());
+                session.artwork = Some(art);
+                let _ = self.handle_sync(
+                    CLIENT,
+                    "player.update",
+                    &json!({
+                        "player":"auvren", "metadata":metadata, "item":item, "context":context
+                    }),
+                );
+            }
             Event::Progress(rid, state, position_ms) => {
-                if a.active.as_ref().is_none_or(|s| s.rid != rid) {
+                if a.active.as_ref().is_none_or(|s| s.id != rid) {
                     return;
                 }
                 if state == PlayState::Stopped {
-                    a.active = None;
-                    self.auvren_stopped();
+                    self.auvren_step(true);
                 } else {
                     let _ = self.handle_sync(
                         CLIENT,
@@ -271,10 +371,11 @@ impl Daemon {
                 }
             }
             Event::Failed(rid, mut e) => {
-                if a.active.as_ref().is_none_or(|s| s.rid != rid) {
+                if a.active.as_ref().is_none_or(|s| s.id != rid) {
                     return;
                 }
-                e["ref"] = a.active.take().unwrap().reference;
+                let queue = a.active.take().unwrap().queue;
+                e["ref"] = queue.tracks[queue.index].1["ref"].clone();
                 log::warn!("Auvren: {}", e["message"]);
                 let out = self.music.provider_error(CLIENT, &e);
                 self.run_music(out);

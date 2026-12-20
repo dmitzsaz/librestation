@@ -87,7 +87,7 @@ const CANCEL_DECISION: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq)]
 struct Job {
     provider: String,
-    /// Only unqualified song queries may continue to another provider.
+    /// Only unqualified track and album queries may continue to another provider.
     fallbacks: Vec<String>,
     method: String,
     params: Map<String, Value>,
@@ -567,7 +567,14 @@ impl Music {
                 }
             }
         }
-        let track_query = provider.is_none()
+        if method == "queue" && provider.is_none() {
+            provider = cur
+                .player
+                .as_deref()
+                .and_then(|pl| self.provider_of_player(pl))
+                .map(|p| p.name.clone());
+        }
+        let catalog_query = provider.is_none()
             && !p.contains_key("ref")
             && p.get("offset").and_then(Value::as_u64).unwrap_or(0) == 0
             && self.check(&self.default_provider, "search").is_ok()
@@ -575,10 +582,12 @@ impl Music {
                 "search" => p
                     .get("types")
                     .and_then(Value::as_array)
-                    .is_none_or(|types| types.is_empty() || types.iter().any(|t| t == "track")),
+                    .is_none_or(|types| {
+                        types.is_empty() || types.iter().any(|t| t == "track" || t == "album")
+                    }),
                 "play" => matches!(
                     p.get("kind").and_then(Value::as_str),
-                    None | Some("track" | "any")
+                    None | Some("track" | "album" | "any")
                 ),
                 _ => false,
             };
@@ -589,7 +598,7 @@ impl Music {
         }
         Ok(Job {
             provider,
-            fallbacks: if track_query {
+            fallbacks: if catalog_query {
                 self.fallback_providers.clone()
             } else {
                 vec![]
@@ -793,10 +802,10 @@ impl Music {
     ) -> Vec<Out> {
         let mut params = job.params.clone();
         if job.method == "play" {
-            let track = params.get("kind").is_some_and(|k| k == "track");
+            let kind = params.remove("kind");
             params.retain(|k, _| matches!(k.as_str(), "query" | "alt_queries"));
-            if track {
-                params.insert("types".into(), json!(["track"]));
+            if let Some(kind) = kind.filter(|k| k == "track" || k == "album") {
+                params.insert("types".into(), json!([kind]));
             }
         }
         let provider = job.provider.clone();
@@ -1085,7 +1094,7 @@ impl Music {
                     ),
                 }
             } else {
-                finish(Err(perr("not_found", "no matching song found")))
+                finish(Err(perr("not_found", "no matching music found")))
             };
             out.extend(self.release(now));
             return out;
@@ -1374,36 +1383,39 @@ pub fn latin_key(normalized: &str) -> String {
 }
 
 fn matching_hit<'a>(page: &'a Value, query: &str) -> Option<&'a Value> {
+    std::iter::once(&page["top_hit"])
+        .chain(page["tracks"]["items"].as_array().into_iter().flatten())
+        .chain(page["albums"]["items"].as_array().into_iter().flatten())
+        .filter(|v| v["ref"].is_string() && v["available"] != false)
+        .find(|v| item_matches(v, query))
+}
+
+pub fn item_matches(v: &Value, query: &str) -> bool {
     let query = normalized(query);
     if query.is_empty() {
-        return None;
+        return false;
     }
     let latin = latin_key(&query);
     let matches =
         |s: &str| s == query || ((!s.is_ascii() || !query.is_ascii()) && latin_key(s) == latin);
-    std::iter::once(&page["top_hit"])
-        .chain(page["tracks"]["items"].as_array().into_iter().flatten())
-        .filter(|v| v["ref"].is_string() && v["available"] != false)
-        .find(|v| {
-            let title = normalized(
-                v["title"]
-                    .as_str()
-                    .or_else(|| v["name"].as_str())
-                    .unwrap_or(""),
-            );
-            if title.is_empty() {
-                return false;
-            }
-            if matches(&title) {
-                return true;
-            }
-            // Compare whole artist names. A word from a different performer's
-            // name plus a swapped title is not a match for the requested song.
-            v["artists"].as_array().into_iter().flatten().any(|a| {
-                let name = normalized(a["name"].as_str().unwrap_or(""));
-                matches(&format!("{name} {title}")) || matches(&format!("{title} {name}"))
-            })
-        })
+    let title = normalized(
+        v["title"]
+            .as_str()
+            .or_else(|| v["name"].as_str())
+            .unwrap_or(""),
+    );
+    if title.is_empty() {
+        return false;
+    }
+    if matches(&title) {
+        return true;
+    }
+    // Compare whole artist names. A word from a different performer's
+    // name plus a swapped title is not a match for the requested song.
+    v["artists"].as_array().into_iter().flatten().any(|a| {
+        let name = normalized(a["name"].as_str().unwrap_or(""));
+        matches(&format!("{name} {title}")) || matches(&format!("{title} {name}"))
+    })
 }
 
 /// Cheap parameter checks; the provider validates the rest.
@@ -1498,7 +1510,7 @@ mod tests {
         m.register(
             NAS,
             "auvren",
-            Some(&json!({"kinds":["track"],"features":["search","get","play"]})),
+            Some(&json!({"kinds":["track","album"],"features":["search","get","list","play","queue"]})),
         );
         m.fallback_providers.push("auvren".into());
         m
@@ -1531,7 +1543,7 @@ mod tests {
         for (method, params) in [
             ("search", json!({"query":"x","provider":"tidal"})),
             ("search", json!({"query":"x","types":["artist"]})),
-            ("play", json!({"query":"x","kind":"album"})),
+            ("play", json!({"query":"x","kind":"artist"})),
             ("play", json!({"ref":"tidal:track:1"})),
         ] {
             let (_, out) = m.request(LLMD, Some(2), method, &params, &cur, now);
@@ -1547,6 +1559,47 @@ mod tests {
             assert!(sent(&out).is_empty());
             assert_eq!(reason(&replies(&out)[0].2), "not_found");
         }
+    }
+
+    #[test]
+    fn album_lookup_keeps_artist_type_and_start_position_across_providers() {
+        let now = Instant::now();
+        let mut m = prioritized();
+        let params = json!({"query":"Artist Record","kind":"album","start":{"index":2}});
+        let (_, out) = m.request(LLMD, Some(1), "play", &params, &Current::default(), now);
+        assert_eq!(sent(&out)[0].2["params"]["types"], json!(["album"]));
+        let wrong = json!({"kind":"album","title":"Record","artists":[{"name":"Someone Else"}],"ref":"tidal:album:1"});
+        let right = json!({"kind":"album","title":"Record","artists":[{"name":"Artist"}],"ref":"auvren:album:a"});
+        let out = m.reply(ADAPTER, 1, Some(json!({"top_hit":wrong})), None, now);
+        assert_eq!(sent(&out)[0].0, NAS);
+        assert_eq!(
+            sent(&out)[0].2["params"],
+            json!({"query":"Artist Record","types":["album"]})
+        );
+        let out = m.reply(NAS, 2, Some(json!({"albums":{"items":[right]}})), None, now);
+        let play = sent(&out);
+        assert_eq!(play[0].0, NAS);
+        assert_eq!(play[0].2["method"], "play");
+        assert_eq!(
+            play[0].2["params"],
+            json!({"ref":right["ref"],"kind":"album","start":{"index":2}})
+        );
+
+        // The primary provider still wins when the matching album is lower in its results.
+        let mut m = prioritized();
+        let params = json!({"query":"Record Artist","types":["album"]});
+        m.request(LLMD, Some(2), "search", &params, &Current::default(), now);
+        let mut primary = right;
+        primary["ref"] = json!("tidal:album:2");
+        let out = m.reply(
+            ADAPTER,
+            1,
+            Some(json!({"top_hit":wrong,"albums":{"items":[wrong,primary]}})),
+            None,
+            now,
+        );
+        assert!(sent(&out).is_empty());
+        assert_eq!(replies(&out)[0].2.as_ref().unwrap()["top_hit"], primary);
     }
 
     #[test]

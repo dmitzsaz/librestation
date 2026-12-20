@@ -1,10 +1,11 @@
 //! Auvren exposes a snapshot, not a search endpoint. Keep only the fields used
 //! for track lookup and playback. Refresh on demand with the server's ETag.
 
-use super::{error, Answer, File};
+use super::{error, Answer, File, Queue};
 use crate::music::{latin_key, normalized};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::BufReader;
 use std::time::Duration;
 use ureq::http::HeaderValue;
@@ -41,6 +42,9 @@ struct Tags {
     artist: Option<String>,
     album_artist: Option<String>,
     album: Option<String>,
+    track: Option<String>,
+    disc: Option<String>,
+    date: Option<String>,
 }
 
 struct Song {
@@ -50,9 +54,38 @@ struct Song {
     album: String,
     duration_ms: Option<u64>,
     file: File,
+    album_artist: String,
+    album_ref: Option<String>,
+    order: (u32, u32),
+    year: Option<u16>,
+    search: SearchKey,
+}
+
+struct Album {
+    reference: String,
+    tracks: Vec<usize>,
+    search: SearchKey,
+}
+
+struct SearchKey {
     key: String,
     latin: String,
     title_key: String,
+}
+
+impl SearchKey {
+    fn new(title: &str, artist: &str, album: &str) -> Self {
+        let key = normalized(&format!("{title} {artist} {album}"));
+        Self {
+            latin: latin_key(&key),
+            key,
+            title_key: normalized(title),
+        }
+    }
+}
+
+fn number(tag: Option<&str>) -> Option<u32> {
+    tag?.split('/').next()?.trim().parse().ok()
 }
 
 impl Song {
@@ -76,15 +109,30 @@ impl Song {
         let artist = tags
             .artist
             .filter(nonempty)
-            .or(tags.album_artist)
+            .or_else(|| tags.album_artist.clone())
             .unwrap_or_default();
+        let album_artist = tags
+            .album_artist
+            .filter(nonempty)
+            .unwrap_or_else(|| artist.clone());
         let album = tags.album.unwrap_or_default();
-        let key = normalized(&format!("{title} {artist} {album}"));
+        let track_number = number(tags.track.as_deref()).or_else(|| {
+            let name = std::path::Path::new(&a.path).file_name()?.to_str()?;
+            name.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        });
         Some(Self {
             reference: format!("auvren:track:{}", a.sha256),
-            latin: latin_key(&key),
-            key,
-            title_key: normalized(&title),
+            search: SearchKey::new(&title, &artist, &album),
+            order: (
+                number(tags.disc.as_deref()).unwrap_or(1),
+                track_number.unwrap_or(u32::MAX),
+            ),
+            album_artist,
+            album_ref: None,
+            year: tags.date.and_then(|s| s.get(..4)?.parse().ok()),
             title,
             artist,
             album,
@@ -108,7 +156,7 @@ impl Song {
             item["artists"] = json!([{"name":self.artist}]);
         }
         if !self.album.is_empty() {
-            item["album"] = json!({"title":self.album});
+            item["album"] = json!({"title":self.album,"ref":self.album_ref});
         }
         item
     }
@@ -117,6 +165,7 @@ impl Song {
 #[derive(Default)]
 pub(super) struct Catalog {
     songs: Vec<Song>,
+    albums: Vec<Album>,
     etag: Option<HeaderValue>,
 }
 
@@ -185,81 +234,109 @@ impl Catalog {
             .into_iter()
             .filter_map(|t| Song::new(base, t))
             .collect();
+        self.index_albums();
         self.etag = etag;
         Ok(())
     }
 
-    fn matches(&self, query: &str) -> Vec<&Song> {
-        let q = normalized(query);
-        if q.is_empty() {
-            return vec![];
-        }
-        let words: Vec<_> = q.split_whitespace().collect();
-        let mut hits: Vec<_> = self
-            .songs
-            .iter()
-            .filter(|s| words.iter().all(|w| s.key.contains(w)))
-            .collect();
-        if hits.is_empty() {
-            let latin = latin_key(&q);
-            if !latin.trim().is_empty() {
-                hits.extend(self.songs.iter().filter(|s| {
-                    (!q.is_ascii() || !s.key.is_ascii())
-                        && latin.split_whitespace().all(|w| s.latin.contains(w))
-                }));
+    fn index_albums(&mut self) {
+        let mut groups = BTreeMap::<_, Vec<usize>>::new();
+        for (i, s) in self.songs.iter().enumerate() {
+            if !s.album.trim().is_empty() {
+                groups
+                    .entry((
+                        s.album_artist.trim().to_lowercase(),
+                        s.album.trim().to_lowercase(),
+                    ))
+                    .or_default()
+                    .push(i);
             }
         }
-        // Prefer a title to an incidental album or artist match. Retain the
-        // snapshot's stable order among equal scores, including across pages.
-        hits.sort_by_key(|s| {
-            std::cmp::Reverse((
-                s.title_key == q,
-                s.title_key.starts_with(&q),
-                s.title_key.contains(&q),
-                words
-                    .iter()
-                    .filter(|w| s.title_key.split_whitespace().any(|t| t == **w))
-                    .count(),
-                words
-                    .iter()
-                    .filter(|w| s.key.split_whitespace().any(|t| t == **w))
-                    .count(),
-            ))
-        });
-        hits
+        self.albums.clear();
+        for mut tracks in groups.into_values() {
+            // Auvren lists paths lexicographically (1, 10, 2). Tags such as
+            // "2/16" and "1/2" are authoritative within a release.
+            tracks.sort_by_key(|&i| self.songs[i].order);
+            let first = &self.songs[tracks[0]];
+            let reference = first
+                .reference
+                .replacen("auvren:track:", "auvren:album:", 1);
+            let search = SearchKey::new(&first.album, &first.album_artist, "");
+            for &i in &tracks {
+                self.songs[i].album_ref = Some(reference.clone());
+            }
+            self.albums.push(Album {
+                reference,
+                tracks,
+                search,
+            });
+        }
+    }
+
+    fn album_item(&self, index: usize) -> Value {
+        let album = &self.albums[index];
+        let first = &self.songs[album.tracks[0]];
+        let mut item = json!({"ref":album.reference,"kind":"album","type":"album",
+            "title":first.album,"display":first.album,"artists":[],"available":true,
+            "tracks_count":album.tracks.len()});
+        if !first.album_artist.is_empty() {
+            item["artists"] = json!([{"name":first.album_artist}]);
+            item["display"] = json!(format!("{} — {}", first.album, first.album_artist));
+        }
+        if let Some(year) = first.year {
+            item["year"] = json!(year);
+        }
+        if let Some(duration) = album
+            .tracks
+            .iter()
+            .try_fold(0u64, |sum, &i| sum.checked_add(self.songs[i].duration_ms?))
+        {
+            item["duration_ms"] = json!(duration);
+        }
+        item
+    }
+
+    fn list(&self, p: &Value) -> Result<Answer, Value> {
+        if p["what"].as_str().is_some_and(|s| s != "tracks") {
+            return Err(error("not_supported", "Auvren lists album tracks"));
+        }
+        let album = self
+            .albums
+            .iter()
+            .find(|a| a.reference == p["ref"])
+            .ok_or_else(|| error("not_found", "album not found on Auvren"))?;
+        let (offset, limit) = pagination(p, 20, 100)?;
+        let mut page = page(&album.tracks, offset, limit, |i| self.songs[i].item());
+        page["ref"] = json!(album.reference);
+        page["what"] = json!("tracks");
+        Ok(Answer::Data(page))
     }
 
     pub fn answer(&self, method: &str, p: &Value) -> Result<Answer, Value> {
         let bad = |msg| error("bad_params", msg);
-        if let Some(types) = p.get("types") {
-            let types = types
-                .as_array()
-                .ok_or_else(|| bad("types must be an array"))?;
-            if !types.is_empty() && !types.iter().any(|t| t == "track") {
-                return Err(error("not_supported", "Auvren only searches tracks"));
-            }
+        if method == "list" {
+            return self.list(p);
         }
-        if method == "play"
-            && (!matches!(p["kind"].as_str(), None | Some("track" | "any"))
-                || p["shuffle"] == true
-                || p["repeat"].as_str().is_some_and(|s| s != "off")
-                || p["then"].as_str().is_some_and(|s| s != "stop")
-                || !p["start"].is_null())
-        {
-            return Err(error(
-                "not_supported",
-                "Auvren plays one track from the start",
-            ));
+        let types = p
+            .get("types")
+            .map(|v| v.as_array().ok_or_else(|| bad("types must be an array")))
+            .transpose()?;
+        let wants = |kind: &str| {
+            types.is_none_or(|t| t.is_empty() || t.iter().any(|k| k == kind))
+                && p["kind"].as_str().is_none_or(|k| k == "any" || k == kind)
+        };
+        if !wants("track") && !wants("album") {
+            return Err(error("not_supported", "Auvren supports tracks and albums"));
         }
         let mut query = p["query"].as_str().unwrap_or("").trim();
-        let hits = if let Some(reference) = p["ref"].as_str() {
-            self.songs
-                .iter()
-                .find(|s| s.reference == reference)
-                .into_iter()
-                .collect()
+        let (mut tracks, mut albums) = (Vec::new(), Vec::new());
+        if let Some(reference) = p["ref"].as_str() {
+            if let Some(i) = self.songs.iter().position(|s| s.reference == reference) {
+                tracks.push(i);
+            } else if let Some(i) = self.albums.iter().position(|a| a.reference == reference) {
+                albums.push(i);
+            }
         } else {
-            let mut hits = vec![];
             for q in std::iter::once(query).chain(
                 p["alt_queries"]
                     .as_array()
@@ -271,52 +348,164 @@ impl Catalog {
                 if q.chars().count() > 200 {
                     return Err(bad("query is longer than 200 characters"));
                 }
-                hits = self.matches(q);
-                if !hits.is_empty() {
+                if wants("track") {
+                    tracks = matches(q, self.songs.iter().map(|s| &s.search));
+                }
+                if wants("album") {
+                    albums = matches(q, self.albums.iter().map(|a| &a.search));
+                }
+                if !tracks.is_empty() || !albums.is_empty() {
                     query = q.trim();
                     break;
                 }
             }
-            hits
-        };
+        }
+        // A track may only match because its album name is in its search key.
+        let track = tracks.first().map(|&i| self.songs[i].item());
+        let album = albums.first().map(|&i| self.album_item(i));
+        let prefer_album = album
+            .as_ref()
+            .is_some_and(|a| crate::music::item_matches(a, query))
+            && !track
+                .as_ref()
+                .is_some_and(|t| crate::music::item_matches(t, query));
+        let hit = if prefer_album { album } else { track.or(album) };
         if method == "search" {
-            let number = |name, default| {
-                p.get(name).map_or(Ok(default), |v| {
-                    v.as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .ok_or_else(|| bad("invalid pagination"))
-                })
-            };
-            let limit = number("limit", 5)?;
-            let offset = number("offset", 0)?;
-            if !(1..=50).contains(&limit) {
-                return Err(bad("limit must be 1..50"));
+            let (offset, limit) = pagination(p, 5, 50)?;
+            let mut result = json!({"query":query,"top_hit":hit});
+            if wants("track") {
+                result["tracks"] = page(&tracks, offset, limit, |i| self.songs[i].item());
             }
-            let items: Vec<_> = hits
-                .iter()
-                .skip(offset)
-                .take(limit)
-                .map(|s| s.item())
-                .collect();
-            let next = offset + items.len();
-            return Ok(Answer::Data(
-                json!({"query":query,"top_hit":hits.first().map(|s| s.item()),
-                "tracks":{"items":items, "total":hits.len(), "offset":offset,
-                    "next_offset":(next < hits.len()).then_some(next)}}),
+            if wants("album") {
+                result["albums"] = page(&albums, offset, limit, |i| self.album_item(i));
+            }
+            return Ok(Answer::Data(result));
+        }
+        let context = hit.ok_or_else(|| error("not_found", "music not found on Auvren"))?;
+        if method == "get" {
+            return Ok(Answer::Data(context));
+        }
+        if p["shuffle"] == true
+            || p["repeat"].as_str().is_some_and(|s| s != "off")
+            || p["then"].as_str().is_some_and(|s| s != "stop")
+            || p["start"]["position_ms"].as_u64().unwrap_or(0) != 0
+        {
+            return Err(error(
+                "not_supported",
+                "Auvren plays tracks in order from the beginning",
             ));
         }
-        let song = hits
-            .first()
-            .ok_or_else(|| error("not_found", "track not found on Auvren"))?;
-        let item = song.item();
-        if method == "get" {
-            return Ok(Answer::Data(item));
-        }
-        let alternatives: Vec<_> = hits.iter().skip(1).take(3).map(|s| s.item()).collect();
-        Ok(Answer::Play(
-            song.file.clone(),
-            json!({"context":item, "now":item, "length":1,
-            "shuffle":false,"repeat":"off","then":"stop","alternatives":alternatives,"skipped":0}),
-        ))
+        let (order, alternatives): (&[usize], Vec<Value>) = if context["kind"] == "album" {
+            (
+                &self.albums[albums[0]].tracks,
+                albums
+                    .iter()
+                    .skip(1)
+                    .take(3)
+                    .map(|&i| self.album_item(i))
+                    .collect(),
+            )
+        } else {
+            (
+                &tracks[..1],
+                tracks
+                    .iter()
+                    .skip(1)
+                    .take(3)
+                    .map(|&i| self.songs[i].item())
+                    .collect(),
+            )
+        };
+        let start = &p["start"];
+        let index = if start.is_null() {
+            0
+        } else if let Some(reference) = start["ref"].as_str() {
+            order
+                .iter()
+                .position(|&i| self.songs[i].reference == reference)
+                .ok_or_else(|| error("not_found", "track not in album"))?
+        } else {
+            start["index"]
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&i| i < order.len())
+                .ok_or_else(|| bad("invalid start index"))?
+        };
+        let tracks = order
+            .iter()
+            .map(|&i| (self.songs[i].file.clone(), self.songs[i].item()))
+            .collect();
+        let queue = Queue {
+            context,
+            tracks,
+            index,
+        };
+        let result = json!({"context":queue.context,"now":queue.tracks[index].1,"length":order.len(),
+            "shuffle":false,"repeat":"off","then":"stop","alternatives":alternatives,"skipped":0});
+        Ok(Answer::Play(queue, result))
     }
+}
+
+fn pagination(p: &Value, default: usize, max: usize) -> Result<(usize, usize), Value> {
+    let number = |name, default| {
+        p.get(name).map_or(Ok(default), |v| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| error("bad_params", "invalid pagination"))
+        })
+    };
+    let limit = number("limit", default)?;
+    if !(1..=max).contains(&limit) {
+        return Err(error("bad_params", format!("limit must be 1..{max}")));
+    }
+    Ok((number("offset", 0)?, limit))
+}
+
+fn page(hits: &[usize], offset: usize, limit: usize, item: impl Fn(usize) -> Value) -> Value {
+    let items: Vec<_> = hits
+        .iter()
+        .copied()
+        .skip(offset)
+        .take(limit)
+        .map(item)
+        .collect();
+    let next = offset + items.len();
+    json!({"items":items, "total":hits.len(), "offset":offset, "next_offset":(next<hits.len()).then_some(next)})
+}
+
+fn matches<'a>(query: &str, keys: impl Iterator<Item = &'a SearchKey>) -> Vec<usize> {
+    let q = normalized(query);
+    if q.is_empty() {
+        return vec![];
+    }
+    let words: Vec<_> = q.split_whitespace().collect();
+    let latin = latin_key(&q);
+    let mut hits = Vec::new();
+    for (i, s) in keys.enumerate() {
+        let literal = words.iter().all(|w| s.key.contains(w));
+        if !literal
+            && ((q.is_ascii() && s.key.is_ascii())
+                || latin.trim().is_empty()
+                || !latin.split_whitespace().all(|w| s.latin.contains(w)))
+        {
+            continue;
+        }
+        let score = (
+            literal,
+            s.title_key == q,
+            s.title_key.starts_with(&q),
+            s.title_key.contains(&q),
+            words
+                .iter()
+                .filter(|w| s.title_key.split_whitespace().any(|t| t == **w))
+                .count(),
+            words
+                .iter()
+                .filter(|w| s.key.split_whitespace().any(|t| t == **w))
+                .count(),
+        );
+        hits.push((i, score));
+    }
+    hits.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+    hits.into_iter().map(|(i, _)| i).collect()
 }
