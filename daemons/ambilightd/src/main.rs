@@ -32,6 +32,8 @@ struct Config {
     sim_mirror_dir: Option<String>,
     /// Where the last state is saved (survives restarts); `None` = not persisted.
     state_file: Option<String>,
+    /// Keep a restored light dark until maind sends its initial ambient.dnd.
+    wait_for_dnd: bool,
     fps: u32,
     initial: State,
 }
@@ -45,6 +47,7 @@ impl Default for Config {
             order: ColorOrder::Rgb,
             sim_mirror_dir: None,
             state_file: None,
+            wait_for_dnd: false,
             fps: 30,
             initial: State::default(),
         }
@@ -52,6 +55,7 @@ impl Default for Config {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetParams {
     on: Option<bool>,
     color: Option<[u8; 4]>,
@@ -60,11 +64,56 @@ struct SetParams {
     transition_ms: Option<u64>,
 }
 
+impl SetParams {
+    fn apply(&self, current: &State) -> Result<State, RpcError> {
+        if self.on.is_none()
+            && self.color.is_none()
+            && self.brightness.is_none()
+            && self.effect.is_none()
+        {
+            return Err(RpcError::bad_params(
+                "specify on, color, brightness or effect",
+            ));
+        }
+        if self.transition_ms.is_some_and(|ms| ms > 60_000) {
+            return Err(RpcError::bad_params("transition_ms must be 0..60000"));
+        }
+        let mut st = current.clone();
+        st.on = self.on.unwrap_or(true);
+        if let Some(e) = self.effect {
+            st.effect = e;
+        } else if self.color.is_some() && st.effect == Effect::Rainbow {
+            // Rainbow generates its own colors, so a requested color would be ignored.
+            st.effect = Effect::Static;
+        }
+        if let Some(c) = self.color {
+            if c == [0; 4] {
+                st.on = false;
+            } else {
+                st.color = c;
+            }
+        }
+        if let Some(b) = self.brightness {
+            if !(0.0..=1.0).contains(&b) {
+                return Err(RpcError::bad_params("brightness must be 0..1"));
+            }
+            if b == 0.0 {
+                // Power off without losing the last useful level for a button press.
+                st.on = false;
+            } else {
+                st.brightness = b;
+            }
+        }
+        Ok(st)
+    }
+}
+
 struct Daemon {
     cfg: Config,
     api: Server,
     renderer: Renderer,
     sink: Box<dyn FrameSink>,
+    hardware: bool,
     last: Option<Vec<u8>>,
     out: ls_hal::sink::Delivery<Vec<u8>>,
     saver: ls_ipc::Saver,
@@ -73,69 +122,59 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn changed(&mut self) {
-        let st = self.renderer.target().clone();
-        self.api.emit("ambient.changed", json!(st));
-        self.saver.mark(Instant::now(), Duration::ZERO);
+    fn status(&self) -> Value {
+        let mut state = json!(self.renderer.target());
+        state["dnd"] = json!(self.dark);
+        state["output"] = json!(if !self.hardware {
+            "sim"
+        } else if self.out.shown().is_none() {
+            "error"
+        } else {
+            "device"
+        });
+        state
+    }
+
+    fn change(&mut self, p: SetParams) -> RpcResult {
+        let st = p.apply(self.renderer.target())?;
+        let now = Instant::now();
+        self.renderer.set(
+            now,
+            st,
+            Duration::from_millis(p.transition_ms.unwrap_or(400)),
+        );
+        self.render(now);
+        self.saver.mark(now, Duration::ZERO);
+        let status = self.status();
+        self.api.emit("ambient.changed", status.clone());
+        Ok(status)
     }
 
     /// Writes the state file when changed; failures are retried.
     fn persist(&mut self, now: Instant) {
-        let Some(p) = self.cfg.state_file.clone() else {
+        let Some(p) = self.cfg.state_file.as_ref() else {
             return;
         };
-        let st = serde_json::to_vec(self.renderer.target()).unwrap();
+        if !self.saver.pending() {
+            return;
+        }
         self.saver.poll(now, &format!("state file {p}"), || {
-            ls_ipc::write_atomic(&p, &st)
+            ls_ipc::write_atomic(p, &serde_json::to_vec(self.renderer.target()).unwrap())
         });
     }
 
     fn handle(&mut self, method: &str, p: &Value) -> RpcResult {
-        let now = Instant::now();
         match method {
-            "ambient.get" => Ok(json!(self.renderer.target())),
-            "ambient.set" => {
-                let p: SetParams = params(p)?;
-                let mut st = self.renderer.target().clone();
-                if let Some(v) = p.on {
-                    st.on = v;
-                }
-                if let Some(c) = p.color {
-                    st.color = c;
-                    st.on = p.on.unwrap_or(true);
-                }
-                if let Some(b) = p.brightness {
-                    if !(0.0..=1.0).contains(&b) {
-                        return Err(RpcError::bad_params("brightness must be 0..1"));
-                    }
-                    st.brightness = b;
-                }
-                if let Some(e) = p.effect {
-                    st.effect = e;
-                }
-                self.renderer.set(
-                    now,
-                    st,
-                    Duration::from_millis(p.transition_ms.unwrap_or(400)),
-                );
-                self.changed();
-                Ok(json!(self.renderer.target()))
-            }
-            "ambient.toggle" => {
-                let mut st = self.renderer.target().clone();
-                st.on = !st.on;
-                self.renderer.set(now, st, Duration::from_millis(400));
-                self.changed();
-                Ok(json!(self.renderer.target()))
-            }
-            "ambient.next_effect" => {
-                let mut st = self.renderer.target().clone();
-                st.effect = st.effect.next();
-                st.on = true;
-                self.renderer.set(now, st, Duration::from_millis(400));
-                self.changed();
-                Ok(json!(self.renderer.target()))
-            }
+            "ambient.get" => Ok(self.status()),
+            "ambient.set" => self.change(params(p)?),
+            "ambient.toggle" => self.change(SetParams {
+                on: Some(!self.renderer.target().on),
+                ..Default::default()
+            }),
+            "ambient.next_effect" => self.change(SetParams {
+                effect: Some(self.renderer.target().effect.next()),
+                ..Default::default()
+            }),
             "ambient.dnd" => {
                 #[derive(Deserialize)]
                 struct P {
@@ -145,13 +184,11 @@ impl Daemon {
                 if p.on != self.dark {
                     log::info!("do not disturb {}", if p.on { "on" } else { "off" });
                     self.dark = p.on;
+                    self.api.emit("ambient.changed", self.status());
                 }
                 Ok(json!({ "dark": self.dark }))
             }
-            "ambient.frame" => Ok(json!(self
-                .last
-                .as_ref()
-                .map(|b| b.iter().map(|x| *x as u32).collect::<Vec<_>>()))),
+            "ambient.frame" => Ok(json!(self.last)),
             _ => Err(RpcError::no_method(method)),
         }
     }
@@ -201,12 +238,16 @@ fn main() {
         log::error!("ambient output enabled but format is unknown; staying on the simulator");
         hw = false;
     }
-    let fb = sink::find_fb(sink::FB_NAME_AMBIENT).unwrap_or_else(|| PathBuf::from("/dev/fb0"));
+    let fb = sink::find_fb(sink::FB_NAME_AMBIENT);
+    if hw && fb.is_none() {
+        log::error!("no ambilight framebuffer found; staying on the simulator");
+        hw = false;
+    }
     let mirror = cfg
         .sim_mirror_dir
         .as_ref()
         .map(|d| PathBuf::from(d).join("ambient.bin"));
-    let sink = sink::select(hw, &fb, 72, "ambient", mirror);
+    let sink = sink::select(hw, &fb.unwrap_or_default(), 72, "ambient", mirror);
 
     let initial = cfg
         .state_file
@@ -228,16 +269,18 @@ fn main() {
     let mut d = Daemon {
         renderer: Renderer::new(now, initial),
         sink,
+        hardware: hw,
         last: None,
         out: Default::default(),
         saver: Default::default(),
-        dark: false,
+        dark: hw && cfg.wait_for_dnd,
         api,
         cfg,
     };
+    d.render(now);
     log::info!("ambilightd ready on {}", d.api.path().display());
     loop {
-        let timeout = if d.renderer.animating(Instant::now()) {
+        let timeout = if !d.dark && d.renderer.animating(Instant::now()) {
             frame_period
         } else {
             Duration::from_millis(500)
@@ -252,5 +295,73 @@ fn main() {
         }
         d.render(Instant::now());
         d.persist(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(st: &State, changes: Value) -> Result<State, RpcError> {
+        params::<SetParams>(&changes)?.apply(st)
+    }
+
+    #[test]
+    fn deployed_first_press_matches_orion_and_zero_preserves_the_next_press() {
+        let cfg: Config =
+            serde_json::from_str(include_str!("../../../deploy/config/ambilightd.json")).unwrap();
+        assert_eq!(cfg.mode, HwMode::Device);
+        assert!(cfg.outputs.ambient && cfg.wait_for_dnd && !cfg.initial.on);
+        let on = update(&cfg.initial, json!({"on": true})).unwrap();
+        let frame = effects::render_state(&on, 0.0)
+            .encode(cfg.format, cfg.order)
+            .unwrap();
+        assert_eq!(frame, [255, 1, 1, 0, 89, 0].repeat(12));
+        let dimmed = update(&on, json!({"brightness": 0.3, "effect":"breathe"})).unwrap();
+        for change in [
+            json!({"on":false}),
+            json!({"brightness":0}),
+            json!({"color":[0,0,0,0]}),
+        ] {
+            let off = update(&dimmed, change).unwrap();
+            assert!(!off.on);
+            assert_eq!(update(&off, json!({"on":true})).unwrap(), dimmed);
+        }
+        assert_eq!(Config::default().mode, HwMode::Sim);
+        assert!(!Config::default().outputs.ambient);
+    }
+
+    #[test]
+    fn color_overrides_rainbow_and_explicit_off_wins() {
+        let rainbow = update(&State::default(), json!({"effect":"rainbow"})).unwrap();
+        assert!(rainbow.on);
+        let red = update(&rainbow, json!({"color":[255,0,0,0]})).unwrap();
+        assert_eq!(red.effect, Effect::Static);
+        assert_eq!(red.color, [255, 0, 0, 0]);
+        let off = update(
+            &red,
+            json!({"on":false, "brightness":0.5, "effect":"candle"}),
+        )
+        .unwrap();
+        assert!(!off.on);
+        assert_eq!(off.effect, Effect::Candle);
+        assert_eq!(off.brightness, 0.5);
+    }
+
+    #[test]
+    fn invalid_commands_are_rejected() {
+        for p in [
+            json!({}),
+            json!({"on":true,"brightness":1.1}),
+            json!({"effect":"unknown"}),
+            json!({"color":[0,0,999,0]}),
+            json!({"on":true,"dnd":false}),
+            json!({"on":true, "transition_ms":u64::MAX}),
+        ] {
+            assert_eq!(
+                update(&State::default(), p).unwrap_err().code,
+                RpcError::BAD_PARAMS
+            );
+        }
     }
 }

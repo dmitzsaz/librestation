@@ -2,8 +2,7 @@
 //!
 //! Geometry is read from sysfs on the device (`/sys/class/graphics/fbN/{virtual_size,stride}`):
 //! fb0 `ambilight` 12×1 48 bpp (72 B), fb1 `YNDX LED screen` 21×12 24 bpp stride 63 (756 B),
-//! fb2 `ring` 36×1 24 bpp (108 B). Byte order and the meaning of the 48-bpp pixels are
-//! **unverified** on Orion, hence the configurable encoders.
+//! fb2 `ring` 36×1 24 bpp (108 B).
 
 use serde::{Deserialize, Serialize};
 
@@ -125,9 +124,8 @@ impl RingFrame {
     }
 }
 
-/// Rear ambilight: 12 zones. sysfs exposes RGBW LEDs `ambilight{0..11}{a,b}`, but the
-/// framebuffer has 6 bytes per zone, so the mapping is one of the [`AmbientFormat`] guesses
-/// until verified on the device.
+/// Rear ambilight: 12 zones. The Orion framebuffer drives the paired RGB LEDs.
+/// The separate white LEDs have no ledfb trigger.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AmbientFrame {
     pub px: [Rgbw; AMBIENT_ZONES],
@@ -147,6 +145,8 @@ impl Default for AmbientFrame {
 pub enum AmbientFormat {
     #[default]
     Unknown,
+    /// Orion ledfb-rgb48: 9 significant bits per little-endian word, gamma 2.
+    Rgb9le,
     /// R, G, B as 16-bit little-endian each.
     Rgb16le,
     /// Two sub-LEDs (a, b) per zone, 8-bit R, G, B each, both driven the same.
@@ -160,7 +160,7 @@ impl AmbientFrame {
         }
     }
 
-    /// White is folded into RGB because neither guessed layout has a W channel.
+    /// None of the framebuffer layouts has a separate W channel.
     fn rgb_of(c: Rgbw) -> [u16; 3] {
         let [r, g, b, w] = c.map(u16::from);
         [(r + w).min(255), (g + w).min(255), (b + w).min(255)]
@@ -173,6 +173,18 @@ impl AmbientFrame {
             let [c0, c1, c2] = order.put([r as u8, g as u8, b as u8]);
             match fmt {
                 AmbientFormat::Unknown => return None,
+                AmbientFormat::Rgb9le => {
+                    // fbset: rgba 9/32,9/16,9/0,0/0 (order BGR). Quasar truncates
+                    // 511 * (c/255)^2 directly to a word, without an 8-bit intermediate.
+                    let peak = c0.max(c1).max(c2);
+                    for c in [c0, c1, c2] {
+                        // Keep the dominant channel visible at 1–4% brightness.
+                        let floor = u16::from(c == peak && c != 0);
+                        let c = u32::from(c);
+                        let v = (511 * c * c / (255 * 255)) as u16;
+                        out.extend_from_slice(&v.max(floor).to_le_bytes());
+                    }
+                }
                 AmbientFormat::Rgb16le => {
                     for c in [c0, c1, c2] {
                         out.extend_from_slice(&(u16::from(c) * 257).to_le_bytes());
@@ -207,6 +219,29 @@ mod tests {
             72
         );
         assert!(a.encode(AmbientFormat::Unknown, ColorOrder::Rgb).is_none());
+    }
+
+    #[test]
+    fn orion_ambilight_words_match_stock_violet() {
+        let mut frame = AmbientFrame::fill([0x6b, 0x0f, 0xff, 0]);
+        frame.px[11] = [255, 0, 0, 128];
+        let bytes = frame
+            .encode(AmbientFormat::Rgb9le, ColorOrder::Bgr)
+            .unwrap();
+        assert_eq!(bytes.len(), 72);
+        assert_eq!(&bytes[..66], [0xff, 1, 1, 0, 89, 0].repeat(11));
+        assert_eq!(&bytes[66..], &[128, 0, 128, 0, 0xff, 1]);
+    }
+
+    #[test]
+    fn orion_night_light_and_black_are_distinct() {
+        let mut frame = AmbientFrame::default();
+        frame.px[0] = [1, 0, 3, 0];
+        let bytes = frame
+            .encode(AmbientFormat::Rgb9le, ColorOrder::Bgr)
+            .unwrap();
+        assert_eq!(bytes[0], 1);
+        assert!(bytes[1..].iter().all(|&b| b == 0));
     }
 
     #[test]

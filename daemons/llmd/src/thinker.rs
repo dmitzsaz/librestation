@@ -1,7 +1,7 @@
 //! The thinking side of the assistant: when GPT-Live delegates a request, a Codex model on the
 //! same ChatGPT subscription (the Responses API behind the Codex CLI) answers it with tools —
 //! web/page, X, Genius, Sefaria and HTTP tools, plus the station itself
-//! (timers, volume, music, do-not-disturb). What it writes is
+//! (timers, volume, music, rear light, do-not-disturb). What it writes is
 //! handed back to the voice and spoken.
 
 use crate::auth::TokenSource;
@@ -18,7 +18,7 @@ const MAX_TOOL_ROUNDS: usize = 6;
 /// Characters of answer handed back to be spoken.
 const SPOKEN_MAX: usize = 1200;
 
-/// Calls into the station's daemons: `(service, method, params)`, service `maind` or `mediad`.
+/// Calls into the station's daemons by service, method and JSON parameters.
 pub type DeviceCall = Arc<dyn Fn(&str, &str, Value) -> Result<Value, String> + Send + Sync>;
 
 pub struct Thinker {
@@ -221,6 +221,40 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
             &["on"],
         ),
         f(
+            "ambient_get",
+            "Read the speaker's rear light strip settings, do-not-disturb (dnd) and output status. Use before relative changes.",
+            json!({}),
+            &[],
+        ),
+        f(
+            "ambient_set",
+            "Control the speaker's own rear light strip. Specify at least one setting. Use on alone to restore or switch off. \
+             Setting color, brightness or effect powers it on unless on is false. Use static for a solid color. \
+             Rainbow generates its own colors. Other effects use the chosen color.",
+            json!({
+                "on": { "type": "boolean" },
+                "color": { "type": "array", "minItems": 4, "maxItems": 4,
+                           "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+                           "description": "[red, green, blue, white]. Normally set white to 0. Stock violet is [107,15,255,0]." },
+                "brightness": { "type": "number", "minimum": 0, "maximum": 1, "description": "Fraction, e.g. 0.4 for 40%. Zero switches off." },
+                "effect": { "type": "string", "enum": ["static", "breathe", "rainbow", "candle"] },
+                "transition_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "description": "Fade duration, default 400 ms." }
+            }),
+            &[],
+        ),
+        f(
+            "ambient_toggle",
+            "Invert the speaker's rear light power like a short button press. For explicit on or off use ambient_set.",
+            json!({}),
+            &[],
+        ),
+        f(
+            "ambient_next_effect",
+            "Turn on the rear strip and cycle to the next effect: static, breathe, rainbow, candle.",
+            json!({}),
+            &[],
+        ),
+        f(
             "dnd_set",
             "Turn do-not-disturb (all lights off) on or off.",
             json!({ "on": { "type": "boolean" } }),
@@ -251,7 +285,8 @@ impl Thinker {
              (as it understood it) and the recent conversation; what you write is spoken to the user as the assistant's own words.\n\
              - Answer in the language the user speaks (usually Russian), in one to three short conversational sentences.\n\
              - Plain speech only: no markdown, lists, URLs or citations. Say numbers, times and dates the way people say them.\n\
-             - Use the tools to act on the speaker (timers, volume, music, do-not-disturb) and confirm briefly what you did.\n\
+             - Use the tools to act on the speaker (timers, volume, music, rear light, do-not-disturb) and confirm briefly what you did.\n\
+             - Use ambient_* for the speaker's own rear strip (подсветка, задняя полоска, амбилайт). If dnd is true, the strip stays dark until do-not-disturb ends. Explain this and leave DND alone unless explicitly asked. If output is sim or error, report the hardware is unavailable.\n\
              - Music: play with music_play (query or a ref from music_search/music_list); say what started using its display \
              string, in one short phrase. Continue with similar music (then: radio) only when the user asked for it. On an \
              error say plainly what happened (nothing found, TIDAL not signed in, no network).\n\
@@ -387,6 +422,14 @@ impl Thinker {
                             .find(|p| p["id"] == v["active"])).map(|p| p["state"].clone()) })
                 .to_string()
             }),
+            "ambient_get" => d(ls_ipc::services::AMBILIGHTD, "ambient.get", Value::Null),
+            "ambient_set" => d(ls_ipc::services::AMBILIGHTD, "ambient.set", a.clone()),
+            "ambient_toggle" => d(ls_ipc::services::AMBILIGHTD, "ambient.toggle", Value::Null),
+            "ambient_next_effect" => d(
+                ls_ipc::services::AMBILIGHTD,
+                "ambient.next_effect",
+                Value::Null,
+            ),
             "dnd_set" => d("maind", "dnd.set", json!({ "on": a["on"] })),
             other => self.research.call(other, a, &self.search, &self.x),
         }
@@ -541,5 +584,44 @@ impl Thinker {
             }
             return Err("the model's reply ended early".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_delegations_can_only_use_public_rear_light_controls() {
+        let agent = crate::net::agent(None, Duration::from_secs(1)).unwrap();
+        let thinker = Thinker {
+            agent: agent.clone(),
+            tokens: Arc::new(TokenSource::new(Default::default(), agent.clone(), false)),
+            search: Arc::new(Search::new(agent.clone())),
+            x: Arc::new(XSearch::new(agent.clone(), Default::default())),
+            research: crate::tools::Tools::new(agent, &crate::Config::default()).unwrap(),
+            device: Arc::new(|svc, method, p| {
+                assert_eq!(svc, "ambilightd");
+                Ok(json!({"method":method, "params":p}))
+            }),
+            model: String::new(),
+            effort: String::new(),
+        };
+        let definitions = tools(false, false);
+        let set = json!({"on":true, "brightness":0.4, "color":[0,0,255,0], "effect":"breathe", "transition_ms":800});
+        for (name, method, params) in [
+            ("ambient_get", "ambient.get", Value::Null),
+            ("ambient_set", "ambient.set", set),
+            ("ambient_toggle", "ambient.toggle", Value::Null),
+            ("ambient_next_effect", "ambient.next_effect", Value::Null),
+        ] {
+            assert!(definitions.iter().any(|d| d["name"] == name));
+            let out = thinker.tool(name, &params).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&out).unwrap(),
+                json!({"method":method,"params":params})
+            );
+        }
+        assert!(thinker.tool("ambient_dnd", &json!({"on":false})).is_err());
     }
 }

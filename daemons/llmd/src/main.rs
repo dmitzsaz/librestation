@@ -863,12 +863,17 @@ fn persona(cfg: &Config) -> String {
     s
 }
 
+const AMBIENT_RULE: &str = "- You can control this speaker's own rear light strip (задняя полоска, подсветка колонки, амбилайт). \
+    Delegate requests to check it, switch it on or off, change color or brightness, fade or cycle effects (static, breathing, rainbow, candle). \
+    Include the requested settings and wait for the result before confirming. This is separate from room lights and do-not-disturb.\n";
+
 fn instructions(cfg: &Config) -> String {
     format!(
         "You are the voice assistant of a smart speaker at someone's home. Speak {lang} unless the user speaks another language; then use theirs.\n\
          {persona}\
          - This is a spoken conversation: short, warm, natural replies, one or two sentences. No lists, no markdown.\n\
          {end_session}\
+         {AMBIENT_RULE}\
          - For other speaker actions and current events, delegate: \
          delegation is how you ask your client, which can act and look things up. Say a very short \"one moment\" (in the user's language) and delegate, then say the result as your own words.\n\
          - Never mention delegation, the client, channels or context messages.",
@@ -889,6 +894,7 @@ fn developer_brief(place: &str) -> String {
     format!(
         "SPEAKER BRIEF:\n{place}\n\
          {end_session}\
+         {AMBIENT_RULE}\
          - Timers, alarms and reminders: you do NOT set them yourself: delegate.\n\
          - Volume, music (play, pause, next, what is playing), do-not-disturb, lights: you do NOT do them yourself: delegate.\n\
          - Weather, news, prices, schedules, anything that changes over time or that you are not sure of: you do NOT answer from memory: delegate.\n\
@@ -952,6 +958,15 @@ fn handle_signals() {
     if let Err(e) = spawned {
         log::error!("signal thread: {e}");
     }
+}
+
+/// Rear light commands need no event subscription. Reconnect for each request.
+fn ambient_call(method: &str, params: Value) -> Result<Value, String> {
+    let client = ls_ipc::Client::connect(socket_path(services::AMBILIGHTD), |_| {}, || {})
+        .map_err(|e| format!("rear light unavailable: {e}"))?;
+    client
+        .call(method, params, Duration::from_secs(2))
+        .map_err(|e| e.to_string())
 }
 
 fn main() {
@@ -1202,7 +1217,12 @@ fn main() {
                         if let (Some(t), "mediad") = (&direct, svc) {
                             return t.call(method, p);
                         }
-                        let link = if svc == "mediad" { &md } else { &m };
+                        let link = match svc {
+                            services::MAIND => &m,
+                            services::MEDIAD => &md,
+                            services::AMBILIGHTD => return ambient_call(method, p),
+                            _ => return Err(format!("unknown service {svc}")),
+                        };
                         // music.* and transport (seek/shuffle/repeat on an app's queue) wait for
                         // the provider; mediad answers within 20 s.
                         if method.starts_with("music.") || method == "media.command" {

@@ -1,0 +1,9 @@
+{
+  "mode": "device",
+  "outputs": { "ambient": true },
+  "format": "rgb9le",
+  "order": "bgr",
+  "wait_for_dnd": true,
+  "initial": { "on": false, "color": [107, 15, 255, 0], "brightness": 1.0, "effect": "static" },
+  "state_file": "/data/librestation/var/ambilight.json"
+}
