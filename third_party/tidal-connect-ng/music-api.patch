@@ -68,7 +68,7 @@ index c6b4b62..5f79ca3 100644
      loop_->start();
      manager_->start(core::service::speaker);
 diff --git a/src/core/MessageIds.hpp b/src/core/MessageIds.hpp
-index 3b90ba3..969c571 100644
+index 3b90ba3..793f257 100644
 --- a/src/core/MessageIds.hpp
 +++ b/src/core/MessageIds.hpp
 @@ -14,6 +14,7 @@ inline constexpr const char* queue = "queue";
@@ -88,7 +88,7 @@ index 3b90ba3..969c571 100644
  // queue
  inline constexpr std::uint32_t QueueLoadMedia = 0x40101;
  inline constexpr std::uint32_t QueueLoadLocalQueue = 0x40102;
-@@ -43,6 +46,17 @@ inline constexpr std::uint32_t QueuePurge = 0x40201;
+@@ -43,6 +46,19 @@ inline constexpr std::uint32_t QueuePurge = 0x40201;
  inline constexpr std::uint32_t QueueNotifyMediaEnded = 0x40202;
  inline constexpr std::uint32_t QueueRequestNextMedia = 0x40203;
  inline constexpr std::uint32_t QueueNotifyTokenExpired = 0x40204;
@@ -103,20 +103,23 @@ index 3b90ba3..969c571 100644
 +inline constexpr std::uint32_t QueueNotifyUserStop = 0x4020c;      // playback → queue: the controller's stop
 +inline constexpr std::uint32_t QueueReplaceNextResult = 0x4020d;   // playback → queue
 +inline constexpr std::uint32_t QueueMusicReplay = 0x4020e;         // playback → queue: seek/restart after the end
++inline constexpr std::uint32_t QueuePublished = 0x4020f;           // music → queue: Connect IDs for a local list
++inline constexpr std::uint32_t QueueRefreshed = 0x40210;           // music → queue: edited Connect list
  inline constexpr std::uint32_t QueueNotifyLoaded = 0x40401;
  inline constexpr std::uint32_t QueueNotifyLoadError = 0x40402;
  inline constexpr std::uint32_t QueueNotifyQueueItemsChanged = 0x40403;
-@@ -56,6 +70,9 @@ inline constexpr std::uint32_t PlaybackSetServerInfo = 0x80202;
+@@ -56,6 +72,10 @@ inline constexpr std::uint32_t PlaybackSetServerInfo = 0x80202;
  inline constexpr std::uint32_t PlaybackSetMedia = 0x80203;
  inline constexpr std::uint32_t PlaybackSetNextMedia = 0x80204;
  inline constexpr std::uint32_t PlaybackInterruptSpeaker = 0x80205;
 +inline constexpr std::uint32_t PlaybackMusicSeek = 0x80206;  // TCNG: music → playback
 +inline constexpr std::uint32_t PlaybackReplaceNextMedia = 0x80207;  // TCNG: queue → playback
 +inline constexpr std::uint32_t PlaybackCompleteWith = 0x80208;      // TCNG: queue → playback: ended on this track
++inline constexpr std::uint32_t PlaybackLocalIds = 0x80209;         // queue → playback: Connect item IDs
  inline constexpr std::uint32_t PlaybackNotifyPrepared = 0x80401;
  inline constexpr std::uint32_t PlaybackNotifyPreparedNext = 0x80402;
  inline constexpr std::uint32_t PlaybackNotifyMpCompleted = 0x80403;
-@@ -72,6 +89,12 @@ inline constexpr std::uint32_t MdnsSetConfig = 0x200201;
+@@ -72,6 +92,14 @@ inline constexpr std::uint32_t MdnsSetConfig = 0x200201;
  inline constexpr std::uint32_t MdnsStartServer = 0x200202;
  inline constexpr std::uint32_t MdnsStopServer = 0x200203;
  inline constexpr std::uint32_t MdnsChangeFriendlyName = 0x200204;
@@ -125,16 +128,18 @@ index 3b90ba3..969c571 100644
 +inline constexpr std::uint32_t MusicLocalSessionResult = 0x400201; // session → music
 +inline constexpr std::uint32_t MusicLocalQueueState = 0x400202;    // queue → music
 +inline constexpr std::uint32_t MusicRadioRequest = 0x400203;       // queue → music
++inline constexpr std::uint32_t MusicPublishQueue = 0x400204;       // queue → music
++inline constexpr std::uint32_t MusicRefreshQueue = 0x400205;       // queue → music
 +inline constexpr std::uint32_t MusicWorkerReply = 0x400401;        // self-posted
  // broadcast
  inline constexpr std::uint32_t SendPacket = 0x80000201;
  inline constexpr std::uint32_t NotifySessionState = 0x80000202;
 diff --git a/src/core/MusicService.cpp b/src/core/MusicService.cpp
 new file mode 100644
-index 0000000..0503452
+index 0000000..63b7469
 --- /dev/null
 +++ b/src/core/MusicService.cpp
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,572 @@
 +#include "core/MusicService.hpp"
 +
 +#include <algorithm>
@@ -220,6 +225,7 @@ index 0000000..0503452
 +        worker_.reset();
 +    }
 +    calls_.clear();
++    connectWorkerId_ = 0;
 +    ops_.clear();
 +    active_.reset();
 +    localActive_ = false;
@@ -233,11 +239,33 @@ index 0000000..0503452
 +    case msg::MusicLocalQueueState:
 +        localActive_ = jv::boolean(j, "active");
 +        localGeneration_ = jv::at(j, "generation");
++        if (!localActive_ && worker_ && connectWorkerId_) {
++            worker_->cancel(connectWorkerId_);
++            connectWorkerId_ = 0;
++        }
 +        // The queue installed, appended or refused the request in progress: the next may go.
 +        if (active_ && active_->phase == Phase::Installing && jv::integer(j, "requestId") != 0 &&
 +            jv::integer(j, "requestId") == active_->op.requestId)
 +            finishActive();
 +        break;
++    case msg::MusicPublishQueue:
++    case msg::MusicRefreshQueue: {
++        const bool refresh = id == msg::MusicRefreshQueue;
++        const auto revision = jv::at(j, "revision");
++        auto done = [this, revision, refresh](const Json& reply) {
++            sendMessage(service::queue, refresh ? msg::QueueRefreshed : msg::QueuePublished,
++                        {{"revision", revision}, {"reply", reply}});
++        };
++        if (worker_) {
++            if (connectWorkerId_)
++                worker_->cancel(connectWorkerId_);
++            connectWorkerId_ = worker_->call(refresh ? "refreshQueue" : "publishQueue", j,
++                                             std::chrono::seconds(30), done);
++        } else {
++            done(media::PythonTidalWorker::errorReply("not_supported", "python-tidal is off", false));
++        }
++        break;
++    }
 +    case msg::MusicRadioRequest: procRadioRequest(j); break;
 +    case msg::NotifySessionState: procSessionState(j); break;
 +    default: log::get()->warn("music: unhandled message 0x{:08x}", id); break;
@@ -686,10 +714,10 @@ index 0000000..0503452
 +}  // namespace tcng::core
 diff --git a/src/core/MusicService.hpp b/src/core/MusicService.hpp
 new file mode 100644
-index 0000000..331f193
+index 0000000..eaab5cd
 --- /dev/null
 +++ b/src/core/MusicService.hpp
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,109 @@
 +#pragma once
 +// TCNG: the "music" service. Answers the speaker controller's music commands (search, lists,
 +// favorites, playContent, enqueue, queue, transport; see docs in the librestation repo,
@@ -786,6 +814,7 @@ index 0000000..331f193
 +    std::optional<Active> active_;  // the one in progress
 +    std::uint64_t opGeneration_ = 0;
 +
++    std::uint64_t connectWorkerId_ = 0;  // best-effort, independent of play/enqueue replies
 +    std::uint64_t radioToken_ = 0;     // the radio call in flight (one at a time)
 +    std::uint64_t radioWorkerId_ = 0;
 +    Json radioGeneration_;             // the local queue it is for
@@ -860,7 +889,7 @@ index 0000000..50f9734
 +
 +}  // namespace tcng::core
 diff --git a/src/core/PlaybackController.cpp b/src/core/PlaybackController.cpp
-index 6b0b232..004a26e 100644
+index 6b0b232..f29af1f 100644
 --- a/src/core/PlaybackController.cpp
 +++ b/src/core/PlaybackController.cpp
 @@ -37,6 +37,34 @@ int convertTrackStatus(int status) {
@@ -908,7 +937,19 @@ index 6b0b232..004a26e 100644
      case msg::PlaybackReset: procReset(); break;
      case msg::PlaybackSetServerInfo: procSetServerInfo(j); break;
      case msg::PlaybackSetMedia: procSetMedia(j); break;
-@@ -203,6 +234,7 @@ void PlaybackController::onPrepareError(std::uint32_t seq, Engine::RecoveryActio
+@@ -136,6 +167,11 @@ void PlaybackController::handleMessage(std::uint32_t id, const Json& j) {
+     case msg::PlaybackNotifyMpCompleted: procNotifyMpCompleted(j); break;
+     case msg::PlaybackNotifyMpRequestNextMedia: procNotifyMpRequestNextMedia(j); break;
+     case msg::NotifySessionState: procNotifySessionState(j); break;
++    case msg::PlaybackLocalIds:
++        localItemIds_ = j;
++        if (currentMedia_.contains("item") && j.contains(jv::string(currentMedia_, "itemId")))
++            appNotifyMediaChanged(currentMedia_, true);
++        break;
+     case msg::RequestStatusNotification: procRequestStatusNotification(); break;
+     default: log::get()->warn("playback: unhandled message 0x{:08x}", id); break;
+     }
+@@ -203,6 +239,7 @@ void PlaybackController::onPrepareError(std::uint32_t seq, Engine::RecoveryActio
          postMessage(msg::PlaybackStop, {{"mediaSeqNo", seq}, {"isNextMedia", false}});
          appNotifyContentServerError(response);
          queueSend(msg::QueueNotifyTokenExpired, {{"isNextMedia", false}});
@@ -916,7 +957,7 @@ index 6b0b232..004a26e 100644
      } else if (action == Engine::RecoveryAction::SkipTrack) {
          queueSend(msg::QueueNext, {{"mediaSeqNo", seq}});
      }
-@@ -222,6 +254,10 @@ void PlaybackController::onPlaybackError(std::uint32_t seq, const media::Playbac
+@@ -222,6 +259,10 @@ void PlaybackController::onPlaybackError(std::uint32_t seq, const media::Playbac
      }
      postMessage(msg::PlaybackStop, {{"mediaSeqNo", seq}, {"isNextMedia", false}});
      appNotifyPlaybackError(error);
@@ -927,7 +968,7 @@ index 6b0b232..004a26e 100644
  }
  
  // --- Commands ------------------------------------------------------------------------
-@@ -232,6 +268,13 @@ void PlaybackController::procPlay(const Json& j) {
+@@ -232,6 +273,13 @@ void PlaybackController::procPlay(const Json& j) {
          appNotifyRequestResult(j, kResultIllegalState);
          return;
      }
@@ -941,7 +982,7 @@ index 6b0b232..004a26e 100644
      if (playState_ != PlayState::Play) {
          updatePlayState(PlayState::Play);
          if (state_ == State::Started)
-@@ -259,6 +302,8 @@ void PlaybackController::procPause(const Json& j) {
+@@ -259,6 +307,8 @@ void PlaybackController::procPause(const Json& j) {
  }
  
  void PlaybackController::procStop(const Json& j) {
@@ -950,7 +991,7 @@ index 6b0b232..004a26e 100644
      const State s = state_;
      if (s == State::NoEngine || s == State::Idle) {
          log::get()->warn("Illegal state: {}", stateName(s));
-@@ -278,24 +323,121 @@ void PlaybackController::procStop(const Json& j) {
+@@ -278,24 +328,121 @@ void PlaybackController::procStop(const Json& j) {
  
  void PlaybackController::procSeek(const Json& j) {
      const auto position = static_cast<std::uint64_t>(std::max(0.0, jv::number(jv::at(j, "packet"), "position")));
@@ -1077,7 +1118,15 @@ index 6b0b232..004a26e 100644
  }
  
  void PlaybackController::resetMedia() {
-@@ -349,14 +491,21 @@ void PlaybackController::prepare(const Json& mediaInfo, bool next) {
+@@ -308,6 +455,7 @@ void PlaybackController::resetMedia() {
+ }
+
+ void PlaybackController::procReset() {
++    localItemIds_.clear();
+     if (state_ == State::NoEngine || state_ == State::Idle) {
+         log::get()->warn("Illegal state: {}", stateName(state_));
+         return;
+@@ -349,14 +497,21 @@ void PlaybackController::prepare(const Json& mediaInfo, bool next) {
  void PlaybackController::procSetMedia(const Json& j) {
      if (state_ == State::NoEngine) {
          log::get()->error("[ASSERT] procSetMedia: state NO_ENGINE");
@@ -1099,7 +1148,7 @@ index 6b0b232..004a26e 100644
          return;
      }
      currentMedia_ = mediaInfo;
-@@ -365,6 +514,8 @@ void PlaybackController::procSetMedia(const Json& j) {
+@@ -365,6 +520,8 @@ void PlaybackController::procSetMedia(const Json& j) {
      progress_ = pendingSeek_;
      duration_ = static_cast<std::uint64_t>(std::max(0, jv::integer(jv::at(mediaInfo, "metadata"), "duration")));
      appNotifyMediaChanged(currentMedia_);
@@ -1108,8 +1157,35 @@ index 6b0b232..004a26e 100644
      updateState(State::Preparing);
      if (playState_ == PlayState::None)
          updatePlayState(PlayState::Pause);
+@@ -506,13 +663,23 @@ void PlaybackController::appNotifyPlayerStatusChanged() {
+                              {"duration", idle ? 0 : duration_.load()}}}});
+ }
+
+-void PlaybackController::appNotifyMediaChanged(const Json& mediaInfo) {
++void PlaybackController::appNotifyMediaChanged(const Json& mediaInfo, bool appOnly) {
+     if (mediaInfo.is_null()) {
+         log::get()->debug("notifyMediaChanged not sent: no media info");
+         return;
+     }
+-    sendMessage(kAppAndSpeaker, msg::SendPacket,
+-                {{"packet", {{"command", "notifyMediaChanged"}, {"mediaInfo", mediaInfo}}}});
++    Json packet{{"command", "notifyMediaChanged"}, {"mediaInfo", mediaInfo}};
++    if (!appOnly)
++        sendMessage(service::speaker, msg::SendPacket, {{"packet", packet}});
++    // Keep indexes for gapless replacement and the controller. Even a track prepared
++    // before publication must be announced to the app with its current Connect ID.
++    if (mediaInfo.contains("item")) {
++        packet["mediaInfo"].erase("item");
++        auto it = localItemIds_.find(jv::string(mediaInfo, "itemId"));
++        if (it != localItemIds_.end())
++            packet["mediaInfo"]["itemId"] = *it;
++    }
++    sendMessage(service::clientcomm, msg::SendPacket, {{"packet", packet}});
+ }
+
+ void PlaybackController::appNotifyPlaybackError(const media::PlaybackError& error) {
 diff --git a/src/core/PlaybackController.hpp b/src/core/PlaybackController.hpp
-index 2c9e5a7..2f5a371 100644
+index 2c9e5a7..7fbc255 100644
 --- a/src/core/PlaybackController.hpp
 +++ b/src/core/PlaybackController.hpp
 @@ -57,6 +57,10 @@ private:
@@ -1123,6 +1199,23 @@ index 2c9e5a7..2f5a371 100644
      void procReset();
      void procSetServerInfo(const Json& j);
      void procSetMedia(const Json& j);
+@@ -78,7 +82,7 @@ private:
+
+     // Outbound
+     void appNotifyPlayerStatusChanged();
+-    void appNotifyMediaChanged(const Json& mediaInfo);
++    void appNotifyMediaChanged(const Json& mediaInfo, bool appOnly = false);
+     void appNotifyPlaybackError(const media::PlaybackError& error);
+     void appNotifyContentServerError(const util::HttpResponse& response);
+     void appNotifyRequestResult(const Json& req, int code);
+@@ -99,6 +103,7 @@ private:
+     std::mutex notifyMutex_;  // serialises appNotifyPlayerStatusChanged
+
+     // Playback thread only.
++    Json localItemIds_;  // local index → Connect item ID, used only on the app wire
+     Json currentMedia_;
+     Json nextMedia_;
+     std::uint64_t pendingSeek_ = 0;
 diff --git a/src/core/SessionManager.cpp b/src/core/SessionManager.cpp
 index f98439d..ad88712 100644
 --- a/src/core/SessionManager.cpp
@@ -2387,7 +2480,7 @@ index ac875cf..3e80212 100644
      bool widen16_ = false;                   // Int16 delegate, Int32 stream
      std::vector<std::int16_t> scratch_;      // widen16_ only
 diff --git a/src/media/python-tidal-helper.py b/src/media/python-tidal-helper.py
-index 00f3101..9f3778c 100644
+index 00f3101..9d981ab 100644
 --- a/src/media/python-tidal-helper.py
 +++ b/src/media/python-tidal-helper.py
 @@ -18,15 +18,24 @@ It prints exactly one JSON object on stdout:
@@ -2677,7 +2770,7 @@ index 00f3101..9f3778c 100644
      emit(out)
  
  
-@@ -222,6 +400,967 @@ def login(args):
+@@ -222,6 +400,1120 @@ def login(args):
      print("session saved to %s" % path, file=sys.stderr)
  
  
@@ -3607,6 +3700,158 @@ index 00f3101..9f3778c 100644
 +    return {"items": [i for i in items if i["ref"] not in exclude and i["ref"] != args.get("ref")]}
 +
 +
++def connect_request(session, method, path, body=None, etag=None, params=None):
++    # Share tidalapi's proactive token refresh, proxy and timeouts with catalog
++    # operations. Never follow a queue endpoint supplied by a controller.
++    check_cancelled()
++    headers = {"Accept": "application/json"}
++    if etag:
++        headers["If-Match"] = etag
++    if body is not None:
++        headers["Content-Type"] = "application/json"
++    response = session.request.basic_request(
++        method, path, base_url="https://connectqueue.tidal.com/v1/", headers=headers,
++        params=params, data=json.dumps(body) if body is not None else None)
++    if not response.ok:
++        raise MusicError("provider_error", "Connect queue HTTP %d" % response.status_code,
++                         response.status_code >= 500)
++    return response.json(), response.headers.get("etag")
++
++
++def op_publish_queue(session, args):
++    """Create an independent Connect queue in play order. Only return IDs after all pages
++    have been accepted. A media ID may occur several times, each with its own item ID."""
++    tracks = args["tracks"]
++    position = args["position"]
++    if not tracks or not 0 <= position < len(tracks):
++        raise bad("invalid queue position")
++    _current.deadline = time.monotonic() + 24
++    source = (args.get("ref") or "").split(":", 2)
++    kind, source_id = ("TRACKLIST", None)
++    if len(source) == 3 and source[1] in ("album", "artist", "playlist", "mix"):
++        kind, source_id = source[1].upper(), source[2]
++
++    def send(method, path, body, etag=None):
++        return connect_request(session, method, path, body, etag)
++
++    def page(first, last):
++        return [{"media_id": tracks[i], "type": "track",
++                 "properties": {"active": "false", "original_order": str(i),
++                                "source_type": kind, "source_id": source_id or tracks[i]}}
++                for i in range(first, last)]
++
++    def item_ids(reply, first, last):
++        entries = reply.get("items") or []
++        if [x.get("media_id") for x in entries] != tracks[first:last]:
++            raise MusicError("provider_error", "unexpected Connect queue order")
++        ids = [x.get("id") for x in entries]
++        if not all(isinstance(i, str) and i for i in ids):
++            raise MusicError("provider_error", "missing Connect item ID")
++        return ids
++
++    # Start near the current track so even a start beyond track 100 is a valid POST.
++    left = max(0, position - PAGE // 2)
++    right = min(left + PAGE, len(tracks))
++    reply, etag = send("POST", "queues", {"items": page(left, right),
++                       "properties": {"position": position - left},
++                       "repeat_mode": args["repeat"], "shuffled": args["shuffle"]})
++    queue_id = reply.get("id")
++    if not isinstance(queue_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", queue_id):
++        raise MusicError("provider_error", "invalid Connect queue ID")
++    ids = item_ids(reply, left, right)
++    path = "queues/%s/items" % queue_id
++    while right < len(tracks) or left:
++        check_cancelled()
++        if not etag:
++            raise MusicError("provider_error", "missing Connect queue ETag")
++        if right < len(tracks):
++            end = min(right + PAGE, len(tracks))
++            reply, etag = send("PUT", path, {"mode": "append", "item_id": ids[-1],
++                                            "items": page(right, end)}, etag)
++            ids.extend(item_ids(reply, right, end))
++            right = end
++        else:
++            start = max(0, left - PAGE)
++            reply, etag = send("PUT", path, {"mode": "prepend", "items": page(start, left)}, etag)
++            ids = item_ids(reply, start, left) + ids
++            left = start
++    if len(set(ids)) != len(tracks):
++        raise MusicError("provider_error", "duplicate Connect item IDs")
++    return {"queueId": queue_id, "itemIds": ids}
++
++
++def op_refresh_queue(session, args):
++    """Read an edited Connect queue. Only new occurrences need catalog metadata."""
++    queue_id = args["queueId"]
++    if not re.fullmatch(r"[a-zA-Z0-9_-]+", queue_id):
++        raise bad("invalid Connect queue ID")
++    path = "queues/" + queue_id
++    known = set(args["known"])
++    _current.deadline = time.monotonic() + 24
++
++    def version():
++        header, etag = connect_request(session, "GET", path)
++        if not etag or header.get("id") != queue_id:
++            raise MusicError("provider_error", "missing Connect queue version")
++        return etag
++
++    def page(endpoint, offset, limit, total):
++        data, _ = connect_request(session, "GET", endpoint, params={"offset": offset, "limit": limit})
++        count, items = data.get("total"), data.get("items")
++        if (type(count) is not int or not 0 <= count <= MAX_QUEUE or
++                (total is not None and count != total) or data.get("offset") != offset or
++                not isinstance(items, list) or len(items) != min(limit, count - offset)):
++            raise MusicError("provider_error", "incomplete Connect queue page")
++        return items, count
++
++    def snapshot():
++        entries, ids, total = [], set(), None
++        while total is None or len(entries) < total:
++            chunk, total = page(path + "/items", len(entries), PAGE, total)
++            for entry in chunk:
++                uid, track = entry.get("id"), entry.get("media_id")
++                if (not isinstance(uid, str) or not uid or uid in ids or entry.get("type") != "track"
++                        or not isinstance(track, str) or not track.isdecimal()):
++                    raise MusicError("provider_error", "invalid Connect item")
++                ids.add(uid)
++                entries.append({"id": uid, "mediaId": track})
++        for offset in range(0, total, 50):
++            batch = entries[offset:offset + 50]
++            if all(e["id"] in known for e in batch):
++                continue
++            content, _ = page("content/" + queue_id, offset, 50, total)
++            for entry, row in zip(batch, content):
++                if entry["id"] in known:
++                    continue
++                raw = row.get("item") or {}
++                if row.get("type") != "track" or str(raw.get("id")) != entry["mediaId"]:
++                    raise MusicError("provider_error", "inconsistent Connect track metadata")
++                # Connect omits readiness flags that the catalog parser requires.
++                track = session.parse_track({"stemReady": False, "djReady": False,
++                                             "adSupportedStreamReady": False, **raw})
++                entry["item"] = track_item(track)
++        return entries
++
++    # Items and content pages carry no ETag. Retry a concurrent edit once and
++    # never let a partial or mixed snapshot replace a playing queue.
++    etag = version()
++    for attempt in range(2):
++        try:
++            entries = snapshot()
++        except MusicError as exc:
++            if exc.reason != "provider_error" or attempt:
++                raise
++            current = version()
++            if current == etag:
++                raise
++        else:
++            current = version()
++            if current == etag:
++                return {"entries": entries}
++        etag = current
++    raise MusicError("provider_error", "Connect queue changed during refresh", True)
++
++
 +def op_like(session, args):
 +    ref = args.get("ref")
 +    kind, item_id = parse_ref(ref)
@@ -3629,7 +3874,8 @@ index 00f3101..9f3778c 100644
 +    return {"ref": ref, "on": on}
 +
 +
-+OPS = {"search": op_search, "get": op_get, "list": op_list, "build": op_build, "radio": op_radio, "like": op_like}
++OPS = {"search": op_search, "get": op_get, "list": op_list, "build": op_build, "radio": op_radio,
++       "like": op_like, "publishQueue": op_publish_queue, "refreshQueue": op_refresh_queue}
 +
 +
 +def worker(args):
@@ -3645,7 +3891,7 @@ index 00f3101..9f3778c 100644
  def main():
      parser = argparse.ArgumentParser(description="python-tidal helper for TCNG")
      sub = parser.add_subparsers(dest="command", required=True)
-@@ -229,6 +1368,9 @@ def main():
+@@ -229,6 +1521,9 @@ def main():
      p.add_argument("track_id")
      p.add_argument("--session", required=True)
      p.set_defaults(fn=resolve)
@@ -3657,14 +3903,14 @@ index 00f3101..9f3778c 100644
      p.set_defaults(fn=login)
 diff --git a/src/queue/LocalQueue.cpp b/src/queue/LocalQueue.cpp
 new file mode 100644
-index 0000000..76339e7
+index 0000000..873c038
 --- /dev/null
 +++ b/src/queue/LocalQueue.cpp
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,258 @@
 +#include "queue/LocalQueue.hpp"
 +
 +#include <algorithm>
-+#include <numeric>
++#include <set>
 +
 +namespace tcng::queue {
 +
@@ -3679,9 +3925,11 @@ index 0000000..76339e7
 +
 +LocalQueue::LocalQueue(Json context, std::vector<Json> items, std::size_t start, bool shuffle, bool randomStart,
 +                       RepeatMode repeat, std::string then, std::uint32_t seed)
-+    : context_(std::move(context)), items_(std::move(items)), repeat_(repeat), then_(std::move(then)), rng_(seed) {
-+    order_.resize(items_.size());
-+    std::iota(order_.begin(), order_.end(), std::size_t{0});
++    : context_(std::move(context)), repeat_(repeat), then_(std::move(then)), rng_(seed) {
++    for (auto& item : items) {
++        order_.push_back(nextIndex_);
++        items_.emplace(nextIndex_++, std::move(item));
++    }
 +    base_ = order_;
 +    if (items_.empty())
 +        return;
@@ -3719,6 +3967,7 @@ index 0000000..76339e7
 +    }
 +    if (at == order_.size())
 +        return;
++    changed_ = true;
 +    order_.erase(order_.begin() + static_cast<std::ptrdiff_t>(at));
 +    if (at < pos_)
 +        --pos_;
@@ -3761,7 +4010,7 @@ index 0000000..76339e7
 +        // The current item first, then the rest in a random order.
 +        std::vector<std::size_t> rest;
 +        rest.reserve(order_.size() - 1);
-+        for (std::size_t i = 0; i < items_.size(); ++i)
++        for (auto i : base_)
 +            if (i != cur)
 +                rest.push_back(i);
 +        std::shuffle(rest.begin(), rest.end(), rng_);
@@ -3773,21 +4022,101 @@ index 0000000..76339e7
 +        order_ = base_;
 +        pos_ = static_cast<std::size_t>(std::find(order_.begin(), order_.end(), cur) - order_.begin());
 +    }
++    changed_ = true;
 +    shuffled_ = on;
 +}
 +
 +std::size_t LocalQueue::append(const std::vector<Json>& items, bool next) {
++    if (!items.empty())
++        changed_ = true;
 +    std::size_t at = next ? pos_ + 1 : order_.size();
 +    // In the unshuffled order: right after the current item too, or at the end.
 +    std::size_t baseAt = base_.size();
 +    if (next && !order_.empty())
 +        baseAt = static_cast<std::size_t>(std::find(base_.begin(), base_.end(), order_[pos_]) - base_.begin()) + 1;
 +    for (const auto& item : items) {
-+        items_.push_back(item);
-+        order_.insert(order_.begin() + static_cast<std::ptrdiff_t>(at++), items_.size() - 1);
-+        base_.insert(base_.begin() + static_cast<std::ptrdiff_t>(baseAt++), items_.size() - 1);
++        const auto index = nextIndex_++;
++        items_.emplace(index, item);
++        order_.insert(order_.begin() + static_cast<std::ptrdiff_t>(at++), index);
++        base_.insert(base_.begin() + static_cast<std::ptrdiff_t>(baseAt++), index);
 +    }
 +    return items.size();
++}
++
++std::vector<std::string> LocalQueue::trackIds() const {
++    std::vector<std::string> tracks;
++    tracks.reserve(order_.size());
++    for (auto index : order_)
++        tracks.push_back(trackIdOf(items_.at(index)));
++    return tracks;
++}
++
++LocalQueue::Json LocalQueue::playbackIds(const std::vector<std::string>& ids) const {
++    Json map = Json::object();
++    for (std::size_t p = 0; p < order_.size(); ++p)
++        map[std::to_string(order_[p])] = ids.at(p);
++    return map;
++}
++
++bool LocalQueue::refresh(const Json& entries, std::vector<std::string>& ids) {
++    if (!entries.is_array() || entries.empty() || ids.size() != order_.size() || changed_)
++        return false;
++    std::map<std::string, std::size_t> old;
++    for (std::size_t p = 0; p < ids.size(); ++p)
++        old.emplace(ids[p], order_[p]);
++
++    // Validate before moving anything. Two occurrences of the same track can be
++    // independently moved or removed, so match by Connect ID, never by media ID.
++    std::set<std::string> seen;
++    std::vector<std::string> updated;
++    std::vector<std::size_t> order;
++    std::map<std::size_t, Json> added;
++    auto next = nextIndex_;
++    for (const auto& entry : entries) {
++        auto id = str(entry, "id");
++        const auto track = str(entry, "mediaId");
++        if (id.empty() || track.empty() || !seen.insert(id).second)
++            return false;
++        if (auto it = old.find(id); it != old.end()) {
++            if (trackIdOf(items_.at(it->second)) != track)
++                return false;
++            order.push_back(it->second);
++        } else {
++            auto item = entry.find("item");
++            if (item == entry.end() || trackIdOf(*item) != track)
++                return false;
++            order.push_back(next);
++            added.emplace(next++, *item);
++        }
++        updated.push_back(std::move(id));
++    }
++
++    // Keep the playing occurrence, or its first surviving successor if it was deleted.
++    for (std::size_t p = 0; p < ids.size(); ++p)
++        if (!seen.count(ids[p]))
++            items_.erase(order_[p]);
++    auto current = std::find_if(order_.begin() + pos_, order_.end(), [&](auto i) { return items_.count(i); });
++    pos_ = current == order_.end() ? std::min(pos_, order.size() - 1)
++                                   : std::find(order.begin(), order.end(), *current) - order.begin();
++    if (shuffled_) {
++        std::erase_if(base_, [&](auto i) { return !items_.count(i); });
++        for (const auto& [index, item] : added)
++            base_.push_back(index);
++    } else {
++        base_ = order;
++    }
++    items_.merge(added);
++    nextIndex_ = next;
++    order_ = std::move(order);
++    ids = std::move(updated);
++    return true;  // already published by the app, so leave changed_ clear
++}
++
++bool LocalQueue::selectPosition(std::size_t position) {
++    if (position >= order_.size())
++        return false;
++    pos_ = position;
++    return true;
 +}
 +
 +LocalQueue::Json LocalQueue::window(std::size_t before, std::size_t after) const {
@@ -3795,14 +4124,14 @@ index 0000000..76339e7
 +    const std::size_t first = pos_ > before ? pos_ - before : 0;
 +    const std::size_t last = std::min(order_.size(), pos_ + after + 1);
 +    for (std::size_t p = first; p < last; ++p)
-+        out.push_back(items_[order_[p]]);
++        out.push_back(items_.at(order_[p]));
 +    return {{"items", out}, {"index", pos_ - first}};
 +}
 +
 +std::vector<std::string> LocalQueue::recentRefs(std::size_t n) const {
 +    std::vector<std::string> refs;
 +    for (std::size_t k = 0; k < n && k <= pos_; ++k)
-+        refs.push_back(str(items_[order_[pos_ - k]], "ref"));
++        refs.push_back(str(items_.at(order_[pos_ - k]), "ref"));
 +    return refs;
 +}
 +
@@ -3838,16 +4167,17 @@ index 0000000..76339e7
 +}  // namespace tcng::queue
 diff --git a/src/queue/LocalQueue.hpp b/src/queue/LocalQueue.hpp
 new file mode 100644
-index 0000000..b752c3d
+index 0000000..21673b2
 --- /dev/null
 +++ b/src/queue/LocalQueue.hpp
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,96 @@
 +#pragma once
 +// TCNG: the local queue — tracks the speaker controller asked for (playContent), built by the
 +// python-tidal worker, played without a phone. Pure logic: order, shuffle, repeat, append.
 +// Items are the controller's Item objects ({"ref": "tidal:track:…", "title", …}).
 +
 +#include <cstdint>
++#include <map>
 +#include <optional>
 +#include <random>
 +#include <string>
@@ -3869,13 +4199,20 @@ index 0000000..b752c3d
 +               RepeatMode repeat, std::string then, std::uint32_t seed);
 +
 +    const Json& context() const { return context_; }
-+    const Json& current() const { return items_[order_[pos_]]; }
++    const Json& current() const { return items_.at(order_[pos_]); }
 +    std::size_t currentIndex() const { return order_[pos_]; }  // in items
 +    std::size_t position() const { return pos_; }               // in play order
 +    std::size_t length() const { return items_.size(); }
 +    bool shuffled() const { return shuffled_; }
 +    RepeatMode repeat() const { return repeat_; }
 +    const std::string& then() const { return then_; }
++
++    // Connect queues use play order. Playback keeps stable indexes into items_.
++    std::vector<std::string> trackIds() const;
++    Json playbackIds(const std::vector<std::string>& ids) const;
++    // Apply a complete nonempty Connect snapshot and replace the parallel list of IDs.
++    bool refresh(const Json& entries, std::vector<std::string>& ids);
++    bool selectPosition(std::size_t position);
 +
 +    // What plays when the current item ends on its own: itself with repeat ONE, the first one
 +    // again with ALL at the end, nothing at the end with OFF.
@@ -3890,7 +4227,18 @@ index 0000000..b752c3d
 +    // Turning shuffle off goes back to the album/playlist order (with the enqueued items where
 +    // they were put); setting the state it already has changes nothing.
 +    void setShuffle(bool on);
-+    void setRepeat(RepeatMode mode) { repeat_ = mode; }
++    void setRepeat(RepeatMode mode) {
++        if (mode != repeat_) {
++            repeat_ = mode;
++            changed_ = true;
++        }
++    }
++    // A structural change needs new Connect IDs. Simply advancing does not.
++    bool takeChanged() {
++        const bool changed = changed_;
++        changed_ = false;
++        return changed;
++    }
 +    // Adds items after the current one (`next`) or at the end. Returns how many were added.
 +    std::size_t append(const std::vector<Json>& items, bool next);
 +    // Items in play order around the current one: {"items": [...], "index": <current in items>}.
@@ -3905,10 +4253,13 @@ index 0000000..b752c3d
 +
 +private:
 +    Json context_;
-+    std::vector<Json> items_;
++    // Never recycle a playback key. Even a removed item may still be buffered.
++    std::map<std::size_t, Json> items_;
++    std::size_t nextIndex_ = 0;
 +    std::vector<std::size_t> order_;
 +    std::vector<std::size_t> base_;  // the play order without shuffle
 +    std::size_t pos_ = 0;
++    bool changed_ = true;
 +    bool shuffled_ = false;
 +    RepeatMode repeat_ = RepeatMode::Off;
 +    std::string then_;
@@ -3917,7 +4268,7 @@ index 0000000..b752c3d
 +
 +}  // namespace tcng::queue
 diff --git a/src/queue/QueueManager.cpp b/src/queue/QueueManager.cpp
-index e1ff6ae..fff2536 100644
+index e1ff6ae..f1dd2a5 100644
 --- a/src/queue/QueueManager.cpp
 +++ b/src/queue/QueueManager.cpp
 @@ -1,7 +1,9 @@
@@ -3930,23 +4281,35 @@ index e1ff6ae..fff2536 100644
  
  #include "util/JsonUtil.hpp"
  #include "core/MessageIds.hpp"
-@@ -97,6 +99,10 @@ void QueueManager::finish() {
+@@ -97,6 +99,12 @@ void QueueManager::finish() {
      }
      active_.reset();
      loading_.reset();
 +    local_.reset();  // TCNG: stopService/shutdown ends the local queue too
++    refreshRequest_ = Json();
++    afterRefresh_.clear();
 +    ++localGeneration_;
 +    radioPending_ = atEnd_ = replacingNext_ = false;
 +    sentNextIndex_.reset();
      setState(State::Idle);
      util::HttpClient::globalCloseAllKeepalive();
  }
-@@ -108,7 +114,48 @@ void QueueManager::setState(State state) {
+@@ -108,7 +116,69 @@ void QueueManager::setState(State state) {
  }
  
  void QueueManager::handleMessage(std::uint32_t id, const Json& j) {
 +    // TCNG: while the local queue plays, queue commands act on it.
 +    if (local_) {
++        // A phone can send "play next" or select an insertion before the GET finishes.
++        // Keep playback callbacks flowing while waiting for the new order.
++        if (!refreshRequest_.is_null() && j.contains("packet") &&
++            (id == msg::QueueNext || id == msg::QueuePrevious || id == msg::QueueSelectQueueItem)) {
++            if (afterRefresh_.size() < kMaxWindowSize)
++                afterRefresh_.push_back({id, j});
++            else
++                appNotifyRequestResult(j, kResultIllegalState);
++            return;
++        }
 +        switch (id) {
 +        case msg::QueueNext: localNavigate(j, true); return;
 +        case msg::QueuePrevious: localNavigate(j, false); return;
@@ -3965,12 +4328,21 @@ index e1ff6ae..fff2536 100644
 +            notifyLocalQueue();
 +            appNotifyRequestResult(j, kResultSuccess);
 +            return;
-+        case msg::QueueSelectQueueItem:
-+        case msg::QueueRefreshQueue:
-+        case msg::QueueRespondQueueItems:
-+        case msg::QueueUpdateServerInfo: appNotifyRequestResult(j, kResultIllegalState); return;
++        case msg::QueueSelectQueueItem: localSelect(j); return;
++        case msg::QueueRefreshQueue: refreshLocal(j); return;
++        case msg::QueueRespondQueueItems: appNotifyRequestResult(j, kResultIllegalState); return;
++        case msg::QueueUpdateServerInfo:
++            // The speaker's own session handles authentication for this queue.
++            appNotifyRequestResult(j, kResultSuccess);
++            return;
 +        case msg::RequestStatusNotification:
 +            notifyLocalQueue();
++            if (jv::number(j, "socketId") != 0) {  // phone joins or resumes
++                if (!publishedId_.empty())
++                    appNotifyLocalQueue();
++                else if (!publishing_)
++                    publishLocal();  // retry a failed publication on reconnect
++            }
 +            sendMessage(svc::playback, msg::RequestStatusNotification, j);
 +            return;
 +        default: break;
@@ -3978,6 +4350,8 @@ index e1ff6ae..fff2536 100644
 +    }
      switch (id) {
 +    case msg::QueueLoadLocalList: procLoadLocalList(j); break;
++    case msg::QueuePublished: procPublished(j); break;
++    case msg::QueueRefreshed: procRefreshed(j); break;
 +    case msg::QueueLocalAppend: procLocalAppend(j); break;
 +    case msg::QueueLocalGet: procLocalGet(j); break;
 +    case msg::QueueMusicShuffle: procMusicShuffle(j); break;
@@ -3990,7 +4364,7 @@ index e1ff6ae..fff2536 100644
      case msg::QueueLoadMedia: break;  // no-op
      case msg::QueueLoadLocalQueue:
      case msg::QueueLoadCloudQueue: loadQueueWindow(j); break;
-@@ -120,7 +167,13 @@ void QueueManager::handleMessage(std::uint32_t id, const Json& j) {
+@@ -120,7 +190,13 @@ void QueueManager::handleMessage(std::uint32_t id, const Json& j) {
      case msg::QueueSetRepeatMode: procSetRepeatMode(j); break;
      case msg::QueueSetShuffle: procSetShuffle(j); break;
      case msg::QueueUpdateServerInfo: procUpdateServerInfo(j); break;
@@ -4005,7 +4379,7 @@ index e1ff6ae..fff2536 100644
      case msg::QueueNotifyMediaEnded: procNotifyMediaEnded(j); break;
      case msg::QueueRequestNextMedia: procRequestNextMedia(j); break;
      case msg::QueueNotifyTokenExpired: procNotifyTokenExpired(j); break;
-@@ -140,6 +193,15 @@ void QueueManager::saveLoadRequest(const Json& j) {
+@@ -140,6 +216,15 @@ void QueueManager::saveLoadRequest(const Json& j) {
  }
  
  void QueueManager::loadQueueWindow(const Json& j) {
@@ -4021,7 +4395,7 @@ index e1ff6ae..fff2536 100644
      const Json& packet = jv::at(j, "packet");
      setState(State::Loading);
      resetPlaybackMedia();
-@@ -444,6 +506,8 @@ void QueueManager::procUpdateServerInfo(const Json& j) {
+@@ -444,6 +529,8 @@ void QueueManager::procUpdateServerInfo(const Json& j) {
  }
  
  void QueueManager::procPurgeQueue() {
@@ -4030,7 +4404,7 @@ index e1ff6ae..fff2536 100644
      clearQueueWindow();
      setState(State::Idle);
      util::HttpClient::globalCloseAllKeepalive();
-@@ -778,6 +842,21 @@ void QueueManager::playbackSetNextMediaInfo(const QueueItem& item) {
+@@ -778,6 +865,21 @@ void QueueManager::playbackSetNextMediaInfo(const QueueItem& item) {
  void QueueManager::appNotifyRequestResult(const Json& req, int code) {
      if (req.is_null())
          return;
@@ -4052,7 +4426,7 @@ index e1ff6ae..fff2536 100644
      const Json& socketId = jv::at(req, "socketId");
      const bool fromController = jv::number(socketId) == 0;
      sendMessage(fromController ? svc::speaker : svc::clientcomm, msg::SendPacket,
-@@ -860,4 +939,567 @@ QueueWindowLoader::ServerInfo QueueManager::parseServerInfo(const Json& j) {
+@@ -860,4 +962,703 @@ QueueWindowLoader::ServerInfo QueueManager::parseServerInfo(const Json& j) {
      return info;
  }
  
@@ -4100,9 +4474,141 @@ index e1ff6ae..fff2536 100644
 +    sendMessage(svc::speaker, msg::SendPacket, {{"packet", packet}});
 +}
 +
++// TIDAL Connect controllers read the list from connectqueue, not from the receiver.
++// Keep playback independent of this upload. A late reply cannot replace a newer
++// order, a stopped queue or an app's own queue.
++void QueueManager::publishLocal() {
++    finishRefresh(kResultSuperseded);
++    appOrder_ = false;
++    publishedId_.clear();
++    publishedItems_.clear();
++    publishing_ = true;
++    sendMessage(svc::music, msg::MusicPublishQueue,
++                {{"revision", ++connectRevision_}, {"tracks", local_->trackIds()},
++                 {"position", local_->position()}, {"ref", jv::string(local_->context(), "ref")},
++                 {"shuffle", local_->shuffled()}, {"repeat", repeatName(local_->repeat())}});
++}
++
++void QueueManager::procPublished(const Json& j) {
++    if (!local_ || !publishing_ || jv::at(j, "revision") != connectRevision_)
++        return;
++    publishing_ = false;
++    const auto& reply = jv::at(j, "reply");
++    const auto& result = jv::at(reply, "result");
++    const auto& items = jv::at(result, "itemIds");
++    const auto id = jv::string(result, "queueId");
++    if (!jv::boolean(reply, "ok") || id.empty() || !items.is_array() || items.size() != local_->length() ||
++        !std::all_of(items.begin(), items.end(), [](const Json& v) { return !jv::string(v).empty(); })) {
++        log::get()->warn("local queue: Connect publication failed ({}), keeping local playback",
++                         jv::string(jv::at(reply, "error"), "reason"));
++        sendMessage(svc::playback, msg::PlaybackLocalIds, Json::object());
++        return;
++    }
++    publishedId_ = id;
++    publishedItems_ = items.get<std::vector<std::string>>();
++    log::get()->info("local queue: published {} Connect items", publishedItems_.size());
++    appNotifyLocalQueue();
++    sendMessage(svc::playback, msg::PlaybackLocalIds, local_->playbackIds(publishedItems_));
++}
++
++void QueueManager::appNotifyLocalQueue(std::uint32_t refreshedBy) {
++    Json info{{"queueId", publishedId_}, {"repeatMode", repeatModeToString(local_->repeat())},
++              {"shuffled", local_->shuffled()}, {"maxBeforeSize", 10}, {"maxAfterSize", 10}};
++    Json body{{"packet", {{"command", "notifyQueueChanged"}, {"queueInfo", info}}}};
++    if (refreshedBy) {
++        body["packet"]["command"] = "notifyQueueItemsChanged";
++        body["packet"]["reason"] = "REFRESH_REQUESTED";
++        body["exception_socket"] = refreshedBy;
++    }
++    sendMessage(svc::clientcomm, msg::SendPacket, body);
++}
++
++void QueueManager::refreshLocal(const Json& j) {
++    const auto& packet = jv::at(j, "packet");
++    const auto& info = jv::at(packet, "queueInfo");
++    if (publishedId_.empty() || (packet.contains("queueId") && jv::string(packet, "queueId") != publishedId_) ||
++        (info.contains("queueId") && jv::string(info, "queueId") != publishedId_)) {
++        appNotifyRequestResult(j, kResultIllegalState);
++        return;
++    }
++    // Supersede an older read, retaining pending navigation for the latest edit.
++    appNotifyRequestResult(refreshRequest_, kResultSuperseded);
++    refreshRequest_ = j;
++    sendMessage(svc::music, msg::MusicRefreshQueue,
++                {{"revision", ++connectRevision_}, {"queueId", publishedId_}, {"known", publishedItems_}});
++}
++
++void QueueManager::finishRefresh(int code, bool resumeNavigation) {
++    if (refreshRequest_.is_null())
++        return;
++    appNotifyRequestResult(refreshRequest_, code);
++    refreshRequest_ = Json();
++    std::deque<PendingMessage> pending;
++    pending.swap(afterRefresh_);
++    for (const auto& m : pending) {
++        if (resumeNavigation && local_)
++            handleMessage(m.id, m.data);
++        else
++            appNotifyRequestResult(m.data, kResultCancelled);
++    }
++}
++
++void QueueManager::procRefreshed(const Json& j) {
++    if (!local_ || refreshRequest_.is_null() || jv::at(j, "revision") != connectRevision_)
++        return;
++    const auto& reply = jv::at(j, "reply");
++    const auto& entries = jv::at(jv::at(reply, "result"), "entries");
++    const auto current = local_->currentIndex();
++    if (!jv::boolean(reply, "ok") || !entries.is_array() ||
++        (!entries.empty() && !local_->refresh(entries, publishedItems_))) {
++        log::get()->warn("local queue: Connect refresh failed ({}), keeping local playback",
++                         jv::string(jv::at(reply, "error"), "reason"));
++        finishRefresh(kResultInvalidItems);
++        return;
++    }
++    log::get()->info("local queue: refreshed {} Connect items", entries.size());
++    appNotifyLocalQueue(static_cast<std::uint32_t>(jv::number(refreshRequest_, "socketId")));
++    if (entries.empty()) {
++        resetPlaybackMedia();
++        finishRefresh(kResultSuccess);
++        endLocal();
++        return;
++    }
++    appOrder_ = true;
++    sendMessage(svc::playback, msg::PlaybackLocalIds, local_->playbackIds(publishedItems_));
++    if (local_->currentIndex() != current || (atEnd_ && local_->advance(true))) {
++        localFailures_ = 0;
++        atEnd_ = false;
++        ++mediaSeqNo_;
++        playLocalCurrent(0);
++    } else {
++        syncPreparedNext();
++    }
++    notifyLocalQueue();
++    finishRefresh(kResultSuccess, true);
++}
++
++void QueueManager::localSelect(const Json& j) {
++    const auto& media = jv::at(jv::at(j, "packet"), "mediaInfo");
++    const auto id = jv::string(media, "itemId");
++    const auto it = std::find(publishedItems_.begin(), publishedItems_.end(), id);
++    if (it == publishedItems_.end() || !local_->selectPosition(it - publishedItems_.begin())) {
++        appNotifyRequestResult(j, kResultInvalidItems);
++        return;
++    }
++    localFailures_ = 0;
++    atEnd_ = false;
++    ++mediaSeqNo_;
++    playLocalCurrent(0);
++    notifyLocalQueue();
++    appNotifyRequestResult(j, kResultSuccess);
++}
++
 +void QueueManager::notifyLocalQueue() {
 +    Json packet{{"command", "notifyLocalQueue"}, {"active", local_ != nullptr}};
 +    if (local_) {
++        if (local_->takeChanged())
++            publishLocal();
 +        packet["context"] = local_->context();
 +        packet["index"] = local_->position();
 +        packet["length"] = local_->length();
@@ -4110,6 +4616,9 @@ index e1ff6ae..fff2536 100644
 +        packet["repeat"] = repeatName(local_->repeat());
 +        packet["then"] = local_->then();
 +    } else {
++        publishedId_.clear();
++        publishedItems_.clear();
++        publishing_ = false;
 +        packet["context"] = nullptr;
 +    }
 +    sendMessage(svc::speaker, msg::SendPacket, {{"packet", packet}});
@@ -4117,6 +4626,7 @@ index e1ff6ae..fff2536 100644
 +
 +void QueueManager::endLocal() {
 +    local_.reset();
++    finishRefresh(kResultCancelled);
 +    ++localGeneration_;  // radio still loading for it is dropped
 +    localFailures_ = 0;
 +    radioPending_ = atEnd_ = replacingNext_ = false;
@@ -4495,9 +5005,9 @@ index e1ff6ae..fff2536 100644
 +                    jv::string(j, "message").empty() ? "the track cannot be played" : jv::string(j, "message"));
 +}
 +
-+// The next item changed (enqueue next, shuffle, repeat, radio): make playback's prepared
-+// successor match. Playback refuses when the current track is about to end; then the prepared
-+// one stays next (pinned) and the change applies after it.
++// Make the prepared successor match. If it is too late for a swap, local edits can pin
++// the prepared track. For an app edit the server order wins and localMediaEnded corrects
++// any stale handover.
 +void QueueManager::syncPreparedNext() {
 +    if (!local_ || replacingNext_ || nextRequestedSeq_ != mediaSeqNo_)
 +        return;
@@ -4531,7 +5041,7 @@ index e1ff6ae..fff2536 100644
 +        else
 +            sentNextIndex_.reset();
 +        syncPreparedNext();  // changed again meanwhile?
-+    } else if (sentNextIndex_ && local_->repeat() != RepeatMode::One && local_->peekNext()) {
++    } else if (!appOrder_ && sentNextIndex_ && local_->repeat() != RepeatMode::One && local_->peekNext()) {
 +        // An order change (shuffle, enqueue) came too late: the prepared track stays next. A repeat
 +        // change that leaves ONE's track or nothing next is not pinned: localMediaEnded applies it.
 +        local_->pinNext(*sentNextIndex_);
@@ -4621,16 +5131,17 @@ index e1ff6ae..fff2536 100644
 +
  }  // namespace tcng::queue
 diff --git a/src/queue/QueueManager.hpp b/src/queue/QueueManager.hpp
-index 592c39d..ba7265e 100644
+index 592c39d..95aac09 100644
 --- a/src/queue/QueueManager.hpp
 +++ b/src/queue/QueueManager.hpp
-@@ -6,11 +6,15 @@
+@@ -6,11 +6,16 @@
  #include <atomic>
  #include <cstdint>
  #include <deque>
 +#include <map>
  #include <memory>
 +#include <optional>
++#include <vector>
  #include <string>
  
  #include "core/MessageCore.hpp"
@@ -4640,7 +5151,7 @@ index 592c39d..ba7265e 100644
  #include "queue/QueueWindowLoader.hpp"
  
  namespace tcng::queue {
-@@ -20,6 +24,8 @@ public:
+@@ -20,6 +25,8 @@ public:
      enum class State : int { Idle = 0, Loading = 1, Loaded = 2, Moving = 3 };
  
      QueueManager();
@@ -4649,7 +5160,7 @@ index 592c39d..ba7265e 100644
      ~QueueManager() override;
  
      void start() override;
-@@ -61,6 +67,34 @@ private:
+@@ -61,6 +68,41 @@ private:
      void procNotifyQueueItemsChanged(const core::Json& j);
      void procRequestStatusNotification(const core::Json& j);
  
@@ -4675,6 +5186,13 @@ index 592c39d..ba7265e 100644
 +    void playLocalCurrent(int positionMs);
 +    void requestRadio();
 +    void endLocal();
++    void publishLocal();
++    void procPublished(const core::Json& j);
++    void appNotifyLocalQueue(std::uint32_t refreshedBy = 0);
++    void refreshLocal(const core::Json& j);
++    void procRefreshed(const core::Json& j);
++    void finishRefresh(int code, bool resumeNavigation = false);
++    void localSelect(const core::Json& j);
 +    void notifyLocalQueue();
 +    void musicReply(int requestId, const core::Json& result);
 +    void musicError(int requestId, const std::string& reason, const std::string& message);
@@ -4684,12 +5202,19 @@ index 592c39d..ba7265e 100644
      // Helpers
      void navigate(const core::Json& j, bool forward);
      void startMoving();
-@@ -109,6 +143,19 @@ private:
+@@ -109,6 +151,26 @@ private:
      std::deque<PendingMessage> pending_;
      bool requestItemDelete_ = false;
  
 +    // TCNG: local queue (queue thread only).
 +    std::unique_ptr<LocalQueue> local_;
++    std::uint64_t connectRevision_ = 0;
++    bool publishing_ = false;
++    std::string publishedId_;
++    std::vector<std::string> publishedItems_;  // Connect item IDs in play order
++    core::Json refreshRequest_;
++    std::deque<PendingMessage> afterRefresh_;
++    bool appOrder_ = false;  // never pin a stale buffered track over the app's edit
 +    int localFailures_ = 0;         // tracks that failed in a row
 +    bool radioPending_ = false;     // then:radio asked the music service for more
 +    bool atEnd_ = false;            // the last item ended (radio may be loading); enqueue resumes
@@ -4875,10 +5400,10 @@ index f0022a0..34b9dd9 100644
      speaker_test.cpp)
 diff --git a/tests/local_queue_test.cpp b/tests/local_queue_test.cpp
 new file mode 100644
-index 0000000..c1ac040
+index 0000000..3a567ac
 --- /dev/null
 +++ b/tests/local_queue_test.cpp
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,233 @@
 +// TCNG: the local queue (playContent) and frame fitting of music answers.
 +#include <catch2/catch_test_macros.hpp>
 +
@@ -4966,6 +5491,61 @@ index 0000000..c1ac040
 +    REQUIRE(order == std::vector<std::size_t>{0, 1, 4, 2, 3});
 +}
 +
++TEST_CASE("local queue: Connect edits preserve occurrences and stable playback keys", "[localqueue]") {
++    auto q = make(3);
++    q.append(items(1), false);  // two copies of track 100
++    REQUIRE(q.selectPosition(3));
++    REQUIRE(q.takeChanged());
++    std::vector<std::string> ids{"a", "b", "c", "copy"};
++    const Json a{{"id", "a"}, {"mediaId", "100"}};
++    const Json c{{"id", "c"}, {"mediaId", "102"}};
++    const Json copy{{"id", "copy"}, {"mediaId", "100"}};
++    const Json added{{"id", "d"}, {"mediaId", "101"}, {"item", items(2).back()}};
++
++    SECTION("remove an earlier copy, move the current one and insert a new occurrence") {
++        REQUIRE(q.refresh(Json::array({c, copy, added}), ids));
++        CHECK(q.currentIndex() == 3);
++        CHECK(q.position() == 1);
++        CHECK(q.peekNext() == 4);
++        CHECK(q.mediaInfo(4)["mediaId"] == "101");
++        CHECK_FALSE(q.takeChanged());
++        CHECK(q.playbackIds(ids) == Json{{"2", "c"}, {"3", "copy"}, {"4", "d"}});
++        q.setShuffle(true);
++        q.setShuffle(false);
++        CHECK(q.trackIds() == std::vector<std::string>{"102", "100", "101"});
++        CHECK(q.currentIndex() == 3);
++    }
++    SECTION("edits under shuffle keep surviving album order for unshuffle") {
++        q.setShuffle(true);
++        q.takeChanged();
++        std::vector<std::string> shuffled;
++        do {
++            shuffled.push_back(ids.at(q.currentIndex()));
++        } while (q.advance(true));
++        REQUIRE(q.selectPosition(0));  // shuffle put the playing copy first
++        REQUIRE(q.refresh(Json::array({copy, added, c}), shuffled));
++        CHECK(q.currentIndex() == 3);
++        q.setShuffle(false);
++        CHECK(q.trackIds() == std::vector<std::string>{"102", "100", "101"});
++        CHECK(q.position() == 1);
++    }
++    SECTION("deleting the playing occurrence chooses its first surviving successor") {
++        REQUIRE(q.selectPosition(1));
++        REQUIRE(q.refresh(Json::array({a, copy, c}), ids));
++        CHECK(q.currentIndex() == 2);
++        CHECK(q.position() == 2);
++    }
++    SECTION("partial, duplicate or mismatched items cannot replace playback") {
++        CHECK_FALSE(q.refresh(Json::array({a, added, added}), ids));
++        CHECK_FALSE(q.refresh(Json::array({a, {{"id", "c"}, {"mediaId", "999"}}}), ids));
++        CHECK_FALSE(q.refresh(Json::array({c, {{"id", "d"}, {"mediaId", "101"}}}), ids));
++        CHECK(ids == std::vector<std::string>{"a", "b", "c", "copy"});
++        CHECK(q.currentIndex() == 3);
++        CHECK(q.length() == 4);
++        CHECK_FALSE(q.takeChanged());
++    }
++}
++
 +TEST_CASE("local queue: random start only with shuffle", "[localqueue]") {
 +    LocalQueue plain(Json(), items(5), 2, false, true, RepeatMode::Off, "stop", 7);
 +    REQUIRE(plain.currentIndex() == 2);
@@ -5036,13 +5616,106 @@ index 0000000..c1ac040
 +        order.push_back(q.currentIndex());
 +    REQUIRE(order == std::vector<std::size_t>{1, 5, 2, 3, 4, 6});
 +}
++
++TEST_CASE("Connect item IDs follow play order across shuffle, navigation and enqueue", "[localqueue]") {
++    auto q = make(4, 2, true);
++    REQUIRE(q.takeChanged());
++    auto tracks = q.trackIds();
++    CHECK(tracks.front() == "102");
++    auto ids = q.playbackIds({"a", "b", "c", "d"});
++    CHECK(ids["2"] == "a");
++    REQUIRE(q.advance(false));
++    CHECK(ids[std::to_string(q.currentIndex())] == "b");
++    REQUIRE_FALSE(q.takeChanged());
++    q.setShuffle(false);
++    REQUIRE(q.takeChanged());
++    q.append(items(1), true);
++    REQUIRE(q.takeChanged());
++    CHECK(q.playbackIds({"a", "b", "c", "d", "e"})["4"] == std::string(1, char('a' + q.position() + 1)));
++    q.setRepeat(RepeatMode::One);
++    REQUIRE(q.takeChanged());
++    q.setRepeat(RepeatMode::One);
++    REQUIRE_FALSE(q.takeChanged());
++}
 diff --git a/tests/media/python_tidal_test.cpp b/tests/media/python_tidal_test.cpp
-index aa50774..132a3ee 100644
+index aa50774..fd7185b 100644
 --- a/tests/media/python_tidal_test.cpp
 +++ b/tests/media/python_tidal_test.cpp
-@@ -71,7 +71,8 @@ class Session:
+@@ -4,6 +4,7 @@
+ #include <chrono>
+ #include <filesystem>
+ #include <fstream>
++#include <future>
+ #include <string>
+ #include <thread>
+
+@@ -12,6 +13,7 @@
+ #include "FakePlayer.hpp"
+ #include "media/PlaybackEngineTidal.hpp"
+ #include "media/PythonTidalFetchTask.hpp"
++#include "media/PythonTidalWorker.hpp"
+ #include "util/Subprocess.hpp"
+
+ using namespace tcng::media;
+@@ -69,9 +71,64 @@ class Track:
+ class Session:
+     def __init__(self):
          self.access_token = "A"
++        self.request = self
++        self.etag = 0
++        self.edits = 0
          self.audio_quality = None
++    def basic_request(self, method, path, base_url, headers, data, params=None):
++        from types import SimpleNamespace
++        assert base_url == "https://connectqueue.tidal.com/v1/"
++        if method == "GET":
++            queue = path.split("/")[1]
++            if path == "queues/" + queue:
++                self.etag += 1
++                version = self.etag if queue == "changing" else 1
++                if queue == "retry":
++                    self.edits += 1
++                    version = min(self.edits, 2)
++                return SimpleNamespace(ok=True, headers={"etag":str(version)}, json=lambda: {"id":queue})
++            first, count = params["offset"], params["limit"]
++            total = 0 if queue == "empty" else 103
++            indices = range(first, min(first + count, total))
++            if path == "queues/" + queue + "/items":
++                items = [{"id":str(i), "media_id":str(100 + i), "type":"track"} for i in indices]
++                if queue == "retry" and self.edits == 1:
++                    items[0]["id"] = "stale"
++                    items.pop()
++                if queue == "incomplete" and first == 100:
++                    items.pop()
++            else:
++                assert path == "content/" + queue and first == 100 and count == 50
++                items = [{"type":"track", "item":{"id":100 + i}} for i in indices]
++            return SimpleNamespace(ok=True, headers={},
++                                   json=lambda: {"items":items, "total":total, "offset":first})
++        body = json.loads(data)
++        items = body["items"]
++        assert 0 < len(items) <= 100
++        if method == "POST":
++            assert path == "queues" and body["properties"]["position"] == 50
++            assert body["repeat_mode"] == "off" and body["shuffled"]
++        else:
++            assert method == "PUT" and path == "queues/queue/items"
++            assert headers["If-Match"] == str(self.etag)
++            if body["mode"] == "append":
++                assert body["item_id"] == str(int(items[0]["properties"]["original_order"]) - 1)
++            else:
++                assert body["mode"] == "prepend"
++        self.etag += 1
++        for item in items:
++            item["id"] = item["properties"]["original_order"]
++        if items[-1]["media_id"] == "bad":
++            items.pop()
++        return SimpleNamespace(ok=True, headers={"etag":str(self.etag)},
++                               json=lambda: {"id":"queue", "items":items})
++    def parse_track(self, raw):
++        track = Track(self, raw["id"])
++        track.name, track.artists = "added", []
++        return track
      def load_session_from_file(self, path):
 -        return json.loads(path.read_text()).get("valid", False)
 +        data = json.loads(path.read_text())  # the test's {"valid": …} or what the helper writes back
@@ -5050,11 +5723,87 @@ index aa50774..132a3ee 100644
      def save_session_to_file(self, path):
          pass
      def track(self, tid):
+@@ -227,6 +284,75 @@ TEST_CASE("python-tidal: helper output -> AudioItem / response") {
+     }
+ }
+
++#ifndef _WIN32
++TEST_CASE("python-tidal: refresh paged Connect edits only from a consistent snapshot") {
++    using namespace std::chrono_literals;
++    using Json = nlohmann::json;
++    FakePythonTidal fake;
++    if (!fake.available)
++        SKIP("no python3/python on PATH");
++    PythonTidalWorker worker(fake.config);
++    worker.start();
++    for (int i = 0; i < 250 && !worker.isReady(); ++i)
++        std::this_thread::sleep_for(20ms);
++    REQUIRE(worker.isReady());
++    std::vector<std::string> known;
++    for (int i = 0; i < 102; ++i)
++        known.push_back(std::to_string(i));
++    const auto refresh = [&](const std::string& id) {
++        auto promise = std::make_shared<std::promise<Json>>();
++        auto answer = promise->get_future();
++        worker.call("refreshQueue", {{"queueId", id}, {"known", known}}, 5s,
++                    [promise](const Json& j) { promise->set_value(j); });
++        REQUIRE(answer.wait_for(6s) == std::future_status::ready);
++        return answer.get();
++    };
++    const auto result = refresh("edited");
++    REQUIRE(result.at("ok") == true);
++    const auto& entries = result.at("result").at("entries");
++    REQUIRE(entries.size() == 103);
++    CHECK_FALSE(entries[101].contains("item"));
++    CHECK(entries[102]["item"]["ref"] == "tidal:track:202");
++    CHECK(refresh("empty").at("result").at("entries") == Json::array());
++    CHECK(refresh("changing").at("ok") == false);
++    CHECK(refresh("retry").at("result").at("entries") == entries);
++    CHECK(refresh("incomplete").at("ok") == false);
++    CHECK(refresh("../foreign").at("ok") == false);
++}
++
++TEST_CASE("python-tidal: publish Connect pages in order and reject incomplete replies") {
++    using namespace std::chrono_literals;
++    using Json = nlohmann::json;
++    FakePythonTidal fake;
++    if (!fake.available)
++        SKIP("no python3/python on PATH");
++    PythonTidalWorker worker(fake.config);
++    worker.start();
++    for (int i = 0; i < 250 && !worker.isReady(); ++i)
++        std::this_thread::sleep_for(20ms);
++    REQUIRE(worker.isReady());
++    std::vector<std::string> tracks(221, "100");
++    for (bool incomplete : {false, true}) {
++        if (incomplete)
++            tracks.back() = "bad";
++        auto promise = std::make_shared<std::promise<Json>>();
++        auto answer = promise->get_future();
++        worker.call("publishQueue", {{"tracks", tracks}, {"position", 111}, {"repeat", "off"}, {"shuffle", true}},
++                    5s, [promise](const Json& j) { promise->set_value(j); });
++        REQUIRE(answer.wait_for(6s) == std::future_status::ready);
++        const auto reply = answer.get();
++        REQUIRE(reply.at("ok") == !incomplete);
++        if (!incomplete) {
++            const auto& result = reply.at("result");
++            CHECK(result.at("queueId") == "queue");
++            REQUIRE(result.at("itemIds").size() == tracks.size());
++            for (std::size_t n = 0; n < tracks.size(); ++n)
++                CHECK(result.at("itemIds")[n] == std::to_string(n));
++        }
++    }
++}
++#endif
++
+ TEST_CASE("python-tidal: the embedded helper against a fake tidalapi") {
+     FakePythonTidal fake;
+     if (!fake.available)
 diff --git a/tests/queue_test.cpp b/tests/queue_test.cpp
-index a1bcbd1..17f4a2e 100644
+index a1bcbd1..de5e7e0 100644
 --- a/tests/queue_test.cpp
 +++ b/tests/queue_test.cpp
-@@ -222,3 +222,225 @@ TEST_CASE("local queue: load, requestQueueItems, respond, next") {
+@@ -222,3 +222,388 @@ TEST_CASE("local queue: load, requestQueueItems, respond, next") {
      CHECK(q->getState() == queue::QueueManager::State::Loaded);
      manager->finishAll();
  }
@@ -5279,6 +6028,169 @@ index a1bcbd1..17f4a2e 100644
 +    r.q->postMessage(core::msg::QueueNotifyUserStop, Json::object());
 +    CHECK(r.playback->waitFor(core::msg::PlaybackReset));
 +    CHECK(r.music->waitFor(core::msg::MusicLocalQueueState, nullptr, [](const Json& j) { return j["active"] == false; }));
++}
++
++TEST_CASE("a phone edits a published voice queue in place") {
++    using namespace core::msg;
++    LocalRig r(3, "off");
++    Json request, packet;
++    REQUIRE(r.music->waitFor(MusicPublishQueue, &request));
++    r.q->postMessage(QueuePublished,
++                     {{"revision", request["revision"]},
++                      {"reply", {{"ok", true}, {"result", {{"queueId", "cloud"}, {"itemIds", {"a", "b", "c"}}}}}}});
++    REQUIRE(r.clientcomm->waitFor(SendPacket, &packet, packetCommand("notifyQueueChanged")));
++    REQUIRE(r.playback->waitFor(PlaybackLocalIds));
++    const Json phone{{"socketId", 77}, {"packet", {{"requestId", 8}}}};
++    const Json a{{"id", "a"}, {"mediaId", "100"}};
++    const Json c{{"id", "c"}, {"mediaId", "102"}};
++    const Json add{{"id", "new"}, {"mediaId", "222"}, {"item", {{"ref", "tidal:track:222"}}}};
++    auto refresh = [&] {
++        r.q->postMessage(QueueRefreshQueue, phone);
++        Json read;
++        REQUIRE(r.music->waitFor(MusicRefreshQueue, &read));
++        CHECK(read["queueId"] == "cloud");
++        CHECK(read["known"] == Json::array({"a", "b", "c"}));
++        return read["revision"];
++    };
++    auto reply = [&](const Json& revision, const Json& entries) {
++        r.q->postMessage(QueueRefreshed,
++                         {{"revision", revision}, {"reply", {{"ok", true}, {"result", {{"entries", entries}}}}}});
++    };
++    auto status = [&] {
++        REQUIRE(r.clientcomm->waitFor(SendPacket, &packet, packetCommand("notifyRequestResult")));
++        CHECK(packet["socketId"] == 77);
++        return packet["packet"]["resultCode"];
++    };
++
++    SECTION("selection waits for insertion and the queue ID survives reconnect") {
++        const auto revision = refresh();
++        r.q->postMessage(QueueSelectQueueItem,
++                         {{"socketId", 77}, {"packet", {{"requestId", 9}, {"mediaInfo", {{"itemId", "new"}}}}}});
++        reply(revision, Json::array({c, a, add}));
++        REQUIRE(r.clientcomm->waitFor(SendPacket, &packet, packetCommand("notifyQueueItemsChanged")));
++        CHECK(packet["exception_socket"] == 77);
++        CHECK(packet["packet"]["reason"] == "REFRESH_REQUESTED");
++        CHECK(status() == 0);
++        CHECK(status() == 0);
++        REQUIRE(r.playback->waitFor(PlaybackLocalIds, &packet));
++        CHECK(packet == Json{{"0", "a"}, {"2", "c"}, {"3", "new"}});
++        REQUIRE(r.playback->waitFor(PlaybackSetMedia, &packet));
++        CHECK(packet["mediaInfo"]["mediaId"] == "222");
++        r.q->postMessage(RequestStatusNotification, {{"socketId", 77}});
++        REQUIRE(r.clientcomm->waitFor(SendPacket, &packet, packetCommand("notifyQueueChanged")));
++        CHECK(packet["packet"]["queueInfo"]["queueId"] == "cloud");
++    }
++    SECTION("a late gapless swap cannot undo a reorder") {
++        REQUIRE(r.requestNext() == "1");
++        reply(refresh(), Json::array({a, c, {{"id", "b"}, {"mediaId", "101"}}}));
++        REQUIRE(r.playback->waitFor(PlaybackReplaceNextMedia, &packet));
++        CHECK(packet["index"] == 2);
++        r.q->postMessage(QueueReplaceNextResult, {{"mediaSeqNo", r.seq}, {"ok", false}});
++        r.handOver();
++        REQUIRE(r.playback->waitFor(PlaybackSetMedia, &packet));
++        CHECK(packet["mediaInfo"]["mediaId"] == "102");
++    }
++    SECTION("stale and malformed replies leave the old order intact") {
++        const auto stale = refresh();
++        const auto latest = refresh();
++        reply(stale, Json::array({c}));
++        reply(latest, Json::array({a, a}));
++        CHECK(status() == 1003);
++        CHECK(status() != 0);
++        CHECK(r.requestNext() == "1");
++    }
++    SECTION("a local append supersedes a pending read") {
++        const auto stale = refresh();
++        r.q->postMessage(QueueLocalAppend, {{"requestId", 9}, {"items", Json::array({add["item"]})}, {"at", "next"}});
++        reply(stale, Json::array({c}));
++        CHECK(status() == 1003);
++        CHECK(r.requestNext() == "3");
++    }
++    SECTION("empty queue cancels pending next and stops playback") {
++        const auto revision = refresh();
++        r.q->postMessage(QueueNext, phone);
++        reply(revision, Json::array());
++        CHECK(status() == 0);
++        CHECK(status() == 1004);
++        REQUIRE(r.speaker->waitFor(SendPacket, &packet, [](const Json& j) {
++            return j["packet"]["command"] == "notifyLocalQueue" && j["packet"]["active"] == false;
++        }));
++    }
++    SECTION("a foreign queue ID is refused") {
++        r.q->postMessage(QueueRefreshQueue, {{"socketId", 77}, {"packet", {{"queueId", "foreign"}}}});
++        CHECK(status() != 0);
++    }
++}
++
++TEST_CASE("a phone joins a published voice queue and selects a specific occurrence of a track") {
++    auto manager = std::make_shared<core::ServiceManager>();
++    auto q = std::make_shared<queue::QueueManager>();
++    auto playback = std::make_shared<Recorder>(core::service::playback);
++    auto client = std::make_shared<Recorder>(core::service::clientcomm);
++    auto speaker = std::make_shared<Recorder>(core::service::speaker);
++    auto music = std::make_shared<Recorder>(core::service::music);
++    for (auto s : std::vector<std::shared_ptr<core::Service>>{client, q, playback, speaker, music})
++        manager->registerService(s);
++    manager->startAll();
++    Json list = Json::array();
++    for (int id : {100, 101, 100})
++        list.push_back({{"ref", "tidal:track:" + std::to_string(id)}});
++    const Json load{{"requestId", 1}, {"items", list}, {"repeat", "all"}, {"start_index", 1}};
++    const Json join{{"socketId", 77}};
++    const auto publish = [&](const Json& request, const std::string& id) {
++        q->postMessage(core::msg::QueuePublished,
++                       {{"revision", request.at("revision")},
++                        {"reply", {{"ok", true}, {"result", {{"queueId", id}, {"itemIds", {"a", "b", "c"}}}}}}});
++    };
++    q->postMessage(core::msg::QueueLoadLocalList, load);
++    Json request, packet;
++    REQUIRE(music->waitFor(core::msg::MusicPublishQueue, &request));
++    CHECK(request["tracks"] == Json::array({"100", "101", "100"}));
++    CHECK(request["position"] == 1);
++    REQUIRE(playback->waitFor(core::msg::PlaybackPlay));  // no dependency on Connect
++    REQUIRE(playback->waitFor(core::msg::PlaybackSetMedia));
++
++    SECTION("out-of-order completion cannot replace a newer list") {
++        q->postMessage(core::msg::QueueLoadLocalList, load);
++        Json newer;
++        REQUIRE(music->waitFor(core::msg::MusicPublishQueue, &newer));
++        publish(request, "stale");
++        publish(newer, "current");
++        REQUIRE(client->waitFor(core::msg::SendPacket, &packet, packetCommand("notifyQueueChanged")));
++        CHECK(packet["packet"]["queueInfo"]["queueId"] == "current");
++    }
++    SECTION("a failed upload can be retried on join and a stale selection is rejected") {
++        q->postMessage(core::msg::QueuePublished, {{"revision", request["revision"]}, {"reply", {{"ok", false}}}});
++        q->postMessage(core::msg::RequestStatusNotification, join);
++        REQUIRE(music->waitFor(core::msg::MusicPublishQueue, &request));
++        publish(request, "published");
++        REQUIRE(client->waitFor(core::msg::SendPacket, &packet, packetCommand("notifyQueueChanged")));
++        CHECK(packet["packet"]["queueInfo"]["repeatMode"] == "ALL");
++        REQUIRE(playback->waitFor(core::msg::PlaybackLocalIds, &packet,
++                                  [](const Json& j) { return !j.empty(); }));
++        CHECK(packet["1"] == "b");
++        q->postMessage(core::msg::RequestStatusNotification, join);
++        REQUIRE(client->waitFor(core::msg::SendPacket, &packet, packetCommand("notifyQueueChanged")));
++        CHECK(packet["packet"]["queueInfo"]["queueId"] == "published");
++        const auto select = [&](const char* id) {
++            q->postMessage(core::msg::QueueSelectQueueItem,
++                           {{"socketId", 77}, {"packet", {{"requestId", 8}, {"mediaInfo", {{"itemId", id}}}}}});
++        };
++        select("stale");
++        REQUIRE(client->waitFor(core::msg::SendPacket, &packet, packetCommand("notifyRequestResult")));
++        CHECK(packet["packet"]["resultCode"] != 0);
++        select("c");
++        REQUIRE(playback->waitFor(core::msg::PlaybackSetMedia, &packet));
++        CHECK(packet["mediaInfo"]["itemId"] == "2");
++        CHECK(packet["mediaInfo"]["mediaId"] == "100");
++        REQUIRE(client->waitFor(core::msg::SendPacket, &packet, packetCommand("notifyRequestResult")));
++        CHECK(packet["packet"]["resultCode"] == 0);
++        q->postMessage(core::msg::QueueLocalAppend, {{"requestId", 9}, {"items", list}, {"at", "next"}});
++        REQUIRE(music->waitFor(core::msg::MusicPublishQueue, &packet));
++        CHECK(packet["tracks"].size() == 6);
++        CHECK(packet["position"] == 2);
++    }
++    manager->finishAll();
 +}
 diff --git a/tests/speaker_test.cpp b/tests/speaker_test.cpp
 index 1b04023..97f2071 100644

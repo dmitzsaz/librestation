@@ -25,7 +25,8 @@ mkdir -p "$OUT"
 if [ -n "${TCNG_SRC:-}" ]; then
   SRC=$TCNG_SRC
 else
-  SRC=$OUT/tidal-connect-ng
+  # Keep the checkout separate from the executable copied to $OUT/tidal-connect-ng.
+  SRC=$OUT/tcng-upstream
   [ -d "$SRC/.git" ] || git clone -q "$UPSTREAM" "$SRC"
   git -C "$SRC" cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null || git -C "$SRC" fetch -q "$UPSTREAM"
   git -C "$SRC" checkout -q -f "$BASE_COMMIT"
