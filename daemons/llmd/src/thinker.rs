@@ -11,6 +11,7 @@ use crate::session::END_SESSION;
 use crate::xsearch::XSearch;
 use serde_json::{json, Value};
 use std::io::BufRead;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -285,6 +286,7 @@ impl Thinker {
         recent: &[Turn],
         context: &str,
         mcp: &crate::mcp::Catalog,
+        cancelled: &AtomicBool,
     ) -> Result<Answer, String> {
         let mut prompt = String::new();
         if !recent.is_empty() {
@@ -331,6 +333,9 @@ impl Thinker {
             json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": prompt }] }),
         ];
         for round in 0.. {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("conversation closed".into());
+            }
             let tools = if round < MAX_TOOL_ROUNDS {
                 tools(self.x.keys.tweets_ready(), self.x.keys.users_ready())
             } else {
@@ -363,6 +368,9 @@ impl Thinker {
                         }
                     }
                     Some("function_call") => {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err("conversation closed".into());
+                        }
                         called = true;
                         let (name, args, call_id) = (
                             it["name"].as_str().unwrap_or(""),

@@ -52,6 +52,7 @@ use serde_json::{json, Value};
 use session::{Channel, LiveSession, LoopbackFactory, SessionEvent, SessionFactory};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -247,7 +248,9 @@ struct Daemon {
     factory: Box<dyn SessionFactory>,
     thinker: Option<Arc<Thinker>>,
     mcp: mcp::Registry,
-    announcement: Option<ls_mcp::Outcome>,
+    announcement: Option<&'static str>,
+    last_error: Option<&'static str>,
+    cancelled: Arc<AtomicBool>,
     next_announcement: Instant,
     dnd: bool,
     /// The start-of-conversation sound (mono samples, rate) and the player still playing it.
@@ -469,6 +472,7 @@ impl Daemon {
                 self.open_session();
             }
             Cmd::CloseSession => {
+                self.cancelled.store(true, Ordering::Release);
                 if let Some(mut s) = self.session.take() {
                     s.close();
                 }
@@ -527,7 +531,9 @@ impl Daemon {
         match self.factory.open(&brief) {
             Ok(mut s) => {
                 self.gen += 1;
+                self.cancelled = Arc::new(AtomicBool::new(false));
                 if self.announcement.is_none() {
+                    self.last_error = None;
                     let pre: Vec<i16> = self.preroll.iter().copied().collect();
                     s.send_audio(&pre);
                 }
@@ -623,9 +629,13 @@ impl Daemon {
         let recent: Vec<Turn> = self.history.iter().cloned().collect();
         let context = format!("{}{}", persona(&self.cfg), self.place_text());
         let mcp = self.mcp.snapshot();
+        let cancelled = self.cancelled.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let result = t.answer(&text, &recent, &context, &mcp);
+            let result = t.answer(&text, &recent, &context, &mcp, &cancelled);
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
             match &result {
                 Ok(Answer::Speak(a)) => {
                     log::info!("thought ({:.1}s): {a}", started.elapsed().as_secs_f32())
@@ -702,13 +712,38 @@ impl Daemon {
                 self.next_announcement = now + Duration::from_secs(15);
                 self.api
                     .emit("assistant.mcp_completion", json!({"outcome":outcome}));
-                self.announcement = Some(outcome);
+                // No text from an event is interpreted as a prompt.
+                self.announcement = Some(match outcome {
+                    ls_mcp::Outcome::Completed => "Задача в T3 Code выполнена.",
+                    ls_mcp::Outcome::Failed => "Задача в T3 Code завершилась с ошибкой.",
+                    ls_mcp::Outcome::Interrupted => "Выполнение задачи в T3 Code прервано.",
+                    ls_mcp::Outcome::Cancelled => "Задача в T3 Code отменена.",
+                });
                 self.input(Input::Activate);
             }
         }
         let events = self.session.as_mut().map(|s| s.poll()).unwrap_or_default();
+        // A filter event can share a batch with a delegation, audio or a socket
+        // close. Discard the whole batch and stop further tools for that turn.
+        if events.contains(&SessionEvent::ContentFiltered) {
+            log::warn!("GPT-Live stopped generation (content_filter)");
+            self.last_error = Some("content_filter");
+            self.api
+                .emit("assistant.error", json!({"code":"content_filter"}));
+            let notify = self.announcement.is_none();
+            self.input(Input::Closed(true));
+            if notify && self.assistant.can_announce(self.dnd) {
+                // One status message in a clean, microphone-free session. No
+                // transcript, buffered speech or previous reply is resubmitted.
+                self.announcement =
+                    Some("Голосовой сервис остановил ответ из-за фильтра содержимого.");
+                self.input(Input::Activate);
+            }
+            return;
+        }
         for e in events {
             match e {
+                SessionEvent::ContentFiltered => unreachable!(),
                 SessionEvent::EndSession => {
                     log::info!("end_session delegated by the voice");
                     // Discard the rest of the batch, including any queued reply audio.
@@ -717,15 +752,7 @@ impl Daemon {
                 SessionEvent::Ready => {
                     log::info!("conversation started");
                     self.input(Input::Ready);
-                    if let Some(outcome) = self.announcement {
-                        // Only fixed text derived from the validated outcome reaches the voice.
-                        // The callback cannot provide a prompt or invoke a tool.
-                        let text = match outcome {
-                            ls_mcp::Outcome::Completed => "Задача в T3 Code выполнена.",
-                            ls_mcp::Outcome::Failed => "Задача в T3 Code завершилась с ошибкой.",
-                            ls_mcp::Outcome::Interrupted => "Выполнение задачи в T3 Code прервано.",
-                            ls_mcp::Outcome::Cancelled => "Задача в T3 Code отменена.",
-                        };
+                    if let Some(text) = self.announcement {
                         self.input(Input::UserTurn);
                         if let Some(session) = self.session.as_mut() {
                             session.append(text, Channel::Speak, None);
@@ -1357,6 +1384,8 @@ fn main() {
         thinker,
         mcp: mcp::Registry::default(),
         announcement: None,
+        last_error: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
         next_announcement: Instant::now(),
         dnd: true,
         debug,
@@ -1402,6 +1431,7 @@ fn main() {
                         "state": d.assistant.state,
                         "focus": d.focus_token.map(|(_, t)| t),
                         "delegations": d.assistant.delegations(),
+                        "last_error": d.last_error,
                         "history": d.history.iter().map(|t| json!({ "user": t.user, "text": t.text })).collect::<Vec<_>>(),
                     })),
                     "assistant.activate" => {

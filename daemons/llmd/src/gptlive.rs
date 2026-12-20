@@ -741,6 +741,11 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
             "closed by the service: {}",
             s(&v["reason"])
         ))],
+        "error"
+            if v["error"]["code"] == "content_filter" || v["error"]["type"] == "content_filter" =>
+        {
+            vec![SessionEvent::ContentFiltered]
+        }
         "error" => {
             log::warn!(
                 "gpt-live error: {}",
@@ -843,6 +848,22 @@ mod tests {
                 [SessionEvent::UserTurn(_) | SessionEvent::AssistantTurn(_)]
             ));
         }
+    }
+
+    #[test]
+    fn moderation_is_an_explicit_stop_not_a_generic_socket_error() {
+        let started = AtomicBool::new(true);
+        for error in [
+            json!({"code":"content_filter"}),
+            json!({"type":"content_filter"}),
+        ] {
+            let payload = json!({"type":"error","error":error});
+            assert_eq!(
+                parse_event(payload.to_string().as_bytes(), &started),
+                [SessionEvent::ContentFiltered]
+            );
+        }
+        assert!(parse_event(br#"{"type":"error","error":{"code":"invalid_request_error","message":"content_filter"}}"#, &started).is_empty());
     }
 
     #[test]

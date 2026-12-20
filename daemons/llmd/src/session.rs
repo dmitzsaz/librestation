@@ -28,6 +28,8 @@ pub enum SessionEvent {
     Delegation { id: String, text: String },
     /// End now, without playing a farewell or waiting for quiet.
     EndSession,
+    /// GPT-Live stopped generation. Do not retry the request or deliver its delegation.
+    ContentFiltered,
     /// The session ended (by the server or a broken connection).
     Closed(String),
 }
