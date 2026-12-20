@@ -40,7 +40,10 @@ const VOICED: &[(u64, u64)] = &[
 fn replay(mut tick: impl FnMut(&mut Weather, u64)) {
     let mut w = Weather::default();
     w.request("Какая погода?");
-    w.forecast("Сейчас +8 °C. Облачно. Вечером дождь. А завтра ясно.");
+    w.forecast(
+        "Сейчас +8 °C. Облачно. Вечером дождь. А завтра ясно.",
+        false,
+    );
     for now in (0..7800).step_by(20) {
         for &(received, start, part) in EVENTS {
             if now == received {
@@ -91,14 +94,14 @@ fn only_spoken_forecasts_get_pictures() {
     ] {
         let mut w = Weather::default();
         w.request(question);
-        w.forecast("Ясно, включаю Дождь.");
+        w.forecast("Ясно, включаю Дождь.", false);
         w.fragment(200, 400, "Ясно, включаю Дождь.");
         w.voice(1000);
         assert_eq!(w.turn.picture(1000), None);
     }
     let mut w = Weather::default();
     w.request("А завтра?");
-    w.forecast("Завтра минус три градуса, снег.");
+    w.forecast("Завтра минус три градуса, снег.", false);
     w.voice(1000);
     assert_eq!(w.turn.picture(1000), None);
     w.fragment(100, 300, "Снег");
@@ -114,7 +117,7 @@ fn preamble_stale_events_and_negated_conditions() {
     w.fragment(20, 220, "Сейчас посмотрю");
     w.voice(1000);
     w.done();
-    w.forecast("Облачно, без дождя. Снега не будет.");
+    w.forecast("Облачно, без дождя. Снега не будет.", false);
     w.fragment(60, 260, "Об");
     w.created();
     w.fragment(60, 260, "Об"); // duplicate
@@ -141,6 +144,52 @@ fn preamble_stale_events_and_negated_conditions() {
 }
 
 #[test]
+fn forecast_tool_identifies_a_condition_without_a_temperature() {
+    let mut w = Weather::default();
+    w.request("А там?");
+    w.forecast("Пасмурно, без дождя.", true);
+    w.fragment(200, 400, "Пасмурно, без дождя.");
+    w.created();
+    w.voice(1020);
+    assert_eq!(w.turn.picture(1020), Some((Cloud, 0)));
+}
+
+#[test]
+fn location_correction_and_second_lookup_during_playback() {
+    let mut w = Weather::default();
+    // The correction is a new user turn, without the original weather query.
+    w.request("В другом городе");
+    w.forecast(
+        "Завтра облачно, без дождя. Днём около восемнадцати градусов, ночью около десяти.",
+        false,
+    );
+    w.fragment(200, 400, "Завтра");
+    w.created();
+    w.voice(1000);
+    w.fragment(600, 800, " обла");
+    w.fragment(800, 1000, "чно, без дождя.");
+    w.voice(1600);
+    assert_eq!(w.turn.picture(1600), Some((Cloud, 0)));
+    w.fragment(1200, 1400, " Днём около восем");
+    // A second delegation returns in the middle of a word in the first answer.
+    w.forecast("Вечером дождь.", false);
+    w.voice(2100);
+    assert_eq!(w.turn.picture(2100), Some((Cloud, 500)));
+    w.fragment(1600, 1800, "надцати градусов,");
+    w.voice(2600);
+    assert_eq!(w.turn.picture(2600), Some((Temperature(18), 0)));
+    w.fragment(2200, 2400, " ночью около деся");
+    w.fragment(2600, 2800, "ти.");
+    w.voice(3600);
+    assert_eq!(w.turn.picture(3600), Some((Temperature(10), 0)));
+    w.done();
+    w.fragment(0, 200, "Дождь");
+    w.created();
+    w.voice(5000);
+    assert_eq!(w.turn.picture(5000), Some((Rain, 0)));
+}
+
+#[test]
 fn reads_forecasts_and_avoids_unrelated_numbers() {
     let scenes = |s: &str| {
         let mut words = text::Words::default();
@@ -159,6 +208,11 @@ fn reads_forecasts_and_avoids_unrelated_numbers() {
         scenes("Юго-западный ветер 8 м/с, влажность 60%, 755 мм."),
         [Wind]
     );
+    assert_eq!(
+        scenes("От пяти градусов ночью до двадцати трёх днём. Ветер до десяти метров в секунду."),
+        [Temperature(5), Temperature(23), Wind]
+    );
+    assert!(scenes("Днём около десяти часов, ночью до пяти процентов.").is_empty());
     assert_eq!(
         scenes("Переменная облачность, облачно с прояснениями."),
         [PartlyCloudy, PartlyCloudy]
@@ -185,7 +239,7 @@ fn split_numbers_never_flash_a_partial_value() {
     );
     let mut w = Weather::default();
     w.request("Какая погода?");
-    w.forecast("Минус двадцать");
+    w.forecast("Минус двадцать", false);
     w.fragment(40, 240, "Минус");
     w.voice(2000);
     assert_eq!(w.turn.picture(2000), Some((Temperature(-20), 0)));
@@ -234,12 +288,29 @@ fn replay_on_maind() {
         }
     });
     let mut w = Weather::default();
-    w.request("Погода");
-    w.fragment(200, 400, "Облачно");
+    w.request("В другом городе");
+    w.forecast(
+        "Облачно, без дождя. Днём около восемнадцати градусов, ночью около десяти.",
+        true,
+    );
+    w.fragment(200, 400, "Облачно, без дождя.");
+    w.created();
     w.voice(100);
     w.render(100);
     std::thread::sleep(Duration::from_millis(150));
     check(Some((Cloud, 0)));
+    w.fragment(600, 800, " Днём около восем");
+    w.forecast("Позже дождь.", true);
+    w.fragment(800, 1000, "надцати градусов,");
+    w.voice(700);
+    w.render(700);
+    std::thread::sleep(Duration::from_millis(150));
+    check(Some((Temperature(18), 0)));
+    w.fragment(1200, 1400, " ночью около десяти.");
+    w.voice(1300);
+    w.render(1300);
+    std::thread::sleep(Duration::from_millis(150));
+    check(Some((Temperature(10), 0)));
     drop(w); // interrupted before the next audio packet
     std::thread::sleep(Duration::from_millis(150));
     check(None);

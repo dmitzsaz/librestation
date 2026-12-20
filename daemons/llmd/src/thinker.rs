@@ -42,6 +42,8 @@ pub struct Turn {
 
 pub enum Answer {
     Speak(String),
+    /// A successful forecast lookup also identifies location-only follow-ups.
+    Forecast(String),
     EndSession,
 }
 
@@ -373,6 +375,7 @@ impl Thinker {
         let mut input = vec![
             json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": prompt }] }),
         ];
+        let mut forecast = false;
         for round in 0.. {
             if cancelled.load(Ordering::Acquire) {
                 return Err("conversation closed".into());
@@ -421,7 +424,10 @@ impl Thinker {
                         let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
                         let out = match (&mut home, name) {
                             (_, n) if n.starts_with("mcp__") && round < MAX_TOOL_ROUNDS => {
-                                mcp.call(n, &args)
+                                let result = mcp.call(n, &args);
+                                forecast |=
+                                    result.is_ok() && n.ends_with("__openmeteo_get_forecast");
+                                result
                             }
                             (Some(h), "hass_list" | "hass_control") => h.call(name, &args),
                             _ => self.tool(name, &args),
@@ -439,6 +445,8 @@ impl Thinker {
                 let spoken: String = text.trim().chars().take(SPOKEN_MAX).collect();
                 return if spoken.is_empty() {
                     Err("the model returned no text".into())
+                } else if forecast {
+                    Ok(Answer::Forecast(spoken))
                 } else {
                     Ok(Answer::Speak(spoken))
                 };

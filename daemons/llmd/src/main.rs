@@ -785,7 +785,7 @@ impl Daemon {
                 return;
             }
             match &result {
-                Ok(Answer::Speak(a)) => {
+                Ok(Answer::Speak(a) | Answer::Forecast(a)) => {
                     log::info!("thought ({:.1}s): {a}", started.elapsed().as_secs_f32())
                 }
                 Ok(Answer::EndSession) => log::info!("end_session tool called"),
@@ -799,14 +799,15 @@ impl Daemon {
         if gen != self.gen || self.session.is_none() {
             return;
         }
+        let from_forecast = matches!(result, Ok(Answer::Forecast(_)));
         let text = match result {
             Ok(Answer::EndSession) => return self.input(Input::Finished),
-            Ok(Answer::Speak(text)) => text,
+            Ok(Answer::Speak(text) | Answer::Forecast(text)) => text,
             Err(_) => {
                 "Tell the user that looking this up failed, so you cannot answer right now.".into()
             }
         };
-        self.weather.forecast(&text);
+        self.weather.forecast(&text, from_forecast);
         if let Some(s) = self.session.as_mut() {
             s.append(&text, Channel::Speak, id.as_deref());
         }

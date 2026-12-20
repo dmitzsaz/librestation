@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Screen {
-    sender: Option<SyncSender<ScreenFrame>>,
+    sender: Option<SyncSender<(Scene, ScreenFrame)>>,
     last: Option<(Scene, u64)>,
 }
 
@@ -35,12 +35,12 @@ impl Screen {
             let (tx, rx) = mpsc::sync_channel(1);
             std::thread::spawn(move || {
                 if let Err(e) = draw(rx) {
-                    log::debug!("weather display: {e}");
+                    log::warn!("weather display: {e}");
                 }
             });
             tx
         });
-        match sender.try_send(frame(scene, phase)) {
+        match sender.try_send((scene, frame(scene, phase))) {
             Err(TrySendError::Full(_)) => return,
             Err(TrySendError::Disconnected(_)) => self.sender = None,
             Ok(()) => {}
@@ -49,8 +49,8 @@ impl Screen {
     }
 }
 
-fn draw(rx: Receiver<ScreenFrame>) -> Result<(), RpcError> {
-    let Ok(mut frame) = rx.recv() else {
+fn draw(rx: Receiver<(Scene, ScreenFrame)>) -> Result<(), RpcError> {
+    let Ok((mut scene, mut frame)) = rx.recv() else {
         return Ok(());
     };
     let client = Client::connect(socket_path(services::MAIND), |_| {}, || {})
@@ -63,6 +63,7 @@ fn draw(rx: Receiver<ScreenFrame>) -> Result<(), RpcError> {
     )?;
     let lease = &grant["lease"];
     let mut renewed = Instant::now();
+    let mut previous = None;
     loop {
         if renewed.elapsed() >= Duration::from_millis(650) {
             client.call(
@@ -72,12 +73,16 @@ fn draw(rx: Receiver<ScreenFrame>) -> Result<(), RpcError> {
             )?;
             renewed = Instant::now();
         }
-        client.notify(
-            "display.show",
-            json!({"lease":lease,"pixels":frame.px.as_slice()}),
-        )?;
+        let params = json!({"lease":lease,"pixels":frame.px.as_slice()});
+        if previous != Some(scene) {
+            client.call("display.show", params, timeout)?;
+            log::info!("weather: maind accepted {scene:?}");
+            previous = Some(scene);
+        } else {
+            client.notify("display.show", params)?;
+        }
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(next) => frame = next,
+            Ok(next) => (scene, frame) = next,
             Err(_) => break,
         }
     }

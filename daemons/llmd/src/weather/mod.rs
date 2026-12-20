@@ -25,7 +25,7 @@ enum Scene {
 #[derive(Default)]
 pub struct Weather {
     requested: bool,
-    plan: Option<Vec<Scene>>,
+    next_plan: Option<Vec<Scene>>,
     turn: Turn,
     screen: screen::Screen,
 }
@@ -36,6 +36,7 @@ struct Turn {
     done: bool,
     first_text: Option<u64>,
     last_text: Option<u64>,
+    plan: Option<Vec<Scene>>,
     words: text::Words,
     // Predicted times relative to the first voiced packet.
     pending: VecDeque<(u64, Scene)>,
@@ -54,20 +55,25 @@ impl Weather {
         self.requested |= text::weather_request(text);
     }
 
-    pub fn forecast(&mut self, answer: &str) {
+    pub fn forecast(&mut self, answer: &str, from_tool: bool) {
         // A follow-up like "and tomorrow?" can omit the word weather.
         let mut words = text::Words::default();
         words.append(answer, 0);
         words.append(".", 0);
         let scenes: Vec<_> = words.scenes(None).map(|(_, scene)| scene).collect();
-        if self.requested
+        if from_tool
+            || self.requested
             || (scenes.iter().any(|s| matches!(s, Scene::Temperature(_)))
                 && scenes.iter().any(|s| !matches!(s, Scene::Temperature(_))))
         {
             self.requested = true;
-            self.plan = Some(scenes);
-            // "One moment" while the lookup was running is not the forecast.
-            self.clear_turn();
+            log::info!(
+                "weather: forecast from_tool={from_tool}, {} cues",
+                scenes.len()
+            );
+            // A second delegation can finish mid-word in the spoken answer.
+            // Its plan belongs to a later turn. Only turn boundaries reset timing.
+            self.next_plan = Some(scenes);
         }
     }
 
@@ -99,6 +105,10 @@ impl Weather {
         if turn.last_text.is_some_and(|last| start_ms <= last) {
             return;
         }
+        if turn.first_text.is_none() {
+            turn.plan = self.next_plan.clone();
+            log::info!("weather: timed transcript started");
+        }
         turn.last_text = Some(start_ms);
         let first = *turn.first_text.get_or_insert(start_ms);
         // Observed 200 ms bins generally lead the spoken word. A single bin
@@ -113,7 +123,7 @@ impl Weather {
         // "дождя" → "дождя не будет"). Already queued cues stay committed.
         turn.pending = turn
             .words
-            .scenes(self.plan.as_deref())
+            .scenes(turn.plan.as_deref())
             .filter(|(at, _)| turn.committed.is_none_or(|last| *at > last))
             .collect();
     }
