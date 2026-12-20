@@ -13,6 +13,7 @@ const BODY_LIMIT: u64 = 2 << 20;
 const VOICE_LIMIT: usize = 12000;
 const ACCEPT: &str = "application/json, text/event-stream";
 const BAD_REPLY: &str = "invalid or oversized MCP response";
+const SETUP_RETRIES: u8 = 2;
 
 #[derive(Clone, Serialize)]
 pub struct Tool {
@@ -157,6 +158,7 @@ impl Session {
                 "clientInfo":{"name":"librestation","version":env!("CARGO_PKG_VERSION")}
             }),
             deadline,
+            SETUP_RETRIES,
         )?;
         let version = init["protocolVersion"].as_str().ok_or(BAD_REPLY)?;
         if !matches!(version, VERSION | "2025-06-18" | "2025-03-26") {
@@ -167,6 +169,7 @@ impl Session {
         s.post(
             &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             deadline,
+            SETUP_RETRIES,
         )?;
         if !init["capabilities"]["tools"].is_object() {
             return Err("server does not provide MCP tools".into());
@@ -197,7 +200,7 @@ impl Session {
         let mut seen = HashSet::new();
         let mut size = 0;
         for _ in 0..32 {
-            let result = self.rpc("tools/list", params.clone(), deadline)?;
+            let result = self.rpc("tools/list", params.clone(), deadline, SETUP_RETRIES)?;
             for item in result["tools"].as_array().ok_or(BAD_REPLY)? {
                 let Some(name) = item["name"].as_str() else {
                     continue;
@@ -245,10 +248,30 @@ impl Session {
     }
 
     pub fn call(&mut self, name: &str, arguments: &Value) -> Result<String> {
-        output(&self.invoke(name, arguments)?, false)
+        let deadline = Instant::now() + self.server.timeout();
+        output(&self.invoke(name, arguments, deadline, 0)?, false)
     }
 
-    fn invoke(&mut self, name: &str, arguments: &Value) -> Result<Value> {
+    /// Only for a locally allowlisted, side-effect-free lookup. Reconnect once
+    /// on a broken connection while waiting for HTTP headers. Never infer this
+    /// permission from server-provided descriptions or tool annotations.
+    pub fn read_only_until(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        deadline: Instant,
+    ) -> Result<String> {
+        let end = deadline.min(Instant::now() + self.server.timeout());
+        output(&self.invoke(name, arguments, end, 1)?, true)
+    }
+
+    fn invoke(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        deadline: Instant,
+        retries: u8,
+    ) -> Result<Value> {
         if !arguments.is_object() {
             return Err("MCP arguments must be a JSON object".into());
         }
@@ -258,7 +281,8 @@ impl Session {
         self.rpc(
             "tools/call",
             json!({"name":name,"arguments":arguments}),
-            Instant::now() + self.server.timeout(),
+            deadline,
+            retries,
         )
     }
 
@@ -267,7 +291,8 @@ impl Session {
         name: &str,
         arguments: &Value,
     ) -> Result<(String, Option<String>)> {
-        let result = self.invoke(name, arguments)?;
+        let deadline = Instant::now() + self.server.timeout();
+        let result = self.invoke(name, arguments, deadline, 0)?;
         let text = output(&result, true)?;
         let run = result["structuredContent"]["runId"]
             .as_str()
@@ -281,13 +306,13 @@ impl Session {
         Ok((text, run))
     }
 
-    fn post(&mut self, msg: &Value, deadline: Instant) -> Result<Response<ureq::Body>> {
+    fn post(
+        &mut self,
+        msg: &Value,
+        deadline: Instant,
+        mut retries: u8,
+    ) -> Result<Response<ureq::Body>> {
         let method = msg["method"].as_str().unwrap_or("request");
-        let reconnectable = matches!(
-            method,
-            "initialize" | "notifications/initialized" | "tools/list" | "events/stream"
-        );
-        let mut retries = 0;
         let mut rejected = false;
         let mut refreshed = false;
         loop {
@@ -332,12 +357,11 @@ impl Session {
             if let Some(version) = &self.version {
                 request = request.header("MCP-Protocol-Version", version);
             }
-            // The relay can close a connection during setup. Reconnect
-            // within the original deadline, never replay a tools/call on EOF.
+            // All attempts share the original deadline. Ordinary tool calls
+            // have zero retries: a lost response does not imply a failed write.
             let response = match request.send_json(msg) {
                 Err(ureq::Error::Io(e))
-                    if reconnectable
-                        && retries < 2
+                    if retries > 0
                         && matches!(
                             e.kind(),
                             std::io::ErrorKind::UnexpectedEof
@@ -346,7 +370,7 @@ impl Session {
                                 | std::io::ErrorKind::BrokenPipe
                         ) =>
                 {
-                    retries += 1;
+                    retries -= 1;
                     continue;
                 }
                 Err(e) => return Err(format!("MCP {method}: {}", transport(e))),
@@ -378,11 +402,17 @@ impl Session {
         }
     }
 
-    fn rpc(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
+    fn rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        retries: u8,
+    ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        let mut response = self.post(&msg, deadline)?;
+        let mut response = self.post(&msg, deadline, retries)?;
         let sse = response
             .headers()
             .get("content-type")
@@ -472,7 +502,7 @@ pub fn follow(
             "io.modelcontextprotocol/clientInfo":{"name":"librestation","version":env!("CARGO_PKG_VERSION")}
         }
     }});
-    let response = s.post(&msg, Instant::now() + server.timeout())?;
+    let response = s.post(&msg, Instant::now() + server.timeout(), SETUP_RETRIES)?;
     let mut active = false;
     read_events(
         BufReader::new(

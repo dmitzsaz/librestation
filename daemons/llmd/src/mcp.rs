@@ -105,6 +105,14 @@ impl Runs {
     }
 }
 
+fn weather_lookup(server: &str, tool: &str) -> bool {
+    server == "open-meteo"
+        && matches!(
+            tool,
+            "openmeteo_search_locations" | "openmeteo_get_forecast"
+        )
+}
+
 fn serve(
     worker: Weak<Worker>,
     store: Store,
@@ -147,7 +155,13 @@ fn serve(
             if Instant::now() >= call.deadline {
                 continue;
             }
-            let result = s.call_tracked(&call.name, &call.args).map(|(text, run)| {
+            let result = if weather_lookup(&name, &call.name) {
+                s.read_only_until(&call.name, &call.args, call.deadline)
+                    .map(|text| (text, None))
+            } else {
+                s.call_tracked(&call.name, &call.args)
+            };
+            let result = result.map(|(text, run)| {
                 if let Some(id) = run.filter(|_| server.wake.tracks_launch(&call.name)) {
                     w.state.lock().unwrap().runs.started(id);
                 }
@@ -379,6 +393,15 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::assistant::{Assistant, Input};
+
+    #[test]
+    fn only_known_open_meteo_reads_can_reconnect() {
+        assert!(weather_lookup("open-meteo", "openmeteo_get_forecast"));
+        assert!(weather_lookup("open-meteo", "openmeteo_search_locations"));
+        assert!(!weather_lookup("other", "openmeteo_get_forecast"));
+        assert!(!weather_lookup("open-meteo", "openmeteo_set_location"));
+        assert!(!weather_lookup("open-meteo", "t3_thread_launch"));
+    }
 
     #[test]
     fn filter_own_jobs_once_and_wait_for_idle_unmuted_speaker() {

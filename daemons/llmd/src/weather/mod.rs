@@ -2,6 +2,8 @@
 //! and PCM travel independently. Align each answer at its first voiced packet,
 //! then switch pictures when that packet reaches the player, even under buffering.
 
+#[cfg(test)]
+mod scenarios;
 mod screen;
 #[cfg(test)]
 mod tests;
@@ -12,14 +14,27 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
     Temperature(i8),
+    /// Signed tenths of a degree, rendered with compact digits.
+    Tenths(i16),
     Cloud,
     PartlyCloudy,
     Sun,
     Rain,
     Snow,
+    Precipitation,
     Thunder,
     Fog,
     Wind,
+}
+
+impl Scene {
+    fn degrees(self) -> Option<i8> {
+        match self {
+            Self::Temperature(n) => Some(n),
+            Self::Tenths(n) => Some((n / 10) as i8),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -63,8 +78,8 @@ impl Weather {
         let scenes: Vec<_> = words.scenes(None).map(|(_, scene)| scene).collect();
         if from_tool
             || self.requested
-            || (scenes.iter().any(|s| matches!(s, Scene::Temperature(_)))
-                && scenes.iter().any(|s| !matches!(s, Scene::Temperature(_))))
+            || (scenes.iter().any(|s| s.degrees().is_some())
+                && (scenes.iter().any(|s| s.degrees().is_none()) || text::weather_request(answer)))
         {
             self.requested = true;
             log::info!(
@@ -121,11 +136,23 @@ impl Weather {
         turn.words.append(part, offset);
         // Re-evaluate unfinished words ("двадцать" → "двадцать три",
         // "дождя" → "дождя не будет"). Already queued cues stay committed.
+        let mut earliest = 0;
         turn.pending = turn
             .words
             .scenes(turn.plan.as_deref())
+            // A fragment such as "ясно, п" starts two cues. Give them
+            // distinct positions so the committed icon cannot eat the next
+            // word, and leave time for the transition to finish.
+            .map(|(at, scene)| {
+                let at = at.max(earliest);
+                earliest = at.saturating_add(360);
+                (at, scene)
+            })
             .filter(|(at, _)| turn.committed.is_none_or(|last| *at > last))
             .collect();
+        // The text completing a word may trail the last voiced packet. A cue
+        // already due on that packet must not wait for speech that never comes.
+        turn.queue_due();
     }
 
     /// Called only on voiced audio, so a mark inside a pause waits for speech.
@@ -134,19 +161,9 @@ impl Weather {
             return;
         }
         let turn = &mut self.turn;
-        let first = *turn.first_voice.get_or_insert(queued_ms);
+        turn.first_voice.get_or_insert(queued_ms);
         turn.last_voice = Some(queued_ms);
-        let elapsed = queued_ms.saturating_sub(first);
-        while let Some(&(offset, scene)) = turn.pending.front() {
-            if offset > elapsed {
-                break;
-            }
-            turn.pending.pop_front();
-            turn.committed = Some(offset);
-            if elapsed - offset < 1200 {
-                turn.ready.push_back((queued_ms, scene));
-            }
-        }
+        turn.queue_due();
     }
 
     pub fn render(&mut self, played_ms: u64) {
@@ -161,6 +178,23 @@ impl Weather {
 }
 
 impl Turn {
+    fn queue_due(&mut self) {
+        let (Some(first), Some(last)) = (self.first_voice, self.last_voice) else {
+            return;
+        };
+        let elapsed = last.saturating_sub(first);
+        while let Some(&(offset, scene)) = self.pending.front() {
+            if offset > elapsed {
+                break;
+            }
+            self.pending.pop_front();
+            self.committed = Some(offset);
+            if elapsed - offset < 1200 {
+                self.ready.push_back((last, scene));
+            }
+        }
+    }
+
     fn picture(&mut self, played_ms: u64) -> Option<(Scene, u64)> {
         while self.ready.front().is_some_and(|(at, _)| *at <= played_ms) {
             self.visible = self.ready.pop_front();

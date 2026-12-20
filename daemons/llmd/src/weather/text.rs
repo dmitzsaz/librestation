@@ -38,6 +38,17 @@ pub(super) fn weather_request(text: &str) -> bool {
         "гроза",
         "ветрено",
         "заморозки",
+        "холоднее",
+        "холодно",
+        "теплее",
+        "жарче",
+        "жарко",
+        "мороз",
+        "морозы",
+        "морозило",
+        "похолодает",
+        "потеплеет",
+        "метеостанции",
         "пасмурно",
         "облачно",
         "солнечно",
@@ -67,6 +78,7 @@ pub(super) fn weather_request(text: &str) -> bool {
 pub(super) struct Words {
     tokens: Vec<(u64, String)>,
     in_word: bool,
+    decimal_point: bool,
     bytes: usize,
 }
 
@@ -78,6 +90,20 @@ impl Words {
             return;
         }
         for c in part.to_lowercase().replace('ё', "е").chars() {
+            // Join 12,5 and 12.5 even across fragments, but keep the comma
+            // in "12, затем" as a clause boundary.
+            let decimal = self.decimal_point && c.is_ascii_digit();
+            self.decimal_point = matches!(c, ',' | '.')
+                && self.in_word
+                && self
+                    .tokens
+                    .last()
+                    .is_some_and(|(_, w)| w.bytes().all(|b| b.is_ascii_digit()));
+            if decimal {
+                self.tokens.pop();
+                self.tokens.last_mut().unwrap().1.push('.');
+                self.in_word = true;
+            }
             if c.is_alphanumeric() {
                 if !self.in_word {
                     self.tokens.push((at, String::new()));
@@ -88,8 +114,8 @@ impl Words {
                 self.in_word = false;
                 match c {
                     '−' | '-' => self.tokens.push((at, "-".into())),
-                    '+' | '°' => self.tokens.push((at, c.into())),
-                    ',' | '.' | '!' | '?' | ';' | ':' => self.tokens.push((at, ".".into())),
+                    '+' | '°' | '%' | ':' => self.tokens.push((at, c.into())),
+                    ',' | '.' | '!' | '?' | ';' => self.tokens.push((at, ".".into())),
                     _ => {}
                 }
             }
@@ -105,7 +131,7 @@ impl Words {
             .enumerate()
             .filter_map(move |(i, (at, _))| {
                 if let Some(value) = self.temperature(i, plan.unwrap_or_default()) {
-                    return Some((*at, Scene::Temperature(value)));
+                    return Some((*at, value));
                 }
                 let mut condition = self.condition(i)?;
                 if self.negated(i) {
@@ -154,14 +180,26 @@ impl Words {
             "дождь" | "дожди" | "дождя" | "дождей" | "дождиком" | "дождик" | "дождем"
             | "дождливо" | "ливень" | "ливни" | "морось" | "моросит" | "rain" | "rainy"
             | "showers" => Scene::Rain,
-            "снег" | "снега" | "снегом" | "снегопад" | "снежно" | "snow" | "snowy" => {
+            "снежная" | "снежной" | "снежную"
+                if matches!(
+                    self.word(i + 1),
+                    "крупа" | "крупы" | "крупой" | "крупу" | "метель"
+                ) =>
+            {
                 Scene::Snow
             }
+            "снег" | "снега" | "снегом" | "снегопад" | "снежно" | "метель" | "вьюга" | "пурга"
+            | "град" | "snow" | "snowy" | "sleet" => Scene::Snow,
+            "осадки" | "осадками" | "precipitation" => Scene::Precipitation,
             "гроза" | "гроз" | "грозы" | "грозой" | "грозами" | "молнии" | "thunderstorm" => {
                 Scene::Thunder
             }
-            "туман" | "туманно" | "дымка" | "fog" | "foggy" => Scene::Fog,
-            "ветер" | "ветрено" | "ветреная" | "windy" => Scene::Wind,
+            "туман" | "туманно" | "дымка" | "тумана" | "fog" | "foggy" => {
+                Scene::Fog
+            }
+            "ветер" | "ветра" | "ветрено" | "ветреная" | "windy" => {
+                Scene::Wind
+            }
             _ => return None,
         })
     }
@@ -182,13 +220,69 @@ impl Words {
                     "без" | "нет" | "ни" | "не" | "никаких" | "no" | "without"
                 )
             })
-            || matches!(
-                self.word(i + 1),
-                "нет" | "не" | "исключен" | "маловероятен" | "маловероятны"
-            )
+            || self.tokens[i + 1..]
+                .iter()
+                .take(4)
+                .take_while(|(_, w)| !matches!(w.as_str(), "." | "но" | "а" | "и"))
+                .any(|(_, w)| {
+                    matches!(
+                        w.as_str(),
+                        "нет" | "не" | "исключен" | "маловероятен" | "маловероятны"
+                    )
+                })
     }
 
-    fn temperature(&self, i: usize, plan: &[Scene]) -> Option<i8> {
+    // A value without a unit is common in speech, especially after "ощущается"
+    // and when a degree unit was already given. Keep context within one clause.
+    fn temperature_context(&self, i: usize) -> bool {
+        for (_, word) in self.tokens[..i].iter().rev().take(7) {
+            match word.as_str() {
+                "."
+                | ":"
+                | "влажность"
+                | "давление"
+                | "осадков"
+                | "осадки"
+                | "ветер"
+                | "ветра"
+                | "порывы"
+                | "порывами"
+                | "скорость"
+                | "вероятность"
+                | "видимость"
+                | "дождь"
+                | "снег" => break,
+                "температура"
+                | "температуры"
+                | "потеплеет"
+                | "похолодает"
+                | "потепление"
+                | "похолодание"
+                | "прогреется"
+                | "понизится"
+                | "поднимется"
+                | "опустится"
+                | "ощущается"
+                | "ощущениям"
+                | "ощущаться"
+                | "ощущению"
+                | "ощущаются"
+                | "максимум"
+                | "минимум"
+                | "ночью"
+                | "утром"
+                | "днем"
+                | "вечером"
+                | "сейчас"
+                | "завтра"
+                | "сегодня" => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn temperature(&self, i: usize, plan: &[Scene]) -> Option<Scene> {
         let sign = |w: &str| match w {
             "минус" | "-" | "minus" => Some(-1),
             "плюс" | "+" | "plus" => Some(1),
@@ -200,74 +294,102 @@ impl Words {
         if word == "-" && number(prev).is_some() {
             return None; // a range, not a negative temperature
         }
-        let start = i + usize::from(signed.is_some());
         if signed.is_none() && (sign(prev).is_some() || is_tens(prev)) {
             return None;
         }
-        // The only safe early guess is a single temperature with a matching
-        // spoken sign. In particular, never guess which day's high was meant.
-        let hint = || {
+        let start = i + usize::from(signed.is_some());
+        let token = self.word(start);
+        let (first, decimal) = token.split_once('.').unwrap_or((token, ""));
+        let Some(mut n) = number(first) else {
+            // The sign may arrive well before the number. Only infer a value
+            // when the forecast has a single possible temperature of this sign.
             let sign = signed?;
-            if word == "-" {
+            if word == "-"
+                || !(first.is_empty()
+                    || (self.in_word
+                        && start + 1 == self.tokens.len()
+                        && first.chars().all(char::is_alphabetic)))
+            {
                 return None;
             }
-            let mut temps = plan.iter().filter_map(|s| match s {
-                Scene::Temperature(n) => Some(*n),
-                _ => None,
-            });
-            temps
-                .next()
-                .filter(|n| n.signum() == sign && temps.next().is_none())
-        };
-        let first = self.word(start);
-        let Some(mut n) = number(first) else {
-            // A word like "восемь" can still be arriving as "вос" + "емь".
-            return if first.is_empty()
-                || (self.in_word
-                    && start + 1 == self.tokens.len()
-                    && first.chars().all(char::is_alphabetic))
-            {
-                hint()
-            } else {
-                None
-            };
+            return unique_temperature(plan, |v| v.signum() == sign);
         };
         let mut end = start + 1;
+        let context = self.temperature_context(i);
+        let multiplier = signed.unwrap_or(1);
         if is_tens(first) {
             if let Some(unit @ 1..=9) = number(self.word(end)) {
                 n += unit;
                 end += 1;
             } else if self.word(end).is_empty() || (self.in_word && end + 1 == self.tokens.len()) {
-                return hint().filter(|v| v.abs() / 10 == n / 10);
+                // "двадцати" can be the start of "двадцати четырёх".
+                // Wait for the unit unless the plan resolves the ambiguity.
+                if signed.is_none() && !context {
+                    return None;
+                }
+                return unique_temperature(plan, |v| v * multiplier / 10 == n / 10);
             }
         }
-        if signed.is_none() && !degree(self.word(end)) {
-            // In "днём около восемнадцати градусов, ночью около десяти"
-            // the unit is shared. Never treat a following unit of wind or
-            // time as degrees. A planned value can precede its spoken unit.
-            let period = |s: &str| matches!(s, "утром" | "днем" | "вечером" | "ночью");
-            let in_range = matches!(prev, "от" | "до" | "около" | "примерно");
-            let next = self.word(end);
-            let shared = (next == "." || period(next))
-                && (period(self.word(i.wrapping_sub(2))) || period(next))
-                && self.tokens[..i]
-                    .iter()
-                    .rev()
-                    .take(10)
-                    .take_while(|(_, s)| !matches!(s.as_str(), "ветер" | "влажность" | "осадки"))
-                    .any(|(_, s)| degree(s) || s == "температура");
-            let planned = next.is_empty() && plan.contains(&Scene::Temperature(n));
-            if !in_range || !(shared || planned) {
+        let fraction = if self.word(end) == "с" && self.word(end + 1) == "половиной" {
+            end += 2;
+            5
+        } else {
+            decimal.bytes().next().map_or(0, |b| b - b'0')
+        };
+        let next = self.word(end);
+        let frost = next == "мороза" || self.word(end + 1) == "мороза";
+        let sign = signed.unwrap_or(if frost { -1 } else { 1 });
+        let value = n * sign;
+        let scene = if fraction == 0 {
+            Scene::Temperature(value)
+        } else {
+            Scene::Tenths(i16::from(value) * 10 + i16::from(sign) * i16::from(fraction))
+        };
+        let planned = plan.contains(&scene);
+        if signed.is_none() && !degree(next) {
+            let boundary = matches!(next, "." | "утром" | "днем" | "вечером" | "ночью");
+            let around_zero =
+                n == 0 && matches!(prev, "около" | "до" | "выше" | "ниже" | "примерно");
+            let described = context || around_zero;
+            if !boundary && !next.is_empty() {
+                return None; // e.g. "до семи метров", "в 12:00", "около 80%"
+            }
+            if !described
+                && !(planned && matches!(prev, "примерно" | "около" | "до" | "как" | "от"))
+            {
+                return None;
+            }
+            if next.is_empty() && !planned {
                 return None;
             }
         }
-        if end == self.tokens.len() && self.in_word && n < 10 {
-            // A lone digit can still grow into "+12", "пять" into "пятьдесят".
-            return hint().filter(|v| v.abs() == n || v.abs() / 10 == n);
+        if fraction == 0 && !planned && (next.is_empty() || next == "с" || self.decimal_point) {
+            if let Some(prediction @ Scene::Tenths(_)) = unique_temperature(plan, |v| v == value) {
+                return Some(prediction);
+            }
         }
-        let frost = self.word(end) == "мороза" || self.word(end + 1) == "мороза";
-        Some(n * signed.unwrap_or(if frost { -1 } else { 1 }))
+        if fraction == 0 && end == self.tokens.len() && self.in_word && n < 10 {
+            // A partial digit can grow into "+12", "пять" into "пятьдесят".
+            // Avoid waiting for punctuation after an unambiguous final word.
+            return unique_temperature(plan, |v| {
+                v == value
+                    || (n != 0
+                        && v.signum() == multiplier
+                        && v.abs() / 10 == n
+                        && (first.is_ascii() || v.abs() % 10 == 0))
+            });
+        }
+        Some(scene)
     }
+}
+
+fn unique_temperature(plan: &[Scene], matches: impl Fn(i8) -> bool) -> Option<Scene> {
+    let mut candidates = plan
+        .iter()
+        .copied()
+        .filter(|s| s.degrees().is_some_and(&matches));
+    let first = candidates.next()?;
+    candidates.all(|n| n == first).then_some(first)
 }
 
 fn degree(w: &str) -> bool {

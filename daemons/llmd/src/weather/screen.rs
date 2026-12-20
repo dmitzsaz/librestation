@@ -2,11 +2,17 @@
 //! per appearance keeps lease RPCs off the voice loop and drops ownership on exit.
 
 use super::Scene;
-use ls_hal::{frame::ScreenFrame, gfx};
+use ls_hal::{
+    frame::{ScreenFrame, SCREEN_H, SCREEN_W},
+    gfx,
+};
 use ls_ipc::{services, socket_path, Client, RpcError};
 use serde_json::json;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
+
+const SCROLL_MS: u64 = 200;
+const ENTRY_MS: u64 = 100;
 
 #[derive(Default)]
 pub(super) struct Screen {
@@ -23,11 +29,11 @@ impl Screen {
     pub fn show(&mut self, scene: Scene, elapsed_ms: u64) {
         // Even a still picture doubles as a heartbeat for the short lease.
         let step = match scene {
-            Scene::Rain | Scene::Snow | Scene::Wind | Scene::Thunder => 120,
-            Scene::Temperature(_) => 500,
+            Scene::Rain | Scene::Snow | Scene::Wind | Scene::Thunder | Scene::Precipitation => 120,
+            Scene::Temperature(_) | Scene::Tenths(_) => 500,
             _ => 240,
         };
-        let phase = elapsed_ms / step;
+        let phase = elapsed_ms.saturating_sub(SCROLL_MS) / step;
         if self.last == Some((scene, phase)) {
             return;
         }
@@ -64,6 +70,10 @@ fn draw(rx: Receiver<(Scene, ScreenFrame)>) -> Result<(), RpcError> {
     let lease = &grant["lease"];
     let mut renewed = Instant::now();
     let mut previous = None;
+    let mut shown = ScreenFrame::default();
+    let mut from = None;
+    let mut started = Instant::now();
+    let mut confirmed = false;
     loop {
         if renewed.elapsed() >= Duration::from_millis(650) {
             client.call(
@@ -73,20 +83,70 @@ fn draw(rx: Receiver<(Scene, ScreenFrame)>) -> Result<(), RpcError> {
             )?;
             renewed = Instant::now();
         }
-        let params = json!({"lease":lease,"pixels":frame.px.as_slice()});
+        let tick = Instant::now();
         if previous != Some(scene) {
+            // If interrupted mid-scroll, continue from the last visible pixels.
+            from = previous.map(|_| shown.clone());
+            started = tick;
+            confirmed = false;
+            previous = Some(scene);
+        }
+        let elapsed = tick.duration_since(started).as_millis() as u64;
+        let duration = if from.is_some() { SCROLL_MS } else { ENTRY_MS };
+        shown = transition(from.as_ref(), &frame, elapsed);
+        let params = json!({"lease":lease,"pixels":shown.px.as_slice()});
+        if elapsed >= duration && !confirmed {
             client.call("display.show", params, timeout)?;
             log::info!("weather: maind accepted {scene:?}");
-            previous = Some(scene);
+            confirmed = true;
         } else {
             client.notify("display.show", params)?;
         }
-        match rx.recv_timeout(Duration::from_secs(1)) {
+        let wait = if elapsed < duration {
+            Duration::from_millis(20).saturating_sub(tick.elapsed())
+        } else {
+            Duration::from_secs(1)
+        };
+        match rx.recv_timeout(wait) {
             Ok(next) => (scene, frame) = next,
+            Err(mpsc::RecvTimeoutError::Timeout) if elapsed < duration => continue,
             Err(_) => break,
         }
     }
     client.notify("display.release", json!({"lease":lease}))
+}
+
+// Scroll a strip consisting of the old frame, a blank row and the new frame.
+// Fractional row positions use LED brightness, keeping the two numbers apart.
+fn transition(from: Option<&ScreenFrame>, to: &ScreenFrame, elapsed: u64) -> ScreenFrame {
+    let mut out = ScreenFrame::default();
+    let Some(from) = from else {
+        let alpha = 0.2 + 0.8 * elapsed.min(ENTRY_MS) as f32 / ENTRY_MS as f32;
+        for (dest, src) in out.px.iter_mut().zip(to.px.iter()) {
+            *dest = (f32::from(*src) * alpha).round() as u8;
+        }
+        return out;
+    };
+    if elapsed >= SCROLL_MS {
+        return to.clone();
+    }
+    let t = elapsed as f32 / SCROLL_MS as f32;
+    let offset = (SCREEN_H + 1) as f32 * t * t * (3.0 - 2.0 * t);
+    let frac = offset.fract();
+    for y in 0..SCREEN_H {
+        for x in 0..SCREEN_W {
+            let pixel = |row| match row {
+                0..SCREEN_H => from.get(x, row),
+                SCREEN_H => 0,
+                _ => to.get(x, row - SCREEN_H - 1),
+            };
+            let row = y + offset as usize;
+            let a = f32::from(pixel(row));
+            let b = f32::from(pixel(row + 1));
+            out.set(x as i32, y as i32, (a + frac * (b - a)).round() as u8);
+        }
+    }
+    out
 }
 
 fn stamp(f: &mut ScreenFrame, x: i32, y: i32, rows: &[&str]) {
@@ -115,6 +175,53 @@ pub(super) fn frame(scene: Scene, phase: u64) -> ScreenFrame {
     let t = phase as i32;
     let drift = [0, 1, 1, 0, -1, -1][phase as usize % 6];
     match scene {
+        Scene::Tenths(n) => {
+            // Three-column digits leave room for the sign, comma and degree
+            // even for "−52,5°" on a 21-column screen.
+            const DIGITS: [[u8; 7]; 10] = [
+                [7, 5, 5, 5, 5, 5, 7],
+                [2, 6, 2, 2, 2, 2, 7],
+                [7, 1, 1, 7, 4, 4, 7],
+                [7, 1, 1, 7, 1, 1, 7],
+                [5, 5, 5, 7, 1, 1, 1],
+                [7, 4, 4, 7, 1, 1, 7],
+                [7, 4, 4, 7, 5, 5, 7],
+                [7, 1, 1, 2, 2, 2, 2],
+                [7, 5, 5, 7, 5, 5, 7],
+                [7, 5, 5, 7, 1, 1, 7],
+            ];
+            let v = n.unsigned_abs() as usize;
+            let left = if v >= 100 { 0 } else { 2 };
+            stamp(
+                &mut f,
+                left,
+                4,
+                if n > 0 {
+                    &[".#.", "###", ".#."]
+                } else {
+                    &["...", "###", "..."]
+                },
+            );
+            let start = 8 - left;
+            for (x, d) in [
+                (start - 4, v / 100),
+                (start, v / 10 % 10),
+                (start + 6, v % 10),
+            ] {
+                if x < start && d == 0 {
+                    continue;
+                }
+                for (y, row) in DIGITS[d].iter().enumerate() {
+                    for dx in 0..3 {
+                        if row & (4 >> dx) != 0 {
+                            f.set(x + dx, 2 + y as i32, 255);
+                        }
+                    }
+                }
+            }
+            stamp(&mut f, start + 3, 8, &[".#", ".#", "#."]);
+            stamp(&mut f, start + 10, 1, &[".#.", "#.#", ".#."]);
+        }
         Scene::Temperature(n) => {
             let digits = n.abs().to_string();
             let sign = if n == 0 { 0 } else { 6 };
@@ -132,6 +239,29 @@ pub(super) fn frame(scene: Scene, phase: u64) -> ScreenFrame {
             stamp(&mut f, x + sign + width + 1, 1, &[".#.", "#.#", ".#."]);
         }
         Scene::Cloud => stamp(&mut f, 3 + drift, 2, CLOUD),
+        Scene::Precipitation => {
+            // An umbrella does not imply a particular type of precipitation.
+            stamp(
+                &mut f,
+                3,
+                2,
+                &[
+                    ".......#.......",
+                    "....#######....",
+                    "..##...#...##..",
+                    ".#....#.#....#.",
+                    "#....#...#....#",
+                    "#####.###.#####",
+                    ".......#.......",
+                    ".......#.......",
+                    "....#..#.......",
+                    ".....##........",
+                ],
+            );
+            for (i, x) in [2, 6, 14, 18].into_iter().enumerate() {
+                f.set(x, (t + i as i32 * 2) % 3, 190);
+            }
+        }
         Scene::PartlyCloudy => {
             stamp(
                 &mut f,
@@ -232,7 +362,48 @@ pub(super) fn frame(scene: Scene, phase: u64) -> ScreenFrame {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame, Scene::*};
+    use super::{frame, transition, Scene::*, ENTRY_MS, SCROLL_MS};
+
+    #[test]
+    fn scroll_keeps_digits_separate_and_settles_on_the_exact_frame() {
+        let a = frame(Temperature(17), 0);
+        let b = frame(Tenths(-525), 0);
+        assert_eq!(transition(None, &a, ENTRY_MS), a);
+        assert_eq!(transition(Some(&a), &b, 0), a);
+        let mut frames = Vec::new();
+        for at in (20..SCROLL_MS).step_by(20) {
+            let f = transition(Some(&a), &b, at);
+            assert!(!f.is_blank());
+            assert!(!frames.contains(&f));
+            frames.push(f);
+        }
+        let middle = transition(Some(&a), &b, SCROLL_MS / 2);
+        // Midway the top is the previous value, the bottom the new one.
+        for x in 0..21 {
+            assert_eq!(
+                middle.get(x, 0),
+                ((u16::from(a.get(x, 6)) + u16::from(a.get(x, 7))).div_ceil(2)) as u8
+            );
+            assert_eq!(
+                middle.get(x, 11),
+                ((u16::from(b.get(x, 4)) + u16::from(b.get(x, 5))).div_ceil(2)) as u8
+            );
+        }
+        assert_eq!(transition(Some(&a), &b, SCROLL_MS), b);
+    }
+
+    #[test]
+    fn fractional_temperatures_fit_with_sign_comma_and_degree() {
+        for value in [525, 45, 5, 999] {
+            let positive = frame(Tenths(value), 0);
+            let negative = frame(Tenths(-value), 0);
+            let left = if value >= 100 { 0 } else { 2 };
+            assert_ne!(positive, negative);
+            assert_eq!(negative.get(left, 5), 255);
+            assert_eq!(negative.get(11 - left, 10), 255);
+            assert_eq!(negative.get(20 - left, 2), 255);
+        }
+    }
 
     #[test]
     fn icons_are_distinct_and_animated() {
@@ -245,6 +416,7 @@ mod tests {
             PartlyCloudy,
             Rain,
             Snow,
+            Precipitation,
             Thunder,
             Fog,
             Wind,

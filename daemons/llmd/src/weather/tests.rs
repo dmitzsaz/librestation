@@ -105,8 +105,10 @@ fn only_spoken_forecasts_get_pictures() {
     w.voice(1000);
     assert_eq!(w.turn.picture(1000), None);
     w.fragment(100, 300, "Снег");
+    // The first voiced packet already arrived. Use its position.
+    assert_eq!(w.turn.picture(1000), Some((Snow, 0)));
     w.voice(1020);
-    assert_eq!(w.turn.picture(1020), Some((Snow, 0)));
+    assert_eq!(w.turn.picture(1020), Some((Snow, 20)));
 }
 
 #[test]
@@ -141,6 +143,22 @@ fn preamble_stale_events_and_negated_conditions() {
     assert_eq!(w.turn.picture(12000), Some((Cloud, 3000)));
     w.voice(13500);
     assert_eq!(w.turn.picture(13500), None);
+}
+
+#[test]
+fn final_fragment_can_trail_the_last_voiced_packet() {
+    let mut w = Weather::default();
+    w.forecast("Ощущается как семь градусов.", true);
+    w.fragment(200, 400, "Ощущается примерно как");
+    w.created();
+    w.voice(1000);
+    w.fragment(800, 1000, " се");
+    w.voice(2000);
+    assert_eq!(w.turn.picture(1900), None);
+    w.fragment(1000, 1200, "мь");
+    assert_eq!(w.turn.picture(1980), None);
+    assert_eq!(w.turn.picture(2020), Some((Temperature(7), 20)));
+    assert_eq!(w.turn.picture(2600), None);
 }
 
 #[test]
@@ -277,12 +295,12 @@ fn replay_on_maind() {
         std::thread::sleep(Duration::from_millis(now).saturating_sub(start.elapsed()));
         w.render(now);
         match now {
-            2040 => check(Some((Temperature(8), 0))),
-            3300 => check(Some((Cloud, 0))),
-            3540 => check(Some((Cloud, 1))),
-            4840 => check(Some((Rain, 1))),
-            5080 => check(Some((Rain, 3))),
-            6160 => check(Some((Sun, 0))),
+            2240 => check(Some((Temperature(8), 0))),
+            3500 => check(Some((Cloud, 0))),
+            3740 => check(Some((Cloud, 1))),
+            5040 => check(Some((Rain, 1))),
+            5280 => check(Some((Rain, 3))),
+            6360 => check(Some((Sun, 0))),
             7480 => check(None),
             _ => {}
         }
@@ -304,14 +322,50 @@ fn replay_on_maind() {
     w.fragment(800, 1000, "надцати градусов,");
     w.voice(700);
     w.render(700);
-    std::thread::sleep(Duration::from_millis(150));
+    let mut intermediate = std::collections::HashSet::new();
+    let before = super::screen::frame(Cloud, 0).to_ascii();
+    let after = super::screen::frame(Temperature(18), 0).to_ascii();
+    for _ in 0..15 {
+        std::thread::sleep(Duration::from_millis(20));
+        let v = read("display.get");
+        let pixels = v["ascii"].as_str().unwrap();
+        if pixels != before && pixels != after && pixels.contains('#') {
+            intermediate.insert(pixels.to_owned());
+        }
+    }
+    assert!(intermediate.len() >= 3);
+    println!(
+        "display.get confirmed {} intermediate frames",
+        intermediate.len()
+    );
     check(Some((Temperature(18), 0)));
     w.fragment(1200, 1400, " ночью около десяти.");
     w.voice(1300);
     w.render(1300);
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(300));
     check(Some((Temperature(10), 0)));
     drop(w); // interrupted before the next audio packet
     std::thread::sleep(Duration::from_millis(150));
     check(None);
+    // Replay the missing-cue reports through the real display connection.
+    // Advance the virtual audio clock between changes, then allow maind to
+    // compose the first frame of each new scene before checking its pixels.
+    for &(plan, spoken, expected) in super::scenarios::REPORTS {
+        let mut seen = Vec::new();
+        let mut previous = None;
+        super::scenarios::stream(plan, spoken, 4, 320, |w, played| {
+            std::thread::sleep(Duration::from_millis(5));
+            w.render(played);
+            let current = w.turn.visible.map(|(_, scene)| scene);
+            if current != previous {
+                if let Some(scene) = current {
+                    seen.push(scene);
+                }
+                std::thread::sleep(Duration::from_millis(350));
+                check(current.map(|scene| (scene, 0)));
+                previous = current;
+            }
+        });
+        assert_eq!(seen, expected);
+    }
 }

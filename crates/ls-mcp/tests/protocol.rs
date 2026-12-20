@@ -112,6 +112,56 @@ fn connection_loss_retries_discovery_but_never_replays_a_tool() {
 }
 
 #[test]
+fn read_only_lookup_recovers_once_within_its_deadline() {
+    use std::time::{Duration, Instant};
+    let (url, join) = serve(8, |i, _, req| {
+        let body = req.json();
+        if i >= 3 {
+            assert_eq!(body["method"], "tools/call");
+            assert_eq!(body["params"]["name"], "forecast");
+            assert_eq!(
+                body["params"]["arguments"]["case"],
+                match i {
+                    3 | 4 => "recover",
+                    5 | 6 => "broken",
+                    _ => "rejected",
+                }
+            );
+        }
+        match i {
+            0 => reply(&req, init()),
+            1 => (202, "X-Test: accepted".into(), String::new()),
+            2 => reply(
+                &req,
+                json!({"tools":[{"name":"forecast","inputSchema":{"type":"object"}}]}),
+            ),
+            3 | 5 | 6 => (0, String::new(), String::new()),
+            4 => reply(&req, json!({"content":[{"type":"text","text":"clear"}]})),
+            _ => (403, "X-Test: rejected".into(), String::new()),
+        }
+    });
+    let server = Server {
+        url,
+        ..Server::default()
+    };
+    let mut s = Session::connect(&Store::default(), "test", &server).unwrap();
+    assert!(s
+        .read_only_until("forecast", &json!({}), Instant::now())
+        .is_err());
+    let mut lookup = |case: &str| {
+        s.read_only_until(
+            "forecast",
+            &json!({"case":case}),
+            Instant::now() + Duration::from_secs(2),
+        )
+    };
+    assert_eq!(lookup("recover").unwrap(), "clear");
+    assert!(lookup("broken").unwrap_err().contains("connection failed"));
+    assert_eq!(lookup("rejected").unwrap_err(), "MCP HTTP 403");
+    join.join().unwrap();
+}
+
+#[test]
 fn http_session_pagination_sse_allowlist_and_no_repeat_after_failure() {
     let (url, join) = serve(7, |i, _, req| {
         assert!(req.headers.contains("authorization: bearer test-only"));
