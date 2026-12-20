@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 pub const PLAYER: &str = "tidal";
 /// Provider name in mediad (prefix of every `ref` the receiver hands out).
 pub const PROVIDER: &str = "tidal";
-/// How long the receiver has to answer `getCapabilities` before it counts as an old build.
-pub const CAPS_TIMEOUT: Duration = Duration::from_secs(2);
+/// The controller socket may accept connections before the receiver's event loop starts.
+const CAPS_RETRY: Duration = Duration::from_secs(2);
+const MAX_CAPS_RETRY: Duration = Duration::from_secs(30);
 /// Deadline when mediad gives none, and the most it may ask for.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(12);
 const MAX_DEADLINE: Duration = Duration::from_secs(60);
@@ -22,12 +23,14 @@ const MAX_DEADLINE: Duration = Duration::from_secs(60);
 enum Caps {
     /// Receiver not connected.
     Down,
-    /// `getCapabilities` sent, no answer yet.
+    /// One read-only probe per connection. Retransmit with the same ID so
+    /// the first valid answer wins even if it arrived after a retry.
     Probing {
         request_id: i64,
-        deadline: Instant,
+        retry_at: Instant,
+        interval: Duration,
     },
-    /// No answer in time: a build without the music commands.
+    /// The receiver explicitly rejected the probe or returned incompatible capabilities.
     Outdated,
     Ready {
         kinds: Value,
@@ -136,9 +139,8 @@ pub struct Bridge {
     in_flight: HashMap<i64, InFlight>,
     /// Bumped whenever the mediad connection goes away.
     mediad_generation: u64,
-    /// `getStatus` sent on (re)connect, no answer yet: (requestId, give up at). An old receiver
-    /// never answers; then the state is learnt from the next notifications as before.
-    status_probe: Option<(i64, Instant)>,
+    /// Initial status is useful until a fresher session notification or disconnect.
+    status_probe: Option<i64>,
 }
 
 fn state_of(player_state: &str) -> &'static str {
@@ -240,27 +242,34 @@ impl Bridge {
     /// Earliest deadline the main loop must wake up for.
     pub fn next_deadline(&self) -> Option<Instant> {
         let caps = match self.caps {
-            Caps::Probing { deadline, .. } => Some(deadline),
+            Caps::Probing { retry_at, .. } => Some(retry_at),
             _ => None,
         };
         caps.into_iter()
-            .chain(self.status_probe.map(|(_, d)| d))
             .chain(self.in_flight.values().map(|f| f.deadline))
             .min()
     }
 
-    /// Timeouts: an unanswered capability probe, provider requests past their deadline.
+    fn capabilities(request_id: i64) -> Action {
+        Action::Tcng(json!({ "command": "getCapabilities", "requestId": request_id }))
+    }
+
+    /// Retry discovery only. Never replay a user's playback or queue commands.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        if self.status_probe.is_some_and(|(_, d)| now >= d) {
-            log::debug!("receiver did not answer getStatus (older build)");
-            self.status_probe = None;
-        }
-        if let Caps::Probing { deadline, .. } = self.caps {
-            if now >= deadline {
-                log::warn!("receiver did not answer getCapabilities: old build, no music provider (provider_outdated)");
-                self.caps = Caps::Outdated;
-                out.push(self.register());
+        if let Caps::Probing {
+            request_id,
+            retry_at,
+            interval,
+        } = &mut self.caps
+        {
+            if now >= *retry_at {
+                if *interval == CAPS_RETRY {
+                    log::info!("waiting for receiver capabilities, retrying discovery");
+                }
+                *interval = (*interval * 2).min(MAX_CAPS_RETRY);
+                *retry_at = now + *interval;
+                out.push(Self::capabilities(*request_id));
             }
         }
         let late: Vec<i64> = self
@@ -359,7 +368,7 @@ impl Bridge {
         let Some(id) = msg["requestId"].as_i64() else {
             return vec![];
         };
-        if self.status_probe.is_some_and(|(sid, _)| sid == id) {
+        if self.status_probe == Some(id) {
             self.status_probe = None;
             return self.hydrate(msg);
         }
@@ -377,9 +386,11 @@ impl Bridge {
                         },
                         features,
                     }
-                } else {
-                    log::warn!("getCapabilities failed: {msg}");
+                } else if msg["ok"] == true || msg["error"]["reason"] == "not_supported" {
+                    log::warn!("receiver does not support the music protocol");
                     Caps::Outdated
+                } else {
+                    return vec![]; // transient error, retry at the scheduled time
                 };
                 return vec![self.register()];
             }
@@ -461,12 +472,13 @@ impl Bridge {
         let id = self.request_id();
         self.caps = Caps::Probing {
             request_id: id,
-            deadline: now + CAPS_TIMEOUT,
+            retry_at: now + CAPS_RETRY,
+            interval: CAPS_RETRY,
         };
         let status = self.request_id();
-        self.status_probe = Some((status, now + CAPS_TIMEOUT));
+        self.status_probe = Some(status);
         let mut out = vec![
-            Action::Tcng(json!({ "command": "getCapabilities", "requestId": id })),
+            Self::capabilities(id),
             Action::Tcng(json!({ "command": "getStatus", "requestId": status })),
         ];
         if let Some(v) = self.volume.clone().filter(|_| self.forward_app_volume) {
@@ -504,6 +516,9 @@ impl Bridge {
     pub fn from_tcng(&mut self, msg: &Value) -> Vec<Action> {
         if msg["command"] == "notifyCommandResult" {
             return self.command_result(msg);
+        }
+        if msg["command"] == "notifySessionState" {
+            self.status_probe = None;
         }
         let out = self.translate_tcng(msg);
         for a in &out {
@@ -827,28 +842,77 @@ mod tests {
         let a = b.from_tcng(&json!({"command": "notifyMediaChanged", "mediaInfo": {"mediaId": "5", "mediaType": 0,
             "metadata": {"title": "S"}, "item": {"ref": "tidal:track:5", "kind": "track", "title": "S"}}}));
         assert_eq!(mediad_calls(&a)[0].1["item"]["ref"], "tidal:track:5");
-        assert_eq!(b.next_deadline(), Some(now + CAPS_TIMEOUT)); // the caps probe only
+        assert_eq!(b.next_deadline(), Some(now + CAPS_RETRY));
     }
 
     #[test]
-    fn old_receiver_without_get_status_is_fine() {
+    fn late_status_cannot_overwrite_a_newer_session_notification() {
+        let mut b = Bridge::new(false, None);
+        let status = tcng(&b.on_tcng_up(t()))[1]["requestId"].clone();
+        b.from_tcng(
+            &json!({"command":"notifySessionState","state":2,"appInfo":{"appName":"Phone"}}),
+        );
+        let a = b.from_tcng(&json!({"command":"notifyCommandResult","requestId":status,
+            "ok":true,"result":{"sessionState":0}}));
+        assert!(a.is_empty());
+        assert_eq!(b.player["app"], "Phone");
+    }
+
+    #[test]
+    fn slow_start_accepts_late_answers_once_and_enables_music() {
         let mut b = Bridge::new(false, None);
         let now = t();
-        b.on_tcng_up(now);
-        // No answer: the probe just expires (no error, nothing sent to mediad about it).
-        let a = b.tick(now + CAPS_TIMEOUT);
-        assert!(mediad_calls(&a)
-            .iter()
-            .all(|(m, p)| *m == "player.register" && p["provider"]["status"] == "outdated"));
+        let up = tcng(&b.on_tcng_up(now));
+        assert!(b.tick(now + Duration::from_millis(1999)).is_empty());
+        let retry = b.tick(now + CAPS_RETRY);
+        assert!(mediad_calls(&retry).is_empty());
+        assert_eq!(tcng(&retry), up[..1]);
+        assert_eq!(b.register_params()["provider"]["status"], "down");
+        let caps = json!({"command":"notifyCommandResult","requestId":up[0]["requestId"],
+            "ok":true,"result":{"protocol":1,"features":["search","play"],"kinds":["track"]}});
+        let registered = b.from_tcng(&caps);
+        assert_eq!(mediad_calls(&registered)[0].1["provider"]["status"], "ok");
+        assert!(b.from_tcng(&caps).is_empty());
         assert_eq!(b.next_deadline(), None);
-        // An idle receiver answers sessionState 0.
-        let mut b = Bridge::new(false, None);
-        let status = tcng(&b.on_tcng_up(now))[1]["requestId"].as_i64().unwrap();
+        assert!(b.tick(now + MAX_CAPS_RETRY).is_empty());
         let a = b.from_tcng(
-            &json!({"command": "notifyCommandResult", "requestId": status, "ok": true,
+            &json!({"command": "notifyCommandResult", "requestId": up[1]["requestId"], "ok": true,
             "result": {"sessionState": 0, "local": false, "appName": "", "localQueue": false}}),
         );
         assert_eq!(mediad_calls(&a)[0].1["state"], "idle");
+        let play = b.from_mediad(
+            "provider.request",
+            &json!({"rid":8,"method":"play","params":{"ref":"tidal:track:1"}}),
+            now,
+        );
+        assert_eq!(tcng(&play)[0]["command"], "playContent");
+    }
+
+    #[test]
+    fn discovery_backs_off_and_stops_on_disconnect() {
+        let mut b = Bridge::new(false, None);
+        let mut now = t();
+        let up = tcng(&b.on_tcng_up(now));
+        let id = &up[0]["requestId"];
+        assert!(b
+            .from_tcng(&json!({"command":"notifyCommandResult","requestId":id,
+            "ok":false,"error":{"reason":"busy","retryable":true}}))
+            .is_empty());
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            now += Duration::from_secs(seconds);
+            assert_eq!(b.next_deadline(), Some(now));
+            assert_eq!(tcng(&b.tick(now)), up[..1]);
+            assert!(b.tick(now).is_empty());
+        }
+        b.on_tcng_down();
+        assert_eq!(b.next_deadline(), None);
+        assert!(b.tick(now + MAX_CAPS_RETRY).is_empty());
+        b.on_tcng_up(now);
+        assert!(b
+            .from_tcng(&json!({"command":"notifyCommandResult","requestId":id,
+            "ok":true,"result":{"features":["play"]}}))
+            .is_empty());
+        assert_eq!(b.register_params()["provider"]["status"], "down");
     }
 
     #[test]
@@ -856,11 +920,13 @@ mod tests {
         let mut b = Bridge::new(false, None);
         assert_eq!(b.register_params()["provider"]["status"], "down");
         let now = t();
-        b.on_tcng_up(now);
-        assert_eq!(b.next_deadline(), Some(now + CAPS_TIMEOUT));
-        assert!(b.tick(now + Duration::from_millis(1999)).is_empty());
-        let a = b.tick(now + CAPS_TIMEOUT);
+        let up = tcng(&b.on_tcng_up(now));
+        let a = b.from_tcng(
+            &json!({"command":"notifyCommandResult","requestId":up[0]["requestId"],
+            "ok":false,"error":{"reason":"not_supported"}}),
+        );
         assert_eq!(mediad_calls(&a)[0].1["provider"]["status"], "outdated");
+        assert_eq!(b.next_deadline(), None);
         // Requests to an old receiver fail right away.
         let a = b.from_mediad(
             "provider.request",
