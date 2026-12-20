@@ -1,0 +1,20 @@
+// Orion A5. Build with: dtc -I dts -O dtb -o orion-host.dtbo orion-host.dts
+// The stock node keeps the OTG IRQ and power supplies. Request only the host role.
+/dts-v1/;
+/plugin/;
+/ {
+    fragment@0 {
+        target-path = "/soc";
+        __overlay__ {
+            librestation-usb-host {
+                compatible = "amlogic, amlogic-crg-otg-v2";
+                status = "okay";
+                controller-type = <1>;
+                usb2-phy-reg = <0xfe03a000>;
+                usb2-phy-reg-size = <0x80>;
+                usb3-phy-reg = <0xfe03a080>;
+                usb3-phy-reg-size = <0x20>;
+            };
+        };
+    };
+};

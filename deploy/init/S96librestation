@@ -39,6 +39,9 @@ case "$1" in
     if [ ! -e /etc/init.d/S97quasar ]; then
       mkdir -p "$BASE/log"
       /bin/sh "$BASE/init/adb-up.sh" >> "$BASE/log/adb.log" 2>&1
+      # Optional and idempotent. Never delay the daemons or Dropbear for USB.
+      # Leave an active host alone on stop/restart: storage may be mounted.
+      "$BASE/bin/lsctl" usb apply </dev/null >"$BASE/log/usb.log" 2>&1 &
     fi
     # Without Quasar nobody ends the looping boot animation (led-play on fb1/fb2). led-play
     # finishes its current pass after SIGUSR1 and leaves its last frame on the ring, so wait

@@ -5,10 +5,12 @@
 //! lsctl <service> watch [topic-prefix ...]   print events (default: all)
 //! lsctl voice <seconds> <out.raw> [history_ms]  record the clean voice stream (s16le mono)
 //! lsctl wifi --help                         manage the station's saved Wi-Fi networks
+//! lsctl usb --help                          configure USB Host at boot on Orion
 //! lsctl show <art.txt> [seconds=5]           show 12×21 ASCII art (`#` on, `+` half) on the screen
 //! ```
 //! `<service>` is `maind`, `mediad`, `ambilightd`, `llmd`, `hassd` or a socket path.
 
+mod usb;
 mod wifi;
 
 use ls_ipc::{socket_path, Client};
@@ -31,8 +33,11 @@ fn run() -> Result<(), String> {
     if args.first().is_some_and(|s| s == "wifi") {
         return wifi::run(&args[1..]).map_err(|e| format!("wifi: {e}"));
     }
+    if args.first().is_some_and(|s| s == "usb") {
+        return usb::run(&args[1..]).map_err(|e| format!("usb: {e}"));
+    }
     let (Some(service), Some(cmd)) = (args.first(), args.get(1)) else {
-        return Err("usage: lsctl <service> <method> [json] | lsctl <service> watch [topics] | lsctl voice <seconds> <out.raw> [history_ms] | lsctl show <art.txt> [seconds] | lsctl wifi --help".into());
+        return Err("usage: lsctl <service> <method> [json] | lsctl <service> watch [topics] | lsctl voice <seconds> <out.raw> [history_ms] | lsctl show <art.txt> [seconds] | lsctl wifi --help | lsctl usb --help".into());
     };
     if service == "voice" {
         let secs: f64 = cmd.parse().map_err(|_| "seconds")?;

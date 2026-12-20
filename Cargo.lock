@@ -1596,6 +1596,7 @@ dependencies = [
  "ls-ipc",
  "rpassword",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -11,12 +11,15 @@ BIN=$ROOT/target/aarch64-unknown-linux-gnu/release
 SSH="ssh -o BatchMode=yes ${1:?usage: $0 <ssh target, e.g. root@station>}"
 $SSH 'mkdir -p /data/librestation/bin /data/librestation/etc /data/librestation/init /data/librestation/var /data/librestation/wakeword'
 
-# put <local file> <remote path> [mode]: uploads to <remote>.new, checks the MD5 there, then
+# put <local file> <remote path> [mode] [seed] skips existing files in seed mode.
+# Otherwise it uploads to <remote>.new, checks the MD5 there, then
 # renames over the target — an interrupted or truncated upload never replaces a good file
 # (a half-written maind.json or supervise.sh would break the next start, BLE access included).
 put() {
   sum=$(md5 -q "$1" 2>/dev/null || md5sum "$1" | cut -d' ' -f1)
-  $SSH "set -e; t='$2'; cat > \"\$t.new\"
+  $SSH "set -e; t='$2'
+    if [ '${4:-replace}' = seed ] && [ -e \"\$t\" ]; then exit 0; fi
+    cat > \"\$t.new\"
     if [ \"\$(md5sum < \"\$t.new\" | cut -d' ' -f1)\" != '$sum' ]; then rm -f \"\$t.new\"; echo \"\$t: upload corrupted\" >&2; exit 1; fi
     chmod ${3:-644} \"\$t.new\"; sync; mv -f \"\$t.new\" \"\$t\"" < "$1"
 }
@@ -26,9 +29,12 @@ for b in ls-bled ls-maind mediad ambilightd llmd hassd tidal-adapter lsctl; do
 done
 put "$ROOT/deploy/config/daemons" /data/librestation/etc/daemons
 for c in "$ROOT"/deploy/config/*.json; do
-  # The station owns its TLS private key and pairing token.
-  [ "$(basename "$c")" = hassd.json ] && continue
-  put "$c" "/data/librestation/etc/$(basename "$c")"
+  name=$(basename "$c")
+  case "$name" in
+    hassd.json) continue ;; # The station owns its TLS private key and pairing token.
+    usb.json) put "$c" "/data/librestation/etc/$name" 644 seed ;; # Preserve lsctl usb settings.
+    *) put "$c" "/data/librestation/etc/$name" ;;
+  esac
 done
 for f in supervise.sh adb-up.sh S41ls-bled S96librestation llmd-proxy.sh enable.sh rollback.sh; do
   put "$ROOT/deploy/init/$f" "/data/librestation/init/$f" 755
