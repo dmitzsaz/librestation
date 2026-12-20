@@ -36,6 +36,12 @@ GPT Live delegates smart home requests to the thinker. It must discover every ta
 
 The pairing code is a base64 SHA-256 certificate fingerprint, a dot and a base64 token. The HA client pins the certificate before sending `{"type":"auth","token":"…"}`. The server responds with `{"type":"hello","version":1}`. A probe sets `probe:true` and exits after authentication.
 
-- The station sends `{"type":"state","data":{…}}` on connect and on changes. A snapshot contains `volume`, `media`, `dnd`, `ambient`, `mic` and `assistant`. A missing or null field means its source is unavailable. The assistant field contains only the session state.
+- The station sends `{"type":"state","data":{…}}` on connect and on changes. A snapshot contains `volume`, `media`, `dnd`, `ambient`, `ring_music`, `mic` and `assistant`. A missing or null field means its source is unavailable. The assistant field contains only the session state.
 - Either side can send `{"type":"request","id":1,"method":"…","params":{…}}`. Each direction allocates its own IDs. Responses use `{"type":"result","id":1,"result":…}` or an `error` string.
-- Only `volume.set`, `volume.mute`, `media.command` (transport), `dnd.set` and `ambient.set` reach the local daemons. The other direction carries only `hass.list` and `hass.control`.
+- Only `volume.set`, `volume.mute`, `media.command` (transport), `dnd.set`, `ambient.set` and `ring.music` reach the local daemons. The other direction carries only `hass.list` and `hass.control`.
+
+### Top LED ring
+
+`ring.music` accepts a `style` of `auto`, `ball`, `blink`, `disco`, `polar` or `off`. The bridge acknowledges success with `{"ok":true}`. Read the mode and effective preset from the `ring_music` snapshot, for example `{"style":"auto","effect":"ball","playing":true}`. The bridge reads `ring.music.get` on connect and forwards `ring.music.changed` updates when any of these fields changes. The `playing` flag describes playback even when DND suppresses the LEDs.
+
+Entering `auto` starts with `ball`. Forward track changes cycle through `ball → blink → disco → polar → ball`, and previous goes in reverse. Pause, resume and reselecting `auto` preserve the effect. Fixed effects still react to audio. The `off` style disables only the ring's music visuals. The startup mode comes from `display.music_ring`.

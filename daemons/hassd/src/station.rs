@@ -43,7 +43,12 @@ impl Station {
         };
         let main = link(
             MAIND,
-            &["volume.changed", "dnd.changed", "mic.muted"],
+            &[
+                "volume.changed",
+                "dnd.changed",
+                "mic.muted",
+                "ring.music.changed",
+            ],
             Update::Main as fn(_) -> _,
         );
         let media = link(MEDIAD, &["media.changed"], Update::Media);
@@ -61,6 +66,8 @@ impl Station {
                 use Update::*;
                 match update {
                     Main(Connected) => {
+                        snapshot["ring_music"] =
+                            main.call("ring.music.get", Value::Null).unwrap_or_default();
                         for k in ["volume", "dnd", "mic"] {
                             snapshot[k] = main
                                 .call(&format!("{k}.get"), Value::Null)
@@ -68,7 +75,7 @@ impl Station {
                         }
                     }
                     Main(Disconnected) => {
-                        for k in ["volume", "dnd", "mic"] {
+                        for k in ["volume", "dnd", "mic", "ring_music"] {
                             snapshot[k] = Value::Null;
                         }
                     }
@@ -76,6 +83,7 @@ impl Station {
                         "volume.changed" => snapshot["volume"] = e.data,
                         "dnd.changed" => snapshot["dnd"] = e.data,
                         "mic.muted" => snapshot["mic"] = e.data,
+                        "ring.music.changed" => snapshot["ring_music"] = e.data,
                         _ => continue,
                     },
                     Media(Connected) => {
@@ -117,6 +125,7 @@ impl Station {
         let (link, params) = match method {
             // ambilightd validates the complete set of fields and their ranges.
             "ambient.set" => (&self.ambient, p),
+            "ring.music" => (&self.main, json!({"style":p["style"]})),
             "volume.set" if p["level"].as_u64().is_some_and(|n| n <= 100) => {
                 (&self.main, json!({"level":p["level"]}))
             }

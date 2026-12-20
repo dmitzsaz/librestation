@@ -38,6 +38,14 @@ pub enum Style {
 
 const STYLES: [Style; 4] = [Style::Ball, Style::Blink, Style::Disco, Style::Polar];
 
+/// Publish mode and effective preset independently of the 50 Hz LED frames.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Status {
+    style: Style,
+    effect: Style,
+    playing: bool,
+}
+
 #[derive(Default)]
 struct Clips {
     screen: Option<ScreenClip>,
@@ -110,16 +118,34 @@ impl Music {
         }
     }
 
+    pub fn set_style(&mut self, style: Style) {
+        if self.style != style {
+            self.style = style;
+            self.index = 0;
+            self.motion = Motion::default();
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        Status {
+            style: self.style,
+            effect: self.effect(),
+            playing: self.playing,
+        }
+    }
+
     pub fn update(&mut self, now: Instant, update: Update) {
         self.playing = update.playing;
         if !self.playing {
             self.motion = Motion::default();
         }
         if let Some(action) = update.action {
-            match action {
-                Action::Next => self.index = (self.index + 1) % STYLES.len(),
-                Action::Previous => self.index = (self.index + STYLES.len() - 1) % STYLES.len(),
-                _ => {}
+            if self.style == Style::Auto {
+                match action {
+                    Action::Next => self.index = (self.index + 1) % STYLES.len(),
+                    Action::Previous => self.index = (self.index + STYLES.len() - 1) % STYLES.len(),
+                    _ => {}
+                }
             }
             self.cue = Some((action, now));
         }
@@ -303,6 +329,44 @@ mod tests {
     use super::*;
     use crate::spectrum::BANDS;
     use serde_json::json;
+
+    #[test]
+    fn auto_cycles_both_ways_and_restarts_only_when_entering_auto() {
+        use Action::*;
+        use Style::*;
+        let mut m = Music::new(None, Auto);
+        let step = |m: &mut Music, action| {
+            m.update(
+                Instant::now(),
+                Update {
+                    playing: action != Pause,
+                    action: Some(action),
+                },
+            );
+            m.effect()
+        };
+        assert_eq!(m.effect(), Ball);
+        for expected in [Blink, Disco, Polar, Ball] {
+            assert_eq!(step(&mut m, Next), expected);
+            assert_eq!(step(&mut m, Pause), expected);
+            assert_eq!(step(&mut m, Resume), expected);
+            m.set_style(Auto);
+            assert_eq!(m.effect(), expected);
+        }
+        for expected in [Polar, Disco, Blink, Ball, Polar] {
+            assert_eq!(step(&mut m, Previous), expected);
+        }
+        for style in [Ball, Blink, Disco, Polar, Off] {
+            m.set_style(style);
+            assert_eq!(step(&mut m, Previous), style);
+            assert_eq!(step(&mut m, Next), style);
+        }
+        m.set_style(Auto);
+        assert_eq!(
+            serde_json::to_value(m.status()).unwrap(),
+            json!({"style":"auto","effect":"ball","playing":true})
+        );
+    }
 
     #[test]
     fn one_shots_are_independent_and_do_not_restart_on_sync() {

@@ -222,6 +222,18 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
             &["on"],
         ),
         f(
+            "ring_music_get",
+            "Read the music animation of the speaker's top LED ring: style, current effect, playing.",
+            json!({}),
+            &[],
+        ),
+        f(
+            "ring_music_set",
+            "Choose the music animation on the top LED ring (кольцо, светомузыка). Auto starts with ball, cycles ball → blink → disco → polar on track changes, reverses for previous, and keeps the effect on pause/resume. Fixed modes react to audio but keep the same effect. Off disables only music visuals on the ring.",
+            json!({"style":{"type":"string","enum":["auto","ball","blink","disco","polar","off"]}}),
+            &["style"],
+        ),
+        f(
             "ambient_get",
             "Read the speaker's rear light strip settings, do-not-disturb (dnd) and output status. Use before relative changes.",
             json!({}),
@@ -432,6 +444,8 @@ impl Thinker {
                             .find(|p| p["id"] == v["active"])).map(|p| p["state"].clone()) })
                 .to_string()
             }),
+            "ring_music_get" => d("maind", "ring.music.get", Value::Null),
+            "ring_music_set" => d("maind", "ring.music", json!({"style":a["style"]})),
             "ambient_get" => d(ls_ipc::services::AMBILIGHTD, "ambient.get", Value::Null),
             "ambient_set" => d(ls_ipc::services::AMBILIGHTD, "ambient.set", a.clone()),
             "ambient_toggle" => d(ls_ipc::services::AMBILIGHTD, "ambient.toggle", Value::Null),
@@ -602,7 +616,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_delegations_can_only_use_public_rear_light_controls() {
+    fn live_delegations_route_ring_and_rear_light_separately() {
         let agent = crate::net::agent(None, Duration::from_secs(1)).unwrap();
         let thinker = Thinker {
             agent: agent.clone(),
@@ -611,7 +625,14 @@ mod tests {
             x: Arc::new(XSearch::new(agent.clone(), Default::default())),
             research: crate::tools::Tools::new(agent, &crate::Config::default()).unwrap(),
             device: Arc::new(|svc, method, p| {
-                assert_eq!(svc, "ambilightd");
+                assert_eq!(
+                    svc,
+                    if method.starts_with("ring.") {
+                        "maind"
+                    } else {
+                        "ambilightd"
+                    }
+                );
                 Ok(json!({"method":method, "params":p}))
             }),
             model: String::new(),
@@ -620,6 +641,8 @@ mod tests {
         let definitions = tools(false, false);
         let set = json!({"on":true, "brightness":0.4, "color":[0,0,255,0], "effect":"breathe", "transition_ms":800});
         for (name, method, params) in [
+            ("ring_music_get", "ring.music.get", Value::Null),
+            ("ring_music_set", "ring.music", json!({"style":"polar"})),
             ("ambient_get", "ambient.get", Value::Null),
             ("ambient_set", "ambient.set", set),
             ("ambient_toggle", "ambient.toggle", Value::Null),

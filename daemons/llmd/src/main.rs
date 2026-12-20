@@ -864,7 +864,9 @@ fn persona(cfg: &Config) -> String {
     s
 }
 
-const AMBIENT_RULE: &str = "- You can control this speaker's own rear light strip (задняя полоска, подсветка колонки, амбилайт). \
+const AMBIENT_RULE: &str = "- Delegate requests about music animations on the speaker's top LED ring (кольцо, светомузыка). \
+    Include the requested mode (auto, ball, blink, disco, polar, off). Changing the ring does not skip a song or change the rear light.\n\
+    - You can control this speaker's own rear light strip (задняя полоска, подсветка колонки, амбилайт). \
     Delegate requests to check it, switch it on or off, change color or brightness, fade or cycle effects (static, breathing, rainbow, candle). \
     Include the requested settings and wait for the result before confirming. This is separate from room lights and do-not-disturb.\n";
 

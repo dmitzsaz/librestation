@@ -498,18 +498,19 @@ impl Maind {
                     .flash(now + Duration::from_millis(p.ms.min(5000)), p.color);
                 Ok(Value::Null)
             }
+            "ring.music.get" => Ok(json!(self.music.status())),
             "ring.music" => {
                 #[derive(Deserialize)]
                 struct P {
                     style: music::Style,
                 }
                 let p: P = params(p)?;
-                self.music.style = p.style;
-                Ok(json!({ "style": self.music.style, "effect": self.music.effect() }))
+                self.music.set_style(p.style);
+                Ok(json!(self.music.status()))
             }
             "ring.get" => Ok(json!({
                 "state": self.ring.assistant(),
-                "music": { "playing": self.music.playing, "style": self.music.style, "effect": self.music.effect() },
+                "music": self.music.status(),
                 "leds": self.last_ring.as_ref().map(|r| r.px.to_vec()),
             })),
             "brightness.get" => Ok(json!({
@@ -1205,6 +1206,7 @@ fn run(cfg: Config) -> Result<(), String> {
 
     // Stock animations run at 20 ms per frame (50 fps); render on the same cadence.
     let tick = Duration::from_millis(20);
+    let mut music_status = d.music.status();
     loop {
         match rx.recv_timeout(tick) {
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
@@ -1253,6 +1255,11 @@ fn run(cfg: Config) -> Result<(), String> {
             },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("event channel closed".into()),
+        }
+        let status = d.music.status();
+        if status != music_status {
+            music_status = status;
+            d.emit("ring.music.changed", json!(status));
         }
         let now = Instant::now();
         for g in d.gestures.poll(now) {
