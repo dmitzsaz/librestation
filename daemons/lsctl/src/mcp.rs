@@ -10,7 +10,8 @@ lsctl mcp [list]                    Saved servers (no credentials or URL paths)
 lsctl mcp status                    Live tool names and errors from llmd
 lsctl mcp add NAME URL [options]    Register a Streamable HTTP(S) endpoint
 lsctl mcp set NAME [options]        Change settings without changing the URL
-lsctl mcp enable|disable|remove NAME
+lsctl mcp enable|disable NAME       Connect or pause without removing settings
+lsctl mcp remove NAME               Delete a saved server and its credentials
 lsctl mcp login NAME [--client-id ID] [--scope 'a b'] [--redirect-uri URI]
 lsctl mcp logout NAME               Forget local OAuth tokens and block access
 lsctl mcp tools NAME                Discover allowed tools and schemas directly
@@ -191,14 +192,19 @@ fn edit(store: &Store, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Large catalogs are often piped through head. A closed reader is normal.
+fn output(text: &str) -> Result<()> {
+    match writeln!(io::stdout().lock(), "{text}") {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let store = Store::default();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let out = match args.as_slice() {
-        ["--help" | "-h" | "help"] => {
-            println!("{HELP}");
-            return Ok(());
-        }
+        ["--help" | "-h" | "help"] => return output(HELP),
         [] | ["list"] => Value::Array(
             store
                 .read()?
@@ -218,23 +224,21 @@ pub fn run(args: &[String]) -> Result<()> {
                 .map_err(|_| "invalid JSON arguments")?;
             let mut session = Session::connect(&store, name, store.read()?.get(name)?)?;
             let result = session.call(tool, &args)?;
-            println!("{result}");
-            return Ok(());
+            return output(&result);
         }
         args => {
             edit(&store, args)?;
-            println!("Saved MCP settings for {}", args[1]);
             if let Err(e) = ipc("mcp.reload") {
                 eprintln!("Saved for next start. Could not reload llmd: {e}");
             }
+            output(&format!("Saved MCP settings for {}", args[1]))?;
             if args.contains(&"--oauth") {
-                println!("Sign in with lsctl mcp login {}", args[1]);
+                output(&format!("Sign in with lsctl mcp login {}", args[1]))?;
             }
             return Ok(());
         }
     };
-    println!("{}", serde_json::to_string_pretty(&out).unwrap());
-    Ok(())
+    output(&serde_json::to_string_pretty(&out).unwrap())
 }
 
 #[cfg(test)]

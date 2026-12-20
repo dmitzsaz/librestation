@@ -197,9 +197,9 @@ impl Session {
 
     fn post(&mut self, msg: &Value, deadline: Instant) -> Result<Response<ureq::Body>> {
         let method = msg["method"].as_str().unwrap_or("request");
-        let discovery = matches!(
+        let reconnectable = matches!(
             method,
-            "initialize" | "notifications/initialized" | "tools/list"
+            "initialize" | "notifications/initialized" | "tools/list" | "events/stream"
         );
         let mut retries = 0;
         let mut rejected = false;
@@ -246,11 +246,11 @@ impl Session {
             if let Some(version) = &self.version {
                 request = request.header("MCP-Protocol-Version", version);
             }
-            // The relay can close a connection during discovery. Reconnect
+            // The relay can close a connection during setup. Reconnect
             // within the original deadline, never replay a tools/call on EOF.
             let response = match request.send_json(msg) {
                 Err(ureq::Error::Io(e))
-                    if discovery
+                    if reconnectable
                         && retries < 2
                         && matches!(
                             e.kind(),

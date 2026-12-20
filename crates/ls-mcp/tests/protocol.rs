@@ -289,7 +289,7 @@ fn authorization_code_pkce_and_rotating_refresh_on_401() {
 
 #[test]
 fn t3_stream_filters_and_resumes_from_heartbeat() {
-    let (url, join) = serve(2, |i, _, req| {
+    let (url, join) = serve(3, |i, _, req| {
         assert!(req.headers.contains("mcp-name: thread.run_settled"));
         assert!(req.headers.contains("mcp-method: events/stream"));
         assert!(req.headers.contains("mcp-protocol-version: 2026-07-28"));
@@ -297,8 +297,11 @@ fn t3_stream_filters_and_resumes_from_heartbeat() {
         assert_eq!(args["arguments"]["projectIds"], json!(["abc"]));
         assert_eq!(
             args["cursor"],
-            if i == 0 { Value::Null } else { json!("next") }
+            if i < 2 { Value::Null } else { json!("next") }
         );
+        if i == 0 {
+            return (0, String::new(), String::new());
+        }
         let event = |kind: &str, project: &str, cursor: &str| {
             let data = json!({"jsonrpc":"2.0","method":format!("notifications/events/{kind}"),
                 "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1},"cursor":cursor,
@@ -307,7 +310,7 @@ fn t3_stream_filters_and_resumes_from_heartbeat() {
             format!("data: {data}\n\n")
         };
         let mut body = event("active", "", "active");
-        if i == 0 {
+        if i == 1 {
             body += &event("event", "different", "event");
             body += &event("heartbeat", "", "next");
         } else {
