@@ -667,7 +667,7 @@ impl Maind {
         } else {
             h
         };
-        let countdown = self.timers.countdown(timer::now_ms());
+        self.compositor.timer = self.timers.countdown(timer::now_ms());
         let sample = self.voice_status.as_ref().and_then(|status| {
             let mut s = status.lock().unwrap();
             let volume = self.volume.state();
@@ -683,11 +683,13 @@ impl Maind {
             s.spectrum
         });
         let (media, music_ring) = self.music.render(now, sample);
-        self.compositor.media = media.filter(|_| countdown.is_none() && !self.dnd.on());
-        let idle = |v: u8| match countdown {
-            Some(r) => gfx::countdown(r, v),
-            None if show_clock => gfx::clock(hour, m, colon, v),
-            None => ScreenFrame::default(),
+        self.compositor.media = media.filter(|_| !self.dnd.on());
+        let idle = |v: u8| {
+            if show_clock {
+                gfx::clock(hour, m, colon, v)
+            } else {
+                ScreenFrame::default()
+            }
         };
         let mut screen = self.compositor.compose(now, || idle(255));
         let kind = self.compositor.owner().kind;

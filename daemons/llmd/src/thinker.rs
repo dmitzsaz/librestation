@@ -91,20 +91,26 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
         ),
         f(
             "timer_start",
-            "Start a countdown timer on the speaker (it rings on the speaker's screen and ring).",
+            "Start a countdown on this speaker. Convert the full duration to seconds. The nearest timer appears on screen and rings locally.",
             json!({ "seconds": { "type": "integer", "minimum": 1, "maximum": 86400 }, "label": { "type": "string" } }),
             &["seconds"],
         ),
         f(
             "timer_list",
-            "List running timers with remaining time.",
+            "List running timers, their ids and remaining_ms, and the ringing timer. Round remaining time up to seconds.",
             json!({}),
             &[],
         ),
         f(
             "timer_cancel",
-            "Cancel a timer by id, or all timers when id is omitted.",
-            json!({ "id": { "type": "integer" } }),
+            "Cancel a running timer by id from timer_list. Only for explicit requests to cancel ALL timers, pass all=true instead of an id.",
+            json!({ "id": { "type": "integer", "minimum":1 }, "all": { "type": "boolean" } }),
+            &[],
+        ),
+        f(
+            "timer_dismiss",
+            "Silence the timer ringing now. Leave every running countdown alone.",
+            json!({}),
             &[],
         ),
         f(
@@ -308,6 +314,7 @@ impl Thinker {
              - Answer in the language the user speaks (usually Russian), in one to three short conversational sentences.\n\
              - Plain speech only: no markdown, lists, URLs or citations. Say numbers, times and dates the way people say them.\n\
              - Use the tools to act on the speaker (timers, volume, music, rear light, do-not-disturb) and confirm briefly what you did.\n\
+             - For a countdown on this speaker use timer_start once, with total seconds and optional label. Always use timer_list for time remaining or to identify the timer before cancelling. Use timer_dismiss to stop a ringing timer. Ask if the duration or the intended timer is unclear. Never guess or repeat a start after an uncertain result.\n\
              - Use ambient_* for the speaker's own rear strip (подсветка, задняя полоска, амбилайт). If dnd is true, the strip stays dark until do-not-disturb ends. Explain this and leave DND alone unless explicitly asked. If output is sim or error, report the hardware is unavailable.\n\
              - Music: play with music_play (query or a ref from music_search/music_list); say what started using its display \
              string, in one short phrase. Continue with similar music (then: radio) only when the user asked for it. On an \
@@ -326,9 +333,7 @@ impl Thinker {
         if home.is_some() {
             instructions.push_str(hass::THINK);
         }
-        if !mcp.is_empty() {
-            instructions.push_str(crate::mcp::THINK);
-        }
+        instructions.push_str(&mcp.instructions());
         let mut input = vec![
             json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": prompt }] }),
         ];
@@ -410,23 +415,10 @@ impl Thinker {
         let d = |svc: &str, m: &str, p: Value| (self.device)(svc, m, p).map(|v| v.to_string());
         match name {
             "parallel_search" => self.parallel_search(a),
-            "timer_start" => {
-                let mut p = json!({ "seconds": a["seconds"].as_u64().unwrap_or(0) });
-                if let Some(l) = a["label"].as_str() {
-                    p["label"] = json!(l);
-                }
-                d("maind", "timer.start", p)
-            }
+            "timer_start" => crate::timer::start(&self.device, a).map(|v| v.to_string()),
             "timer_list" => d("maind", "timer.list", Value::Null),
-            "timer_cancel" => d(
-                "maind",
-                "timer.cancel",
-                if a["id"].is_u64() {
-                    json!({ "id": a["id"] })
-                } else {
-                    json!({})
-                },
-            ),
+            "timer_cancel" => crate::timer::cancel(&self.device, a).map(|v| v.to_string()),
+            "timer_dismiss" => d("maind", "timer.dismiss", Value::Null),
             "volume_get" => d("maind", "volume.get", Value::Null),
             "volume_set" => d(
                 "maind",

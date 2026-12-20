@@ -34,7 +34,8 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 const CALL_URL: &str =
     "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas";
 const SIDEBAND_URL: &str = "wss://api.openai.com/v1/live/";
-const MODEL: &str = "gpt-live-1-codex";
+/// Requested voice model. The ChatGPT route may omit the effective model id.
+pub const DEFAULT_MODEL: &str = "gpt-live-1.2";
 /// Bytes of text per context message.
 const APPEND_MAX: usize = 500;
 const FRAME: Duration = Duration::from_millis(20);
@@ -54,6 +55,7 @@ const MIC_STALL: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
 pub struct LiveConfig {
+    pub model: String,
     pub voice: String,
     pub instructions: String,
     pub proxy: Option<String>,
@@ -316,7 +318,7 @@ fn run(
     let (offer, pending) = api.apply().ok_or("no SDP offer")?;
 
     let mut session = json!({
-        "model": MODEL,
+        "model": cfg.model,
         "instructions": cfg.instructions,
         "audio": { "output": { "voice": cfg.voice } },
         "delegation": { "type": "client" },
@@ -341,7 +343,11 @@ fn run(
         }
         Err(CallError::Other(e)) => return Err(e),
     };
-    log::info!("gpt-live: call {id} (plan {})", creds.plan);
+    log::info!(
+        "gpt-live: call {id} (plan {}, requested {})",
+        creds.plan,
+        cfg.model
+    );
     let answer = str0m::change::SdpAnswer::from_sdp_string(&answer)
         .map_err(|e| format!("SDP answer: {e}"))?;
     rtc.sdp_api()
@@ -733,9 +739,20 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
     };
     let s = |p: &Value| p.as_str().unwrap_or("").trim().to_string();
     match v["type"].as_str().unwrap_or("") {
-        "session.started" => {
-            started.store(true, Ordering::SeqCst);
-            vec![]
+        "session.started" | "session.updated" => {
+            if v["type"] == "session.started" {
+                started.store(true, Ordering::SeqCst);
+            }
+            v["session"]["model"]
+                .as_str()
+                .filter(|model| {
+                    !model.is_empty()
+                        && model.len() <= 128
+                        && model.bytes().all(|b| b.is_ascii_graphic())
+                })
+                .map(|model| SessionEvent::Model(model.to_owned()))
+                .into_iter()
+                .collect()
         }
         "session.closed" => vec![SessionEvent::Closed(format!(
             "closed by the service: {}",
@@ -802,6 +819,21 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_is_only_reported_when_confirmed_by_server() {
+        let started = AtomicBool::new(false);
+        assert!(parse_event(br#"{"type":"session.updated","session":{}}"#, &started).is_empty());
+        assert!(!started.load(Ordering::SeqCst));
+        assert_eq!(
+            parse_event(
+                br#"{"type":"session.started","session":{"model":"gpt-live-1.1-codex"}}"#,
+                &started
+            ),
+            vec![SessionEvent::Model("gpt-live-1.1-codex".into())]
+        );
+        assert!(started.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn chunks_on_char_boundaries() {

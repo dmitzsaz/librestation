@@ -159,7 +159,21 @@ impl Session {
     }
 
     pub fn call(&mut self, name: &str, arguments: &Value) -> Result<String> {
-        self.call_tracked(name, arguments).map(|(text, _)| text)
+        output(&self.invoke(name, arguments)?, None)
+    }
+
+    fn invoke(&mut self, name: &str, arguments: &Value) -> Result<Value> {
+        if !arguments.is_object() {
+            return Err("MCP arguments must be a JSON object".into());
+        }
+        if !self.tools.iter().any(|t| t.name == name) {
+            return Err("unknown or disallowed MCP tool".into());
+        }
+        self.rpc(
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+            Instant::now() + self.server.timeout(),
+        )
     }
 
     pub fn call_tracked(
@@ -167,18 +181,8 @@ impl Session {
         name: &str,
         arguments: &Value,
     ) -> Result<(String, Option<String>)> {
-        if !arguments.is_object() {
-            return Err("MCP arguments must be a JSON object".into());
-        }
-        if !self.tools.iter().any(|t| t.name == name) {
-            return Err("unknown or disallowed MCP tool".into());
-        }
-        let result = self.rpc(
-            "tools/call",
-            json!({"name":name,"arguments":arguments}),
-            Instant::now() + self.server.timeout(),
-        )?;
-        let text = output(&result)?;
+        let result = self.invoke(name, arguments)?;
+        let text = output(&result, Some(name))?;
         let run = result["structuredContent"]["runId"]
             .as_str()
             .map(str::to_owned)
@@ -192,9 +196,15 @@ impl Session {
     }
 
     fn post(&mut self, msg: &Value, deadline: Instant) -> Result<Response<ureq::Body>> {
-        // Only an explicit authentication rejection permits re-sending a call.
-        // On a timeout or transport failure a write may already have happened.
-        for rejected in [false, true] {
+        let method = msg["method"].as_str().unwrap_or("request");
+        let discovery = matches!(
+            method,
+            "initialize" | "notifications/initialized" | "tools/list"
+        );
+        let mut retries = 0;
+        let mut rejected = false;
+        let mut refreshed = false;
+        loop {
             let token = match &mut self.server.auth {
                 Auth::None => None,
                 Auth::Bearer(s) => Some(s.as_str()),
@@ -204,7 +214,7 @@ impl Session {
                     &self.name,
                     &self.server.url,
                     &self.http,
-                    rejected,
+                    std::mem::take(&mut rejected),
                 )?),
             };
             let remaining = deadline
@@ -236,9 +246,30 @@ impl Session {
             if let Some(version) = &self.version {
                 request = request.header("MCP-Protocol-Version", version);
             }
-            let response = request.send_json(msg).map_err(transport)?;
+            // The relay can close a connection during discovery. Reconnect
+            // within the original deadline, never replay a tools/call on EOF.
+            let response = match request.send_json(msg) {
+                Err(ureq::Error::Io(e))
+                    if discovery
+                        && retries < 2
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                        ) =>
+                {
+                    retries += 1;
+                    continue;
+                }
+                Err(e) => return Err(format!("MCP {method}: {}", transport(e))),
+                Ok(response) => response,
+            };
             let status = response.status().as_u16();
-            if status == 401 && !rejected && matches!(self.server.auth, Auth::OAuth(_)) {
+            if status == 401 && !refreshed && matches!(self.server.auth, Auth::OAuth(_)) {
+                rejected = true;
+                refreshed = true;
                 continue;
             }
             if status == 404 && self.session_id.is_some() {
@@ -259,7 +290,6 @@ impl Session {
             }
             return Ok(response);
         }
-        unreachable!()
     }
 
     fn rpc(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
@@ -445,7 +475,22 @@ fn read_events<T>(
     Err("MCP event stream ended before the response".into())
 }
 
-fn output(result: &Value) -> Result<String> {
+/// A single T3 project's trackedFolders can fill the entire voice context.
+/// Keep identifiers and titles for matching, and the original pagination cursor.
+fn compact_projects(raw: &str) -> Option<String> {
+    let mut page: Value = serde_json::from_str(raw).ok()?;
+    for project in page.get_mut("projects")?.as_array_mut()? {
+        project.as_object_mut()?.retain(|k, v| {
+            matches!(
+                k.as_str(),
+                "id" | "title" | "name" | "environmentId" | "archivedAt" | "deletedAt"
+            ) && !v.is_null()
+        });
+    }
+    Some(page.to_string())
+}
+
+fn output(result: &Value, voice_tool: Option<&str>) -> Result<String> {
     let mut parts = Vec::new();
     if let Some(data) = result.get("structuredContent").filter(|d| d.is_object()) {
         parts.push(data.to_string());
@@ -469,7 +514,16 @@ fn output(result: &Value) -> Result<String> {
         }
         parts.push("[]".into());
     }
-    let raw = parts.join("\n");
+    let mut raw = parts.join("\n");
+    if voice_tool == Some("t3_project_list") && result["isError"] != true {
+        if let Some(compact) = compact_projects(&raw) {
+            raw = compact;
+        }
+    }
+    // The CLI gets the complete, parseable result (already bounded by BODY_LIMIT).
+    if voice_tool.is_none() && result["isError"] != true {
+        return Ok(raw);
+    }
     let mut text: String = raw.chars().take(12000).collect();
     if text.len() < raw.len() {
         text.push_str("\n[truncated]");
@@ -478,4 +532,30 @@ fn output(result: &Value) -> Result<String> {
         return Err(format!("MCP tool failed: {text}"));
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_lookup_preserves_late_matches_and_cursor_before_voice_limit() {
+        let page = json!({"projects":[
+            {"id":"1","title":"other","trackedFolders":["x".repeat(15000)]},
+            {"id":"2","title":"Example","scripts":["do not read"],"archivedAt":null}
+        ],"nextCursor":2});
+        for reply in [
+            json!({"structuredContent":page}),
+            json!({"content":[{"type":"text","text":page.to_string()}]}),
+        ] {
+            let voice = output(&reply, Some("t3_project_list")).unwrap();
+            let data: Value = serde_json::from_str(&voice).unwrap();
+            assert_eq!(data["projects"][1], json!({"id":"2","title":"Example"}));
+            assert_eq!(data["nextCursor"], 2);
+            assert_eq!(output(&reply, None).unwrap(), page.to_string());
+            assert!(output(&reply, Some("other"))
+                .unwrap()
+                .ends_with("[truncated]"));
+        }
+    }
 }

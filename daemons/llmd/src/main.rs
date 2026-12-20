@@ -40,6 +40,7 @@ mod tcng;
 #[path = "tcng_off.rs"]
 mod tcng;
 mod thinker;
+mod timer;
 mod tools;
 mod xsearch;
 
@@ -69,6 +70,8 @@ struct Config {
     voice_source: String,
     /// `gpt-live` or `loopback` (offline stand-in).
     session: String,
+    /// GPT-Live voice model on the ChatGPT/Codex endpoint.
+    live_model: String,
     focus_mode: String,
     /// With `focus_mode: duck` and `tcng_socket`: the music's level (amplitude, 0..1) while the
     /// assistant talks; 0.1 = −20 dB, as mediad's default duck.
@@ -135,6 +138,8 @@ struct Config {
     /// Sound played when a conversation starts (wake word or button), like the stock
     /// "I'm listening" earcon: `builtin` (a short soft chime), a WAV file path, or "" for none.
     earcon: String,
+    /// Repeat a local three-note chime while maind reports a ringing timer.
+    timer_chime: bool,
     /// Wake word (microWakeWord models); off when absent.
     wake_word: Option<WakeCfg>,
 }
@@ -168,6 +173,7 @@ impl Default for Config {
             playback: "null".into(),
             voice_source: "maind".into(),
             session: "loopback".into(),
+            live_model: gptlive::DEFAULT_MODEL.into(),
             focus_mode: "duck".into(),
             duck_level: 0.1,
             tcng_socket: None,
@@ -200,6 +206,7 @@ impl Default for Config {
             scrape_timeout: None,
 
             earcon: "builtin".into(),
+            timer_chime: true,
             wake_word: None,
         }
     }
@@ -250,12 +257,14 @@ struct Daemon {
     mcp: mcp::Registry,
     announcement: Option<&'static str>,
     last_error: Option<&'static str>,
+    session_model: Option<String>,
     cancelled: Arc<AtomicBool>,
     next_announcement: Instant,
     dnd: bool,
     /// The start-of-conversation sound (mono samples, rate) and the player still playing it.
     earcon: Vec<(Vec<i16>, u32)>,
     earcon_player: Option<Player>,
+    timer_alarm: Option<timer::Alarm>,
     /// Opt-in debug recordings (development only).
     debug: Option<debug::Debug>,
     session: Option<Box<dyn LiveSession>>,
@@ -287,6 +296,8 @@ struct Daemon {
     mic_rate: u32,
     /// Delegations seen in this session (to notice a typed request that got none).
     delegations_seen: u64,
+    /// A replayed delegation must not create another timer or repeat another write.
+    handled_ids: std::collections::HashSet<String>,
     /// Typed request waiting to see whether the voice delegates it: (text, when, delegations seen).
     typed: Option<(String, Instant, u64)>,
 }
@@ -517,7 +528,31 @@ impl Daemon {
         }
     }
 
+    fn set_alarm(&mut self, id: Option<u64>) {
+        let id = id.filter(|_| self.cfg.timer_chime && !self.dnd);
+        if self.timer_alarm.as_ref().map(|a| a.id) != id {
+            self.timer_alarm = id.and_then(|id| {
+                timer::Alarm::new(id, self.sink())
+                    .map_err(|e| log::warn!("timer chime: {e}"))
+                    .ok()
+            });
+        }
+    }
+
+    fn sync_alarm(&mut self) {
+        let id = if self.cfg.timer_chime && !self.dnd {
+            self.maind
+                .call("timer.list", Value::Null)
+                .ok()
+                .and_then(|v| v["ringing"]["id"].as_u64())
+        } else {
+            None
+        };
+        self.set_alarm(id);
+    }
+
     fn open_session(&mut self) {
+        self.session_model = None;
         let brief = if self.announcement.is_some() {
             "This is a one-way notification. Speak only the supplied announcement once. Never delegate, ask questions or take actions.".into()
         } else {
@@ -538,6 +573,7 @@ impl Daemon {
                     s.send_audio(&pre);
                 }
                 self.session = Some(s);
+                self.handled_ids.clear();
                 self.history.clear();
                 self.call_started = Some(Instant::now());
                 self.user_speaking = false;
@@ -602,6 +638,9 @@ impl Daemon {
     }
 
     fn delegation(&mut self, id: String, text: String) {
+        if !self.handled_ids.insert(id.clone()) {
+            return;
+        }
         log::info!("delegation {id}: {text}");
         self.delegations_seen += 1;
         if text.trim().eq_ignore_ascii_case("conversation finished") {
@@ -632,7 +671,13 @@ impl Daemon {
         let cancelled = self.cancelled.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let result = t.answer(&text, &recent, &context, &mcp, &cancelled);
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let result = match id.as_ref().and_then(|_| timer::direct(&t.device, &text)) {
+                Some(reply) => Ok(Answer::Speak(reply)),
+                None => t.answer(&text, &recent, &context, &mcp, &cancelled),
+            };
             if cancelled.load(Ordering::Acquire) {
                 return;
             }
@@ -707,7 +752,9 @@ impl Daemon {
     }
 
     fn tick(&mut self, now: Instant) {
-        if self.assistant.can_announce(self.dnd) && now >= self.next_announcement {
+        if let Some(alarm) = &mut self.timer_alarm {
+            alarm.tick(now);
+        } else if self.assistant.can_announce(self.dnd) && now >= self.next_announcement {
             if let Some(outcome) = self.mcp.take_notice() {
                 self.next_announcement = now + Duration::from_secs(15);
                 self.api
@@ -744,6 +791,10 @@ impl Daemon {
         for e in events {
             match e {
                 SessionEvent::ContentFiltered => unreachable!(),
+                SessionEvent::Model(model) => {
+                    log::info!("gpt-live: server reports {model}");
+                    self.session_model = Some(model);
+                }
                 SessionEvent::EndSession => {
                     log::info!("end_session delegated by the voice");
                     // Discard the rest of the batch, including any queued reply audio.
@@ -955,12 +1006,14 @@ fn instructions(cfg: &Config) -> String {
          {persona}\
          - This is a spoken conversation: short, warm, natural replies, one or two sentences. No lists, no markdown.\n\
          {end_session}\
+         {timer}\
          {AMBIENT_RULE}\
          {home}\
          - For other speaker actions and current events, delegate: \
          delegation is how you ask your client, which can act and look things up. Say a very short \"one moment\" (in the user's language) and delegate, then say the result as your own words.\n\
          - Never mention delegation, the client, channels or context messages.",
         lang = cfg.language,
+        timer = timer::VOICE,
         home = if hass::configured() { hass::VOICE } else { "" },
         persona = persona(cfg),
         end_session = end_session_rule(),
@@ -978,9 +1031,10 @@ fn developer_brief(place: &str) -> String {
     format!(
         "SPEAKER BRIEF:\n{place}\n\
          {end_session}\
+         {timer}\
          {AMBIENT_RULE}\
          {home}\
-         - Timers, alarms and reminders: you do NOT set them yourself: delegate.\n\
+         - Alarms and reminders: delegate.\n\
          - Volume, music (play, pause, next, what is playing), do-not-disturb, lights: you do NOT do them yourself: delegate.\n\
          - Weather, news, prices, schedules, anything that changes over time or that you are not sure of: you do NOT answer from memory: delegate.\n\
          - The time or date in other places, time differences, holidays and days off (yours or another country's or religion's): delegate, the client has exact clocks and calendars.\n\
@@ -988,6 +1042,7 @@ fn developer_brief(place: &str) -> String {
          - Anything else you can answer yourself, answer directly.",
         home = if hass::configured() { hass::VOICE } else { "" },
         end_session = end_session_rule(),
+        timer = timer::VOICE,
     )
 }
 
@@ -1247,7 +1302,12 @@ fn main() {
     let maind = Link::spawn(
         "maind",
         socket_path(services::MAIND),
-        vec!["assistant.".into(), "mic.".into(), "dnd.".into()],
+        vec![
+            "assistant.".into(),
+            "mic.".into(),
+            "dnd.".into(),
+            "timer.".into(),
+        ],
         tx.clone(),
         Msg::Maind,
     );
@@ -1357,6 +1417,7 @@ fn main() {
                 };
                 let f = gptlive::GptLiveFactory {
                     cfg: gptlive::LiveConfig {
+                        model: cfg.live_model.clone(),
                         voice: cfg.voice.clone(),
                         instructions: instructions(&cfg),
                         proxy: cfg.proxy.clone(),
@@ -1385,12 +1446,14 @@ fn main() {
         mcp: mcp::Registry::default(),
         announcement: None,
         last_error: None,
+        session_model: None,
         cancelled: Arc::new(AtomicBool::new(false)),
         next_announcement: Instant::now(),
         dnd: true,
         debug,
         earcon: Vec::new(),
         earcon_player: None,
+        timer_alarm: None,
         session: None,
         gen: 0,
         player: None,
@@ -1409,6 +1472,7 @@ fn main() {
         suppress_answer: false,
         mic_rate,
         delegations_seen: 0,
+        handled_ids: Default::default(),
         typed: None,
     };
     if let Err(e) = d.mcp.reload() {
@@ -1432,6 +1496,8 @@ fn main() {
                         "focus": d.focus_token.map(|(_, t)| t),
                         "delegations": d.assistant.delegations(),
                         "last_error": d.last_error,
+                        "live_model": (d.cfg.session == "gpt-live").then_some(&d.cfg.live_model),
+                        "session_model": d.session_model,
                         "history": d.history.iter().map(|t| json!({ "user": t.user, "text": t.text })).collect::<Vec<_>>(),
                     })),
                     "assistant.activate" => {
@@ -1488,8 +1554,15 @@ fn main() {
                 "assistant.activate" => d.input(Input::Activate),
                 "assistant.cancel" => d.input(Input::Cancel),
                 "mic.muted" => d.input(Input::MicMuted(e.data["muted"].as_bool().unwrap_or(false))),
+                "timer.finished" => d.set_alarm(e.data["id"].as_u64()),
+                "timer.dismissed" => {
+                    if d.timer_alarm.as_ref().is_some_and(|a| e.data["id"] == a.id) {
+                        d.set_alarm(None);
+                    }
+                }
                 "dnd.changed" => {
                     d.dnd = e.data["on"] != false;
+                    d.sync_alarm();
                     if d.dnd && d.announcement.is_some() {
                         d.input(Input::Cancel);
                     }
@@ -1504,6 +1577,7 @@ fn main() {
                     .maind
                     .call("dnd.get", Value::Null)
                     .is_ok_and(|v| v["on"] == false);
+                d.sync_alarm();
                 if let Ok(v) = d.maind.call("geo.get", Value::Null) {
                     let s = |x: &Value| x.as_str().map(str::to_string);
                     let place = Place {
@@ -1551,6 +1625,7 @@ fn main() {
             }
             Ok(Msg::Maind(LinkEvent::Disconnected)) => {
                 d.dnd = true;
+                d.set_alarm(None);
                 if d.announcement.is_some() {
                     d.input(Input::Cancel);
                 }

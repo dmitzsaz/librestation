@@ -150,7 +150,9 @@ fn transport(e: ureq::Error) -> String {
     match e {
         ureq::Error::Timeout(_) => "request timed out",
         ureq::Error::HostNotFound => "host not found",
-        ureq::Error::Tls(_) => "TLS error",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "TLS error",
+        ureq::Error::Io(err) => return format!("connection failed ({:?})", err.kind()),
+        ureq::Error::Protocol(_) => "HTTP protocol error",
         _ => "connection failed",
     }
     .into()

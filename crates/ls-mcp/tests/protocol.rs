@@ -60,6 +60,9 @@ fn serve(
             let mut body = vec![0; n];
             reader.read_exact(&mut body).unwrap();
             let (code, extra, text) = f(i, &base, Request { headers, body });
+            if code == 0 {
+                continue; // peer closed without sending HTTP headers
+            }
             write!(s,"HTTP/1.1 {code} Test\r\n{extra}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",text.len()).unwrap();
         }
     });
@@ -68,6 +71,39 @@ fn serve(
 
 fn init() -> Value {
     json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})
+}
+
+#[test]
+fn connection_loss_retries_discovery_but_never_replays_a_tool() {
+    let (url, join) = serve(6, |i, _, req| {
+        let method = &req.json()["method"];
+        match i {
+            0 | 4 => {
+                assert_eq!(method, if i == 0 { "initialize" } else { "tools/call" });
+                (0, String::new(), String::new())
+            }
+            1 => {
+                assert_eq!(method, "initialize");
+                reply(&req, init())
+            }
+            2 => (202, "X-Test: accepted".into(), String::new()),
+            _ => {
+                assert_eq!(method, "tools/list");
+                reply(
+                    &req,
+                    json!({"tools":[{"name":"launch","inputSchema":{"type":"object"}}]}),
+                )
+            }
+        }
+    });
+    let server = Server {
+        url,
+        ..Server::default()
+    };
+    let mut session = Session::connect(&Store::default(), "test", &server).unwrap();
+    assert!(session.call("launch", &json!({})).is_err());
+    session.refresh().unwrap();
+    join.join().unwrap();
 }
 
 #[test]

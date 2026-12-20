@@ -1,8 +1,9 @@
 //! Countdown timers. Deadlines are wall-clock (Unix ms) so they survive a restart of `maind`
-//! (`timer.state_file`). The nearest timer under 100 minutes replaces the clock with the stock
-//! `MM:SS` countdown; when one runs out it rings (screen clip + ring) until dismissed by a
-//! button, `timer.dismiss`, or `timer.ring_seconds`.
+//! (`timer.state_file`). The nearest timer replaces the clock. When one runs out it rings
+//! (screen clip + ring) until dismissed by a button, `timer.dismiss`, or `timer.ring_seconds`.
 
+use ls_hal::frame::{ScreenFrame, SCREEN_H, SCREEN_W};
+use ls_hal::gfx;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,9 +20,6 @@ pub struct Timers {
     pub list: Vec<Timer>,
     next_id: u64,
 }
-
-/// Countdown shown only below this (stock: `MM:SS`, rejects ≥ 100 min).
-pub const COUNTDOWN_MAX_MS: u64 = 100 * 60 * 1000;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -91,10 +89,24 @@ impl Timers {
         gone
     }
 
-    /// Remaining time of the nearest timer if it is short enough for the countdown screen.
-    pub fn countdown(&self, now: u64) -> Option<u64> {
-        let r = self.list.first()?.deadline_ms.saturating_sub(now);
-        (r < COUNTDOWN_MAX_MS).then_some(r)
+    /// Keep the stock MM:SS digits when they fit. Longer timers show HH:MM,
+    /// rounded up. The shrinking line distinguishes both formats from the clock.
+    pub fn countdown(&self, now: u64) -> Option<ScreenFrame> {
+        let t = self.list.first()?;
+        let ms = t.deadline_ms.saturating_sub(now).min(t.duration_ms);
+        let mut frame = if ms.div_ceil(1000) < 100 * 60 {
+            gfx::countdown(ms, 255)
+        } else {
+            let minutes = ms.div_ceil(60_000) as u32;
+            gfx::digits_pair(minutes / 60, minutes % 60, true, 255)
+        };
+        let lit = ms
+            .saturating_mul(SCREEN_W as u64)
+            .div_ceil(t.duration_ms.max(1));
+        for x in 0..lit {
+            frame.set(x as i32, SCREEN_H as i32 - 1, 128);
+        }
+        Some(frame)
     }
 }
 
@@ -108,16 +120,41 @@ mod tests {
         let a = t.start(1_000, 300_000, Some("tea".into()));
         let b = t.start(1_000, 60_000, None);
         assert_eq!(t.list[0].id, b.id); // nearest first
-        assert_eq!(t.countdown(1_000), Some(60_000));
+        assert_eq!(t.countdown(1_000).unwrap().get(20, 11), 128);
         assert!(t.due(60_999).is_empty());
         assert_eq!(t.due(61_000), vec![b]);
         assert_eq!(t.cancel(Some(a.id)).len(), 1);
         assert!(t.list.is_empty());
-        t.start(0, 2 * COUNTDOWN_MAX_MS, None);
-        assert_eq!(t.countdown(0), None); // long timers keep the clock on screen
+        assert!(t.countdown(0).is_none());
+        t.start(0, 7_200_000, None);
         let json = serde_json::to_string(&t).unwrap();
         let back: Timers = serde_json::from_str(&json).unwrap();
         assert_eq!(back.list.len(), 1);
         assert_eq!(t.cancel(None).len(), 1);
+    }
+
+    #[test]
+    fn nearest_timer_digits_and_progress_survive_restart() {
+        let mut timers = Timers::default();
+        timers.start(0, 86_400_000, None);
+        timers.start(0, 480_000, Some("пельмени".into()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timers.json");
+        timers.save(path.to_str()).unwrap();
+        let mut timers = Timers::load(path.to_str());
+        let check = |timers: &Timers, now, left, right, bars| {
+            let mut expected = gfx::digits_pair(left, right, true, 255);
+            for x in 0..bars {
+                expected.set(x, 11, 128);
+            }
+            assert_eq!(timers.countdown(now), Some(expected));
+        };
+        check(&timers, 0, 8, 0, 21);
+        check(&timers, 240_001, 4, 0, 11);
+        check(&timers, 479_999, 0, 1, 1);
+        assert_eq!(timers.due(480_000).len(), 1);
+        check(&timers, 480_000, 23, 52, 21);
+        check(&timers, 86_400_000 - 5_999_001, 1, 40, 2);
+        check(&timers, 86_400_000 - 5_999_000, 99, 59, 2);
     }
 }

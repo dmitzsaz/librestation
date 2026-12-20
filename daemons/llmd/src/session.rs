@@ -11,6 +11,8 @@ pub const END_SESSION: &str = "end_session";
 /// What a session reports back.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
+    /// Model id as reported by the service, which may differ from the requested alias.
+    Model(String),
     /// Connected; audio sent before this was buffered and is delivered now.
     Ready,
     /// The user started speaking (the server's turn detection).
