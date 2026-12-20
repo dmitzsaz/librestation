@@ -44,6 +44,8 @@ pub enum Answer {
     Speak(String),
     /// A successful forecast lookup also identifies location-only follow-ups.
     Forecast(String),
+    /// Measured tenths of a degree Celsius from this delegation only.
+    Home(String, Vec<i16>),
     EndSession,
 }
 
@@ -416,7 +418,8 @@ impl Thinker {
             prompt += "</conversation>\n";
         }
         prompt += &format!("<request>{request}</request>");
-        let mut home = hass::configured().then(hass::Home::default);
+        let hass_enabled = hass::configured();
+        let mut home = None;
         let mut instructions = format!(
             "You are the thinking part of a voice assistant in a smart speaker. The voice model hands you the user's request \
              (as it understood it) and the recent conversation; what you write is spoken to the user as the assistant's own words.\n\
@@ -444,7 +447,7 @@ impl Thinker {
              - If you cannot do the thing, say so plainly.\n{}",
             context
         );
-        if home.is_some() {
+        if hass_enabled {
             instructions.push_str(hass::THINK);
         }
         instructions.push_str(&mcp.instructions());
@@ -468,7 +471,7 @@ impl Thinker {
             }
             if round < MAX_TOOL_ROUNDS {
                 tools.extend(self.research.definitions(&self.x));
-                if home.is_some() {
+                if hass_enabled {
                     tools.extend(hass::definitions());
                 }
                 tools.extend(mcp.definitions());
@@ -502,14 +505,16 @@ impl Thinker {
                             it["call_id"].clone(),
                         );
                         let mut args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
-                        let out = match (&mut home, name) {
-                            (_, n) if n.starts_with("mcp__") && round < MAX_TOOL_ROUNDS => {
+                        let out = match name {
+                            n if n.starts_with("mcp__") && round < MAX_TOOL_ROUNDS => {
                                 let result = mcp.call(n, &args);
                                 forecast |=
                                     result.is_ok() && n.ends_with("__openmeteo_get_forecast");
                                 result
                             }
-                            (Some(h), "hass_list" | "hass_control") => h.call(name, &args),
+                            "hass_list" | "hass_control" if hass_enabled => home
+                                .get_or_insert_with(hass::Home::default)
+                                .call(name, &args),
                             _ => queue
                                 .prepare(name, &mut args)
                                 .and_then(|_| self.tool(name, &args)),
@@ -529,6 +534,8 @@ impl Thinker {
                     Err("the model returned no text".into())
                 } else if forecast {
                     Ok(Answer::Forecast(spoken))
+                } else if let Some(home) = home {
+                    Ok(Answer::Home(spoken, home.readings()))
                 } else {
                     Ok(Answer::Speak(spoken))
                 };

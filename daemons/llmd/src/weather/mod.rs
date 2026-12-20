@@ -28,19 +28,29 @@ enum Scene {
 }
 
 impl Scene {
-    fn degrees(self) -> Option<i8> {
+    fn tenths(self) -> Option<i16> {
         match self {
-            Self::Temperature(n) => Some(n),
-            Self::Tenths(n) => Some((n / 10) as i8),
+            Self::Temperature(n) => Some(i16::from(n) * 10),
+            Self::Tenths(n) => Some(n),
             _ => None,
         }
     }
+
+    fn degrees(self) -> Option<i8> {
+        self.tenths().map(|n| (n / 10) as i8)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Plan {
+    Forecast(Vec<Scene>),
+    Home(Vec<i16>),
 }
 
 #[derive(Default)]
 pub struct Weather {
     requested: bool,
-    next_plan: Option<Vec<Scene>>,
+    next_plan: Option<Plan>,
     turn: Turn,
     screen: screen::Screen,
 }
@@ -51,7 +61,7 @@ struct Turn {
     done: bool,
     first_text: Option<u64>,
     last_text: Option<u64>,
-    plan: Option<Vec<Scene>>,
+    plan: Option<Plan>,
     words: text::Words,
     // Predicted times relative to the first voiced packet.
     pending: VecDeque<(u64, Scene)>,
@@ -70,12 +80,26 @@ impl Weather {
         self.requested |= text::weather_request(text);
     }
 
+    pub fn home(&mut self, answer: &str, readings: Vec<i16>) {
+        // A list may cover many rooms. Keep only measurements selected for
+        // this answer, then wait for the voice to actually say each value.
+        let measurements = Plan::Home(readings);
+        let scenes: Vec<_> = text::Words::answer(answer)
+            .scenes(Some(&measurements))
+            .filter_map(|(_, scene)| scene.tenths())
+            .collect();
+        log::info!("weather: home, {} measured temperatures", scenes.len());
+        self.requested |= !scenes.is_empty();
+        // An empty plan also blocks generic "сколько градусов" matching.
+        self.next_plan = Some(Plan::Home(scenes));
+    }
+
     pub fn forecast(&mut self, answer: &str, from_tool: bool) {
         // A follow-up like "and tomorrow?" can omit the word weather.
-        let mut words = text::Words::default();
-        words.append(answer, 0);
-        words.append(".", 0);
-        let scenes: Vec<_> = words.scenes(None).map(|(_, scene)| scene).collect();
+        let scenes: Vec<_> = text::Words::answer(answer)
+            .scenes(None)
+            .map(|(_, scene)| scene)
+            .collect();
         if from_tool
             || self.requested
             || (scenes.iter().any(|s| s.degrees().is_some())
@@ -88,7 +112,7 @@ impl Weather {
             );
             // A second delegation can finish mid-word in the spoken answer.
             // Its plan belongs to a later turn. Only turn boundaries reset timing.
-            self.next_plan = Some(scenes);
+            self.next_plan = Some(Plan::Forecast(scenes));
         }
     }
 
@@ -139,7 +163,7 @@ impl Weather {
         let mut earliest = 0;
         turn.pending = turn
             .words
-            .scenes(turn.plan.as_deref())
+            .scenes(turn.plan.as_ref())
             // A fragment such as "ясно, п" starts two cues. Give them
             // distinct positions so the committed icon cannot eat the next
             // word, and leave time for the transition to finish.

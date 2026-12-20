@@ -35,6 +35,14 @@ lsctl hassd hass.control '{"entity_ids":["light.desk"],"action":"turn_on","data"
 
 GPT Live delegates smart home requests to the thinker. It must discover every target during the current delegation. Home Assistant checks exposure, entity availability and the action allowlist again at execution. A successful service call can precede physical completion. A lost response means the outcome is unknown. Never automatically replay writes.
 
+### Room temperature on the speaker display
+
+Assign a room air sensor or thermostat to an area in Home Assistant and expose it to Assist. Check that the speaker can see it with `lsctl hassd hass.list '{"domain":"sensor"}'` or `lsctl hassd hass.list '{"domain":"climate"}'`. Ask «Сколько градусов в спальне?» or follow up with «А на кухне?».
+
+For each request, `llmd` reads a temperature sensor's numeric `state` or a thermostat's `current_temperature`. The bridge reports the thermostat target separately as `temperature`. Explicit °F and K readings are converted to °C. When HA omits the unit on a temperature entity, the speaker assumes °C. The local `hass_list` tool adds `measured_celsius` rounded to tenths for the voice response. The wire protocol is unchanged.
+
+With `weather_display` enabled, the speaker shows the measurements as they are spoken, in room order. Only values present in both the current lookup and the answer qualify. Unavailable readings and control confirmations leave the display alone. The speaker keeps no temperature history for subsequent requests.
+
 ## Wire protocol v1
 
 The pairing code is a base64 SHA-256 certificate fingerprint, a dot and a base64 token. The HA client pins the certificate before sending `{"type":"auth","token":"…"}`. The server responds with `{"type":"hello","version":1}`. A probe sets `probe:true` and exits after authentication.

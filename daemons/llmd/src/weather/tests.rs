@@ -350,10 +350,22 @@ fn replay_on_maind() {
     // Replay the missing-cue reports through the real display connection.
     // Advance the virtual audio clock between changes, then allow maind to
     // compose the first frame of each new scene before checking its pixels.
-    for &(plan, spoken, expected) in super::scenarios::REPORTS {
+    use super::scenarios::{rooms, stream, REPORTS, ROOMS_PLAN, ROOMS_SPOKEN};
+    let forecasts = REPORTS.iter().map(|&(plan, spoken, expected)| {
+        let mut w = Weather::default();
+        w.forecast(plan, true);
+        (w, spoken, expected)
+    });
+    let indoor = (
+        rooms(ROOMS_PLAN),
+        ROOMS_SPOKEN,
+        &[Tenths(224), Tenths(205)][..],
+    );
+    for (w, spoken, expected) in forecasts.chain([indoor]) {
         let mut seen = Vec::new();
         let mut previous = None;
-        super::scenarios::stream(plan, spoken, 4, 320, |w, played| {
+        let mut snow_animated = false;
+        stream(w, spoken, 4, 320, |w, played| {
             std::thread::sleep(Duration::from_millis(5));
             w.render(played);
             let current = w.turn.visible.map(|(_, scene)| scene);
@@ -365,7 +377,15 @@ fn replay_on_maind() {
                 check(current.map(|scene| (scene, 0)));
                 previous = current;
             }
+            if let Some((at, Snow)) = w.turn.visible {
+                if played == at + 320 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    check(Some((Snow, 1)));
+                    snow_animated = true;
+                }
+            }
         });
         assert_eq!(seen, expected);
+        assert_eq!(snow_animated, expected.contains(&Snow));
     }
 }

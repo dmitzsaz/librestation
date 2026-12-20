@@ -1,6 +1,6 @@
 //! Small Russian forecast vocabulary. The transcript is a stream of arbitrary
 //! UTF-8 fragments, including split words and punctuation attached to a word.
-use super::Scene;
+use super::{Plan, Scene};
 
 pub(super) fn weather_request(text: &str) -> bool {
     let lower = text.to_lowercase().replace('ё', "е");
@@ -83,6 +83,13 @@ pub(super) struct Words {
 }
 
 impl Words {
+    pub fn answer(answer: &str) -> Self {
+        let mut words = Self::default();
+        words.append(answer, 0);
+        words.append(".", 0);
+        words
+    }
+
     pub fn append(&mut self, part: &str, at: u64) {
         // Bound memory and rescanning even for a malformed or very long turn.
         self.bytes = self.bytes.saturating_add(part.len());
@@ -122,16 +129,19 @@ impl Words {
         }
     }
 
-    pub fn scenes<'a>(
-        &'a self,
-        plan: Option<&'a [Scene]>,
-    ) -> impl Iterator<Item = (u64, Scene)> + 'a {
+    pub fn scenes<'a>(&'a self, plan: Option<&'a Plan>) -> impl Iterator<Item = (u64, Scene)> + 'a {
+        let (forecast, home): (&[Scene], _) = match plan {
+            Some(Plan::Home(values)) => (&[], Some(values.as_slice())),
+            Some(Plan::Forecast(values)) => (values, None),
+            None => (&[], None),
+        };
         self.tokens
             .iter()
             .enumerate()
             .filter_map(move |(i, (at, _))| {
-                if let Some(value) = self.temperature(i, plan.unwrap_or_default()) {
-                    return Some((*at, value));
+                let temperature = self.temperature(i, forecast, home);
+                if temperature.is_some() || home.is_some() {
+                    return temperature;
                 }
                 let mut condition = self.condition(i)?;
                 if self.negated(i) {
@@ -139,11 +149,19 @@ impl Words {
                 }
                 // The complete forecast disambiguates "облачно с прояснениями"
                 // and negatives like "дождя не будет" before their suffix arrives.
-                if let Some(plan) = plan {
+                if let Some(Plan::Forecast(plan)) = plan {
                     if condition == Scene::Cloud && !plan.contains(&Scene::Cloud) {
                         condition = Scene::PartlyCloudy;
                     }
-                    if !plan.contains(&condition) {
+                    // The voice can replace an unfamiliar weather term with
+                    // an explicit observation. A bare "снега" may still be
+                    // followed by "не будет", so keep the guard for it.
+                    let falling = matches!(condition, Scene::Snow | Scene::Rain)
+                        && matches!(
+                            self.word(i.wrapping_sub(1)),
+                            "идет" | "идут" | "падает" | "выпадает" | "выпадают" | "сыплет"
+                        );
+                    if !plan.contains(&condition) && !falling {
                         return None;
                     }
                 }
@@ -180,6 +198,14 @@ impl Words {
             "дождь" | "дожди" | "дождя" | "дождей" | "дождиком" | "дождик" | "дождем"
             | "дождливо" | "ливень" | "ливни" | "морось" | "моросит" | "rain" | "rainy"
             | "showers" => Scene::Rain,
+            "снежные" | "снежных" | "снежными"
+                if matches!(
+                    self.word(i + 1),
+                    "зерна" | "зерен" | "зернами" | "хлопья" | "хлопьев" | "хлопьями"
+                ) =>
+            {
+                Scene::Snow
+            }
             "снежная" | "снежной" | "снежную"
                 if matches!(
                     self.word(i + 1),
@@ -282,7 +308,37 @@ impl Words {
         false
     }
 
-    fn temperature(&self, i: usize, plan: &[Scene]) -> Option<Scene> {
+    // Spoken fractions include "две целых и четыре десятых" and
+    // "двадцать два и четыре". Return the position of the fractional digit.
+    fn fraction(&self, end: &mut usize, home: bool) -> Option<(i8, usize)> {
+        let mut i = *end;
+        if self.word(i) == "с" && self.word(i + 1) == "половиной" {
+            *end += 2;
+            return Some((5, i + 1));
+        }
+        match self.word(i) {
+            "целая" | "целых" | "целую" => {
+                i += 1;
+                i += usize::from(self.word(i) == "и");
+            }
+            "и" if home => i += 1,
+            "запятая" | "точка" => i += 1,
+            _ => return None,
+        }
+        let digit @ 0..=9 = number(self.word(i))? else {
+            return None;
+        };
+        *end = i
+            + 1
+            + usize::from(matches!(
+                self.word(i + 1),
+                "десятых" | "десятая" | "десятую"
+            ));
+        Some((digit, i))
+    }
+
+    fn temperature(&self, i: usize, plan: &[Scene], home: Option<&[i16]>) -> Option<(u64, Scene)> {
+        let at = self.tokens[i].0;
         let sign = |w: &str| match w {
             "минус" | "-" | "minus" => Some(-1),
             "плюс" | "+" | "plus" => Some(1),
@@ -304,7 +360,8 @@ impl Words {
             // The sign may arrive well before the number. Only infer a value
             // when the forecast has a single possible temperature of this sign.
             let sign = signed?;
-            if word == "-"
+            if home.is_some()
+                || word == "-"
                 || !(first.is_empty()
                     || (self.in_word
                         && start + 1 == self.tokens.len()
@@ -312,7 +369,7 @@ impl Words {
             {
                 return None;
             }
-            return unique_temperature(plan, |v| v.signum() == sign);
+            return Some((at, unique_temperature(plan, |v| v.signum() == sign)?));
         };
         let mut end = start + 1;
         let context = self.temperature_context(i);
@@ -321,21 +378,26 @@ impl Words {
             if let Some(unit @ 1..=9) = number(self.word(end)) {
                 n += unit;
                 end += 1;
-            } else if self.word(end).is_empty() || (self.in_word && end + 1 == self.tokens.len()) {
+            } else if home.is_none()
+                && (self.word(end).is_empty() || (self.in_word && end + 1 == self.tokens.len()))
+            {
                 // "двадцати" can be the start of "двадцати четырёх".
                 // Wait for the unit unless the plan resolves the ambiguity.
                 if signed.is_none() && !context {
                     return None;
                 }
-                return unique_temperature(plan, |v| v * multiplier / 10 == n / 10);
+                return Some((
+                    at,
+                    unique_temperature(plan, |v| v * multiplier / 10 == n / 10)?,
+                ));
             }
         }
-        let fraction = if self.word(end) == "с" && self.word(end + 1) == "половиной" {
-            end += 2;
-            5
-        } else {
-            decimal.bytes().next().map_or(0, |b| b - b'0')
-        };
+        let (fraction, last_digit) = decimal
+            .bytes()
+            .next()
+            .map(|b| ((b - b'0') as i8, start))
+            .or_else(|| self.fraction(&mut end, home.is_some()))
+            .unwrap_or((0, end - 1));
         let next = self.word(end);
         let frost = next == "мороза" || self.word(end + 1) == "мороза";
         let sign = signed.unwrap_or(if frost { -1 } else { 1 });
@@ -345,6 +407,29 @@ impl Words {
         } else {
             Scene::Tenths(i16::from(value) * 10 + i16::from(sign) * i16::from(fraction))
         };
+        if let Some(readings) = home {
+            let tenths = scene.tenths()?;
+            if !readings.contains(&tenths) || !(degree(next) || matches!(next, "" | ".")) {
+                return None;
+            }
+            // In a multi-room answer "двадцать" may still grow into
+            // "двадцать два", or "22," into "22,4".
+            if fraction == 0
+                && (next.is_empty() || self.decimal_point)
+                && readings.iter().any(|&v| {
+                    v != tenths
+                        && (v / 10 == i16::from(value)
+                            || (is_tens(first)
+                                && end == start + 1
+                                && v / 100 == i16::from(value / 10)))
+                })
+            {
+                return None;
+            }
+            // A long fraction can outlast the late-mark window. Align measured
+            // values with the last digit, once we can check the entire number.
+            return Some((self.tokens[last_digit].0, scene));
+        }
         let planned = plan.contains(&scene);
         if signed.is_none() && !degree(next) {
             let boundary = matches!(next, "." | "утром" | "днем" | "вечером" | "ночью");
@@ -365,7 +450,7 @@ impl Words {
         }
         if fraction == 0 && !planned && (next.is_empty() || next == "с" || self.decimal_point) {
             if let Some(prediction @ Scene::Tenths(_)) = unique_temperature(plan, |v| v == value) {
-                return Some(prediction);
+                return Some((at, prediction));
             }
         }
         if fraction == 0 && end == self.tokens.len() && self.in_word && n < 10 {
@@ -377,9 +462,10 @@ impl Words {
                         && v.signum() == multiplier
                         && v.abs() / 10 == n
                         && (first.is_ascii() || v.abs() % 10 == 0))
-            });
+            })
+            .map(|scene| (at, scene));
         }
-        Some(scene)
+        Some((at, scene))
     }
 }
 

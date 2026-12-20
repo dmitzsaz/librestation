@@ -33,24 +33,27 @@ pub(super) const REPORTS: &[(&str, &str, &[Scene])] = &[
         "Сейчас пасмурно, около четырёх градусов, ощущается как один. Сегодня осадки почти наверняка будут, так что зонт пригодится.",
         &[Cloud, Temperature(4), Temperature(1), Precipitation],
     ),
+    (
+        "Около нуля, снежные зёрна. По ощущениям примерно минус три.",
+        "Сейчас около нуля, идёт снежная крупа, по ощущениям примерно минус три.",
+        &[Temperature(0), Snow, Temperature(-3)],
+    ),
 ];
 
 /// Deliver each fragment with a small network delay, estimate audio as 200 ms
 /// per fragment and leave 160 ms in the player. Never feed an oracle transcript.
 pub(super) fn stream(
-    forecast: &str,
+    mut w: Weather,
     spoken: &str,
     width: usize,
     delay: u64,
     mut tick: impl FnMut(&mut Weather, u64),
 ) {
-    let mut w = Weather::default();
-    w.forecast(forecast, true);
     let chars: Vec<_> = spoken.chars().collect();
     let mut parts = chars.chunks(width);
     let end = parts.len() as u64 * 200 + 400;
     for now in (0..end + 1100).step_by(20) {
-        if now >= delay && (now - delay) % 200 == 0 {
+        if now >= delay && (now - delay).is_multiple_of(200) {
             if let Some(part) = parts.next() {
                 let at = 200 + now - delay;
                 w.fragment(at, at + 200, &part.iter().collect::<String>());
@@ -67,12 +70,24 @@ pub(super) fn stream(
 }
 
 fn assert_report(forecast: &str, spoken: &str, expected: &[Scene]) {
+    assert_stream(
+        || {
+            let mut w = Weather::default();
+            w.forecast(forecast, true);
+            w
+        },
+        spoken,
+        expected,
+    );
+}
+
+fn assert_stream(start: impl Fn() -> Weather, spoken: &str, expected: &[Scene]) {
     for width in [3, 5, 7] {
         for delay in [80, 320] {
             for spoken in [spoken, spoken.trim_end_matches('.')] {
                 let mut seen = Vec::new();
                 let mut last = None;
-                stream(forecast, spoken, width, delay, |w, played| {
+                stream(start(), spoken, width, delay, |w, played| {
                     let picture = w.turn.picture(played).map(|p| p.0);
                     if let Some(scene) = picture.filter(|_| picture != last) {
                         seen.push(scene);
@@ -86,10 +101,196 @@ fn assert_report(forecast: &str, spoken: &str, expected: &[Scene]) {
     }
 }
 
+pub(super) fn rooms(answer: &str) -> Weather {
+    let readings = crate::hass::test_readings(serde_json::json!({"entities":[
+        {"entity_id":"sensor.one","area":"Kitchen","device_class":"temperature","state":"22.42","unit_of_measurement":"°C"},
+        {"entity_id":"sensor.two","area":"Kitchen","device_class":"humidity","state":"45","unit_of_measurement":"%"},
+        {"entity_id":"climate.three","area":"Bedroom","state":"heat","current_temperature":20.5,"temperature":24}
+    ]}));
+    let mut w = Weather::default();
+    w.request("А на кухне?");
+    w.home(answer, readings);
+    w
+}
+
+pub(super) const ROOMS_PLAN: &str = "На кухне 22,4 °C. В спальне 20,5 °C.";
+pub(super) const ROOMS_SPOKEN: &str =
+    "На кухне двадцать две целых и четыре десятых градуса. В спальне двадцать с половиной.";
+
+#[test]
+fn current_measurements_follow_the_spoken_room() {
+    assert_stream(
+        || rooms(ROOMS_PLAN),
+        ROOMS_SPOKEN,
+        &[Tenths(224), Tenths(205)],
+    );
+    for speech in [
+        "На кухне двадцать два и четыре.",
+        "На кухне двадцать две целых четыре десятых градуса.",
+        "На кухне сейчас 22.4 градуса, влажность 45 процентов.",
+        "На кухне плюс двадцать два запятая четыре.",
+        "На кухне 22,4°.",
+    ] {
+        assert_stream(|| rooms("На кухне 22,4 градуса."), speech, &[Tenths(224)]);
+    }
+    assert_stream(
+        || rooms("В спальне двадцать с половиной градусов."),
+        "В спальне 20,5 градуса. Задано двадцать четыре градуса.",
+        &[Tenths(205)],
+    );
+}
+
+#[test]
+fn no_household_icons_or_unverified_values() {
+    for speech in [
+        "На кухне двадцать два и восемь градуса.",
+        "Цель — двадцать четыре градуса.",
+        "Ясно. Влажность сорок пять процентов.",
+        "В спальне 20,5 градуса.",
+    ] {
+        assert_stream(|| rooms("На кухне 22,4 градуса."), speech, &[]);
+    }
+    assert_stream(
+        || {
+            let mut w = Weather::default();
+            w.request("Сколько градусов в помещении?");
+            w.home("Датчик недоступен. Задано 24 градуса.", vec![]);
+            w
+        },
+        "Задано двадцать четыре градуса.",
+        &[],
+    );
+}
+
+#[test]
+fn overlapping_measurements_do_not_flash_a_prefix() {
+    for spoken in [
+        "На кухне двадцать две целых четыре десятых градуса. В спальне двадцать градусов.",
+        "На кухне 22,4. В спальне 20 градусов.",
+    ] {
+        assert_stream(
+            || {
+                let mut w = Weather::default();
+                w.home("На кухне 22,4. В спальне 20°.", vec![200, 224]);
+                w
+            },
+            spoken,
+            &[Tenths(224), Temperature(20)],
+        );
+    }
+}
+
+#[test]
+fn measured_values_survive_different_spoken_forms() {
+    for (reading, answer, speech, scene) in [
+        (
+            224,
+            "Двадцать две целых четыре десятых градуса.",
+            "В комнате 22,4.",
+            Tenths(224),
+        ),
+        (
+            210,
+            "В гостиной 21°.",
+            "В гостиной двадцать один градус.",
+            Temperature(21),
+        ),
+        (
+            200,
+            "В гостиной 20°.",
+            "В гостиной двадцать.",
+            Temperature(20),
+        ),
+        (0, "В гараже ноль градусов.", "Сейчас ноль.", Temperature(0)),
+        (
+            -5,
+            "На балконе −0,5°.",
+            "Минус ноль целых пять десятых градуса.",
+            Tenths(-5),
+        ),
+        (
+            -23,
+            "На балконе −2,3°.",
+            "Минус две целых три десятых.",
+            Tenths(-23),
+        ),
+    ] {
+        assert_stream(
+            || {
+                let mut w = Weather::default();
+                w.home(answer, vec![reading]);
+                w
+            },
+            speech,
+            &[scene],
+        );
+    }
+}
+
+#[test]
+fn all_tenths_at_different_word_boundaries() {
+    let digits = [
+        "ноль",
+        "одна",
+        "две",
+        "три",
+        "четыре",
+        "пять",
+        "шесть",
+        "семь",
+        "восемь",
+        "девять",
+    ];
+    for (n, digit) in digits.iter().enumerate() {
+        let unit = if n == 1 {
+            "десятая"
+        } else {
+            "десятых"
+        };
+        let expected = if n == 0 {
+            Temperature(21)
+        } else {
+            Tenths(210 + n as i16)
+        };
+        for prefix in ["", "Сейчас ", "Дома ", "В комнате ", "В детской сейчас "]
+        {
+            let speech = format!("{prefix}двадцать одна целая и {digit} {unit} градуса.");
+            assert_stream(
+                || {
+                    let mut w = Weather::default();
+                    w.home(&format!("В комнате 21,{n} °C."), vec![210 + n as i16]);
+                    w
+                },
+                &speech,
+                &[expected],
+            );
+        }
+    }
+}
+
 #[test]
 fn freezing_and_snow_pellets() {
     let (plan, speech, scenes) = REPORTS[0];
     assert_report(plan, speech, scenes);
+    for (plan, speech) in [
+        ("Снежные зёрна.", "Идёт снежная крупа."),
+        ("Снежная крупа.", "Выпадают снежные зерна."),
+        ("Выпадение снежных зёрен.", "Снег."),
+        ("Снег.", "Осадки в виде снежных зёрен."),
+        ("Зимняя морось.", "Сейчас идёт снег."),
+        ("Сейчас около нуля.", "Идёт снежная крупа."),
+    ] {
+        assert_report(plan, speech, &[Snow]);
+    }
+    for speech in [
+        "Снежных зёрен не ожидается.",
+        "Без снежной крупы.",
+        "Сейчас не идёт снег.",
+        "Снега не будет.",
+        "Снежные вершины.",
+    ] {
+        assert_report("Без осадков.", speech, &[]);
+    }
 }
 
 #[test]
@@ -224,7 +425,7 @@ fn weather_extremes_from_search_without_a_forecast_tool() {
         "По данным наблюдений, минус пятьдесят два с половиной градуса.",
         false,
     );
-    assert_eq!(w.next_plan.as_deref(), Some(scenes));
+    assert_eq!(w.next_plan, Some(super::Plan::Forecast(scenes.to_vec())));
     w.fragment(200, 400, "Минус");
     w.created();
     w.voice(500);
@@ -268,7 +469,7 @@ fn all_whole_temperatures_from_minus_sixty_to_plus_sixty() {
         let n = value.unsigned_abs() as usize;
         let words = if n < 20 {
             units[n].to_owned()
-        } else if n % 10 == 0 {
+        } else if n.is_multiple_of(10) {
             tens[n / 10].to_owned()
         } else {
             format!("{} {}", tens[n / 10], units[n % 10])
