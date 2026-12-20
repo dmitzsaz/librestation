@@ -1,0 +1,52 @@
+--- a/shairport.c
++++ b/shairport.c
+@@ -622,3 +622,3 @@
+-  config.model = strdup("ShairportSync");
++  config.model = strdup("AudioAccessory6,1"); // full-size HomePod (2nd gen) in the iOS picker
+   // config.model = strdup("AirPort10,115");
+   //  config.model = strdup("AudioAccessory5,1");
+--- a/dbus/org.gnome.ShairportSync.xml
++++ b/dbus/org.gnome.ShairportSync.xml
+@@ -13,3 +13,7 @@
+     <property name="DriftTolerance" type="d" access="readwrite" />
+     <property name='Volume' type='d' access='readwrite'/>
++    <property name="NativeVolume" type="b" access="read"/>
++    <signal name="VolumeRequested">
++      <arg name="volume" type="d"/>
++    </signal>
+     <method name="DropSession"/>
+--- a/dbus/dbus-service.c
++++ b/dbus/dbus-service.c
+@@ -979,2 +979,3 @@
+   shairport_sync_set_drift_tolerance(SHAIRPORT_SYNC(shairportSyncSkeleton), config.tolerance);
++  shairport_sync_set_native_volume(shairportSyncSkeleton, config.ignore_volume_control != 0);
+   shairport_sync_set_volume(SHAIRPORT_SYNC(shairportSyncSkeleton), config.airplay_volume);
+--- a/rtsp.c
++++ b/rtsp.c
+@@ -3429,4 +3429,12 @@
+     if (!strncmp(cp, "volume: ", strlen("volume: "))) {
+-      float volume = atof(cp + strlen("volume: "));
++      // An invalid value must never become 0 dB (100% on the station).
++      char *start = cp + strlen("volume: "), *end;
++      errno = 0;
++      float volume = strtof(start, &end);
++      if (errno || end == start || *end != 0 ||
++          !(volume == -144.0f || (volume >= -30.0f && volume <= 0.0f))) {
++        cp = next;
++        continue;
++      }
+       debug(3, "Connection %d: request to set AirPlay Volume to: %f.", conn->connection_number,
+             volume);
+@@ -3441,5 +3449,12 @@
+       if (principal_conn == conn) {
+         debug(3, "Connection %d: set player volume to %.3f.", conn->connection_number, volume);
+         player_volume(volume, conn);
++#ifdef CONFIG_DBUS_INTERFACE
++        // Only SET_PARAMETER from the owning sender is a volume request.
++        // Initial gain and D-Bus writes from the station also produce pvol
++        // metadata, but must never feed back into the station mixer.
++        if (config.ignore_volume_control && dbus_service_is_running())
++          shairport_sync_emit_volume_requested(shairportSyncSkeleton, volume);
++#endif
+         debug(3, "Connection %d: set player volume to %.3f success.", conn->connection_number,
+               volume);

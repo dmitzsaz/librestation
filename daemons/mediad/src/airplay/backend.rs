@@ -2,6 +2,7 @@
 //! maps NQPTP's shared memory and cannot follow a replacement clock itself.
 use super::{Command, Config, Metadata, Msg, PlayState, Session, Status};
 use crate::artwork::{self, Artwork};
+use futures_lite::{future::block_on, StreamExt};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -10,6 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use zbus::blocking::{connection::Builder, fdo::DBusProxy, Connection};
@@ -105,6 +107,47 @@ fn position(bus: &Connection) -> zbus::Result<u64> {
     Ok(i64::try_from(us)?.max(0) as u64 / 1000)
 }
 
+fn from_db(db: f64) -> Option<u8> {
+    match db {
+        -144.0 => Some(0),
+        -30.0..=0.0 => Some(((db / 30. + 1.) * 100.).round() as u8),
+        _ => None,
+    }
+}
+
+fn to_db(level: u8) -> f64 {
+    if level == 0 {
+        -144.0
+    } else {
+        (level as f64 - 100.) * 0.3
+    }
+}
+
+fn sync_volume(bus: &Connection, level: u8, session: bool) -> zbus::Result<()> {
+    let db = to_db(level);
+    if session {
+        // The remote method sends a dvlc notification to the active phone.
+        bus.call_method(
+            Some(SERVICE),
+            PATH,
+            Some(REMOTE),
+            "SetAirplayVolume",
+            &(db,),
+        )?;
+    } else {
+        // With no session the remote method is a no-op. Set the value used
+        // by /info and GET_PARAMETER for the next sender instead.
+        bus.call_method(
+            Some(SERVICE),
+            PATH,
+            Some(PROPERTIES),
+            "Set",
+            &(MAIN, "Volume", Value::from(db)),
+        )?;
+    }
+    Ok(())
+}
+
 fn send(bus: &Connection, command: Command) -> zbus::Result<()> {
     let set = |key: &str, value: Value<'_>| {
         bus.call_method(
@@ -120,20 +163,7 @@ fn send(bus: &Connection, command: Command) -> zbus::Result<()> {
         Command::Disconnect => bus.call_method(Some(SERVICE), PATH, Some(MAIN), "DropSession", &()),
         Command::Shuffle(on) => set("Shuffle", on.into()),
         Command::LoopStatus(mode) => set("LoopStatus", mode.into()),
-        Command::Volume(level) => {
-            let db = if level == 0 {
-                -144.0
-            } else {
-                (level as f64 - 100.) * 0.3
-            };
-            bus.call_method(
-                Some(SERVICE),
-                PATH,
-                Some(REMOTE),
-                "SetAirplayVolume",
-                &(db,),
-            )
-        }
+        Command::SyncVolume => return Ok(()), // wake-up only
     }?;
     Ok(())
 }
@@ -170,8 +200,7 @@ fn session(mut props: Properties) -> Option<Session> {
     let volume = props
         .get("AirplayVolume")
         .and_then(|v| f64::try_from(v).ok())
-        .filter(|v| v.is_finite())
-        .map(|db| ((db / 30. + 1.) * 100.).round().clamp(0., 100.) as u8);
+        .and_then(from_db);
     Some(Session {
         state,
         volume,
@@ -210,7 +239,12 @@ fn publish(ip: IpAddr, uri: &str) -> Option<Artwork> {
     Artwork::publish(ip, mime, bytes.into_boxed_slice()).ok()
 }
 
-fn run(cfg: &Config, rx: &Receiver<Command>, tx: &Sender<Msg>) -> Result<()> {
+fn run(
+    cfg: &Config,
+    rx: &Receiver<Command>,
+    tx: &Sender<Msg>,
+    pending: &Mutex<Option<u8>>,
+) -> Result<()> {
     if cfg.name.trim().is_empty() || cfg.name.len() > 50 || cfg.name.contains(['%', '\0']) {
         return Err("airplay.name must be a literal name of 1..50 bytes".into());
     }
@@ -261,6 +295,30 @@ fn run(cfg: &Config, rx: &Receiver<Command>, tx: &Sender<Msg>) -> Result<()> {
     if string(&info, "Protocol").as_deref() != Some("AirPlay 2") {
         return Err("Shairport started without PTP, retrying in AirPlay 2 mode".into());
     }
+    if info
+        .get("NativeVolume")
+        .and_then(|v| bool::try_from(v).ok())
+        != Some(true)
+    {
+        return Err("install the Orion AirPlay runtime with native volume enabled".into());
+    }
+    // Only the owning RTSP sender emits this signal. Metadata also reflects
+    // our own writes, so using it to drive Master would cause feedback loops.
+    let proxy = zbus::blocking::Proxy::new(&bus, SERVICE, PATH, MAIN)?;
+    let mut requests = block_on(proxy.inner().receive_signal("VolumeRequested"))?;
+    let events = tx.clone();
+    let _listener = bus.inner().executor().spawn(
+        async move {
+            while let Some(message) = requests.next().await {
+                if let Some(level) = message.body().deserialize::<f64>().ok().and_then(from_db) {
+                    if events.send(Msg::AirPlayVolume(level)).is_err() {
+                        break;
+                    }
+                }
+            }
+        },
+        "airplay-volume",
+    );
     log::info!("AirPlay 2 receiver ready: {}", cfg.name);
     let mut previous = Status::default();
     // Cache misses too. An unsupported cover must not trigger repeated
@@ -270,6 +328,10 @@ fn run(cfg: &Config, rx: &Receiver<Command>, tx: &Sender<Msg>) -> Result<()> {
         clock.check("nqptp")?;
         sps.check("shairport-sync")?;
         let mut current = session(properties(&bus, REMOTE)?);
+        let volume = pending.lock().unwrap().take();
+        if let Some(level) = volume {
+            sync_volume(&bus, level, current.is_some())?;
+        }
         if let Some(s) = &mut current {
             let uri = s.metadata.art_url.take();
             if uri.as_ref() != cover.as_ref().map(|(key, _)| key) {
@@ -313,11 +375,18 @@ fn run(cfg: &Config, rx: &Receiver<Command>, tx: &Sender<Msg>) -> Result<()> {
     }
 }
 
-pub(super) fn supervise(cfg: Config, rx: Receiver<Command>, tx: Sender<Msg>) {
+pub(super) fn supervise(
+    cfg: Config,
+    rx: Receiver<Command>,
+    tx: Sender<Msg>,
+    pending: &Mutex<Option<u8>>,
+) {
     let mut delay = Duration::from_secs(1);
     loop {
         let start = Instant::now();
-        let Err(e) = run(&cfg, &rx, &tx) else { break };
+        let Err(e) = run(&cfg, &rx, &tx, pending) else {
+            break;
+        };
         log::warn!("AirPlay: {e}");
         let status = Status {
             error: Some(e.to_string()),
@@ -345,6 +414,20 @@ mod tests {
 
     fn text(s: &str) -> OwnedValue {
         Str::from(s).into()
+    }
+
+    #[test]
+    fn station_volume_round_trips_and_rejects_bad_sender_values() {
+        assert_eq!(to_db(0), -144.0);
+        assert_eq!(to_db(50), -15.0);
+        assert_eq!(to_db(100), 0.0);
+        assert_eq!(from_db(-30.0), Some(0));
+        for level in 0..=100 {
+            assert_eq!(from_db(to_db(level)), Some(level));
+        }
+        for db in [f64::NAN, f64::INFINITY, -31.0, 0.1] {
+            assert_eq!(from_db(db), None);
+        }
     }
 
     #[test]
@@ -393,6 +476,17 @@ mod tests {
         for state in ["Not Available", "Stopped", ""] {
             assert!(session(props(state)).is_none());
         }
+        let accepts = |state| {
+            Status {
+                ready: true,
+                session: session(props(state)),
+                error: None,
+            }
+            .accepts_volume()
+        };
+        assert!(!accepts("Stopped"));
+        assert!(!accepts("Playing")); // SETUP before the first frame
+        assert!(accepts("Paused"));
     }
 
     #[test]

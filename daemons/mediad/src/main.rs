@@ -89,6 +89,7 @@ enum Msg {
     Maind(LinkEvent),
     Auvren(auvren::Event),
     AirPlay(airplay::Status),
+    AirPlayVolume(u8),
 }
 
 struct Daemon {
@@ -108,9 +109,14 @@ fn err(e: coordinator::Error) -> RpcError {
 
 impl Daemon {
     /// Mirrors the global volume to every player (e.g. the TIDAL app slider) and subscribers.
-    fn mirror_volume(&self, v: Value) {
+    fn mirror_volume(&mut self, v: Value) {
+        if let Some(a) = &mut self.airplay {
+            a.mirror_volume(&v);
+        }
         for p in self.coord.players() {
-            self.api.send_to(p.client, "media.volume", v.clone());
+            if p.client != airplay::CLIENT {
+                self.api.send_to(p.client, "media.volume", v.clone());
+            }
         }
         self.api.emit("media.volume", v);
     }
@@ -523,6 +529,7 @@ fn main() {
         match rx.recv_timeout(timeout) {
             Ok(Msg::Auvren(event)) => d.auvren_event(event),
             Ok(Msg::AirPlay(status)) => d.airplay_event(status),
+            Ok(Msg::AirPlayVolume(level)) => d.airplay_volume_request(level),
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
                 if let Some(r) = d.handle(client, req.id, &req.method, &req.params) {
                     if let Err(e) = &r {

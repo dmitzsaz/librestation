@@ -24,7 +24,7 @@ trap 'limactl shell "$VM" -- rm -rf "$work"' EXIT
 for archive in shairport-sync.tgz nqptp.tgz; do
   limactl copy "$OUT/$archive" "$VM:$work/$archive"
 done
-for config in asound.conf shairport-sync.conf shairport-metadata.patch; do
+for config in asound.conf shairport-sync.conf shairport-metadata.patch shairport-orion.patch; do
   limactl copy "$ROOT/deploy/airplay/$config" "$VM:$work/$config"
 done
 limactl shell "$VM" -- sh -seu -- "$work" <<'BUILD'
@@ -46,6 +46,7 @@ for name in nqptp shairport-sync; do
       ./configure
     else
       patch -p1 < ../shairport-metadata.patch
+      patch -p1 < ../shairport-orion.patch
       LDFLAGS="-Wl,-z,stack-size=2097152" ./configure --with-alsa --with-avahi --with-soxr \
         --with-ssl=openssl --with-airplay-2 --with-dbus-interface --with-mpris-interface --with-mrp-relay
     fi
