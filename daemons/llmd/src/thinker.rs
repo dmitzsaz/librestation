@@ -114,6 +114,37 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
             &[],
         ),
         f(
+            "alarm_set",
+            "Create a local clock alarm with time, or update an existing alarm by id from alarm_list. Omit unchanged fields when updating. For a one-time alarm give a date if requested; otherwise a new alarm uses the next occurrence. For a repeating alarm specify weekdays. Use enabled to turn an existing alarm off or on. An empty label clears it.",
+            json!({
+                "id": { "type": "integer", "minimum": 1 },
+                "time": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "description": "24-hour time HH:MM on this speaker, required when creating an alarm" },
+                "date": { "type": "string", "description": "Specific date for a one-time alarm: today, tomorrow or YYYY-MM-DD in the speaker's time zone" },
+                "weekdays": { "type": "array", "items": { "type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }, "description": "All seven for daily, Monday through Friday for weekdays, empty to switch to a one-time alarm" },
+                "label": { "type": "string" },
+                "enabled": { "type": "boolean" }
+            }),
+            &[],
+        ),
+        f(
+            "alarm_list",
+            "Read this speaker's current local date and time and its alarms with their ids, local schedule, enabled state, next local occurrence and currently ringing ids.",
+            json!({}),
+            &[],
+        ),
+        f(
+            "alarm_delete",
+            "Remove a scheduled alarm by id from alarm_list.",
+            json!({ "id": { "type": "integer", "minimum": 1 } }),
+            &["id"],
+        ),
+        f(
+            "alarm_dismiss",
+            "Silence the alarms ringing now and keep their schedules.",
+            json!({}),
+            &[],
+        ),
+        f(
             "volume_get",
             "Current speaker volume (0-100) and mute state.",
             json!({}),
@@ -315,8 +346,9 @@ impl Thinker {
              (as it understood it) and the recent conversation; what you write is spoken to the user as the assistant's own words.\n\
              - Answer in the language the user speaks (usually Russian), in one to three short conversational sentences.\n\
              - Plain speech only: no markdown, lists, URLs or citations. Say numbers, times and dates the way people say them.\n\
-             - Use the tools to act on the speaker (timers, volume, music, rear light, do-not-disturb) and confirm briefly what you did.\n\
+             - Use the tools to act on the speaker (alarms, timers, volume, music, rear light, do-not-disturb) and confirm briefly what you did.\n\
              - For a countdown on this speaker use timer_start once, with total seconds and optional label. Always use timer_list for time remaining or to identify the timer before cancelling. Use timer_dismiss to stop a ringing timer. Ask if the duration or the intended timer is unclear. Never guess or repeat a start after an uncertain result.\n\
+             - For a wake-up or an alarm at a local clock time use alarm_set once per requested alarm. Preserve requested dates, repeat days and labels. For today or tomorrow pass the relative date directly. For other relative dates or a request to wake up in a number of minutes, use local_now from alarm_list to calculate the date and time. Ask when the time or schedule is ambiguous. Use alarm_list to identify the right alarm before editing, toggling or deleting, and ask if several match. Use alarm_dismiss to stop a ringing alarm. Confirm the returned schedule and, if enabled, the next local time. Never retry a write with an uncertain result.\n\
              - Use ambient_* for the speaker's own rear strip (подсветка, задняя полоска, амбилайт). If dnd is true, the strip stays dark until do-not-disturb ends. Explain this and leave DND alone unless explicitly asked. If output is sim or error, report the hardware is unavailable.\n\
              - Music: play with music_play (query or a ref from music_search/music_list); say what started using its display \
              string, in one short phrase. Continue with similar music (then: radio) only when the user asked for it. On an \
@@ -421,6 +453,10 @@ impl Thinker {
             "timer_list" => d("maind", "timer.list", Value::Null),
             "timer_cancel" => crate::timer::cancel(&self.device, a).map(|v| v.to_string()),
             "timer_dismiss" => d("maind", "timer.dismiss", Value::Null),
+            "alarm_set" => d("maind", "alarm.set", a.clone()),
+            "alarm_list" => d("maind", "alarm.list", Value::Null),
+            "alarm_delete" => d("maind", "alarm.delete", a.clone()),
+            "alarm_dismiss" => d("maind", "alarm.dismiss", Value::Null),
             "volume_get" => d("maind", "volume.get", Value::Null),
             "volume_set" => d(
                 "maind",
@@ -631,7 +667,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_delegations_route_ring_and_rear_light_separately() {
+    fn live_delegations_route_local_tools() {
         let agent = crate::net::agent(None, Duration::from_secs(1)).unwrap();
         let thinker = Thinker {
             agent: agent.clone(),
@@ -642,10 +678,10 @@ mod tests {
             device: Arc::new(|svc, method, p| {
                 assert_eq!(
                     svc,
-                    if method.starts_with("ring.") {
-                        "maind"
-                    } else {
+                    if method.starts_with("ambient.") {
                         "ambilightd"
+                    } else {
+                        "maind"
                     }
                 );
                 Ok(json!({"method":method, "params":p}))
@@ -656,6 +692,14 @@ mod tests {
         let definitions = tools(false, false);
         let set = json!({"on":true, "brightness":0.4, "color":[0,0,255,0], "effect":"breathe", "transition_ms":800});
         for (name, method, params) in [
+            ("alarm_list", "alarm.list", Value::Null),
+            (
+                "alarm_set",
+                "alarm.set",
+                json!({"time":"07:30","date":"tomorrow"}),
+            ),
+            ("alarm_delete", "alarm.delete", json!({"id":1})),
+            ("alarm_dismiss", "alarm.dismiss", Value::Null),
             ("ring_music_get", "ring.music.get", Value::Null),
             ("ring_music_set", "ring.music", json!({"style":"polar"})),
             ("ambient_get", "ambient.get", Value::Null),

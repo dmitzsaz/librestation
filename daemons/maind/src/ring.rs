@@ -1,7 +1,7 @@
 //! Ring indication. Layers, highest first:
 //!
 //! 1. transient overlay (volume level, errors) — expires by itself;
-//! 2. timer alarm — pulsing orange;
+//! 2. ringing alarm or timer — pulsing orange;
 //! 3. assistant state set by the assistant (`listening`, `processing`, `speaking`, `error`);
 //! 4. microphones muted — steady red;
 //! 5. music clips and visualization, otherwise off.

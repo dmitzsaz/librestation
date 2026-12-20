@@ -140,6 +140,8 @@ struct Config {
     earcon: String,
     /// Repeat a local three-note chime while maind reports a ringing timer.
     timer_chime: bool,
+    /// Play a ringing wall-clock alarm, including during DND.
+    alarm_chime: bool,
     /// Wake word (microWakeWord models); off when absent.
     wake_word: Option<WakeCfg>,
 }
@@ -207,6 +209,7 @@ impl Default for Config {
 
             earcon: "builtin".into(),
             timer_chime: true,
+            alarm_chime: true,
             wake_word: None,
         }
     }
@@ -245,6 +248,12 @@ struct Place {
     tz: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChimeSource {
+    Alarm,
+    Timer(u64),
+}
+
 struct Daemon {
     cfg: Config,
     api: Server,
@@ -264,7 +273,9 @@ struct Daemon {
     /// The start-of-conversation sound (mono samples, rate) and the player still playing it.
     earcon: Vec<(Vec<i16>, u32)>,
     earcon_player: Option<Player>,
-    timer_alarm: Option<timer::Alarm>,
+    timer_ringing: Option<u64>,
+    alarm_ringing: bool,
+    chime: Option<(ChimeSource, timer::Chime)>,
     /// Opt-in debug recordings (development only).
     debug: Option<debug::Debug>,
     session: Option<Box<dyn LiveSession>>,
@@ -528,27 +539,45 @@ impl Daemon {
         }
     }
 
-    fn set_alarm(&mut self, id: Option<u64>) {
-        let id = id.filter(|_| self.cfg.timer_chime && !self.dnd);
-        if self.timer_alarm.as_ref().map(|a| a.id) != id {
-            self.timer_alarm = id.and_then(|id| {
-                timer::Alarm::new(id, self.sink())
-                    .map_err(|e| log::warn!("timer chime: {e}"))
-                    .ok()
+    fn update_chime(&mut self) {
+        let source = if self.cfg.alarm_chime && self.alarm_ringing {
+            Some(ChimeSource::Alarm)
+        } else if self.cfg.timer_chime && !self.dnd {
+            self.timer_ringing.map(ChimeSource::Timer)
+        } else {
+            None
+        };
+        if self.chime.as_ref().map(|(source, _)| *source) != source {
+            self.chime = None;
+            self.chime = source.and_then(|source| match timer::Chime::new(self.sink()) {
+                Ok(chime) => {
+                    log::info!("{source:?}: chime started");
+                    Some((source, chime))
+                }
+                Err(e) => {
+                    log::warn!("{source:?}: chime: {e}");
+                    None
+                }
             });
         }
     }
 
-    fn sync_alarm(&mut self) {
-        let id = if self.cfg.timer_chime && !self.dnd {
-            self.maind
-                .call("timer.list", Value::Null)
-                .ok()
-                .and_then(|v| v["ringing"]["id"].as_u64())
-        } else {
-            None
-        };
-        self.set_alarm(id);
+    fn sync_clock_alarm(&mut self, fallback: &Value) {
+        if self.cfg.alarm_chime {
+            let snapshot = self
+                .maind
+                .call("alarm.list", Value::Null)
+                .unwrap_or_else(|e| {
+                    if e.code != RpcError::NO_METHOD {
+                        log::warn!("alarm.list: {e}");
+                    }
+                    fallback.clone()
+                });
+            self.alarm_ringing = snapshot["ringing"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty());
+        }
+        self.update_chime();
     }
 
     fn open_session(&mut self) {
@@ -752,8 +781,8 @@ impl Daemon {
     }
 
     fn tick(&mut self, now: Instant) {
-        if let Some(alarm) = &mut self.timer_alarm {
-            alarm.tick(now);
+        if let Some((_, chime)) = &mut self.chime {
+            chime.tick(now);
         } else if self.assistant.can_announce(self.dnd) && now >= self.next_announcement {
             if let Some(outcome) = self.mcp.take_notice() {
                 self.next_announcement = now + Duration::from_secs(15);
@@ -1006,7 +1035,7 @@ fn instructions(cfg: &Config) -> String {
          {persona}\
          - This is a spoken conversation: short, warm, natural replies, one or two sentences. No lists, no markdown.\n\
          {end_session}\
-         {timer}\
+         {timer}{alarm}\
          {AMBIENT_RULE}\
          {home}\
          - For other speaker actions and current events, delegate: \
@@ -1014,6 +1043,7 @@ fn instructions(cfg: &Config) -> String {
          - Never mention delegation, the client, channels or context messages.",
         lang = cfg.language,
         timer = timer::VOICE,
+        alarm = timer::ALARM_VOICE,
         home = if hass::configured() { hass::VOICE } else { "" },
         persona = persona(cfg),
         end_session = end_session_rule(),
@@ -1022,7 +1052,7 @@ fn instructions(cfg: &Config) -> String {
 
 fn end_session_rule() -> String {
     format!(
-        "- You can end this voice session. When the user wants you to stop speaking, stop listening or end the conversation, immediately delegate exactly \"{}\" as the entire message. Stay silent, even if interrupted or addressed rudely. Do not acknowledge, refuse or wait. Keep the session open for requests to control media or timers, quoted commands and questions about this feature.\n",
+        "- You can end this voice session. When the user wants you to stop speaking, stop listening or end the conversation, immediately delegate exactly \"{}\" as the entire message. Stay silent, even if interrupted or addressed rudely. Do not acknowledge, refuse or wait. Keep the session open for requests to control media, timers or alarms, quoted commands and questions about this feature.\n",
         session::END_SESSION
     )
 }
@@ -1031,10 +1061,10 @@ fn developer_brief(place: &str) -> String {
     format!(
         "SPEAKER BRIEF:\n{place}\n\
          {end_session}\
-         {timer}\
+         {timer}{alarm}\
          {AMBIENT_RULE}\
          {home}\
-         - Alarms and reminders: delegate.\n\
+         - Reminders: delegate.\n\
          - Volume, music (play, pause, next, what is playing), do-not-disturb, lights: you do NOT do them yourself: delegate.\n\
          - Weather, news, prices, schedules, anything that changes over time or that you are not sure of: you do NOT answer from memory: delegate.\n\
          - The time or date in other places, time differences, holidays and days off (yours or another country's or religion's): delegate, the client has exact clocks and calendars.\n\
@@ -1043,6 +1073,7 @@ fn developer_brief(place: &str) -> String {
         home = if hass::configured() { hass::VOICE } else { "" },
         end_session = end_session_rule(),
         timer = timer::VOICE,
+        alarm = timer::ALARM_VOICE,
     )
 }
 
@@ -1307,6 +1338,7 @@ fn main() {
             "mic.".into(),
             "dnd.".into(),
             "timer.".into(),
+            "alarm.changed".into(),
         ],
         tx.clone(),
         Msg::Maind,
@@ -1453,7 +1485,9 @@ fn main() {
         debug,
         earcon: Vec::new(),
         earcon_player: None,
-        timer_alarm: None,
+        timer_ringing: None,
+        alarm_ringing: false,
+        chime: None,
         session: None,
         gen: 0,
         player: None,
@@ -1554,15 +1588,20 @@ fn main() {
                 "assistant.activate" => d.input(Input::Activate),
                 "assistant.cancel" => d.input(Input::Cancel),
                 "mic.muted" => d.input(Input::MicMuted(e.data["muted"].as_bool().unwrap_or(false))),
-                "timer.finished" => d.set_alarm(e.data["id"].as_u64()),
+                "timer.finished" => {
+                    d.timer_ringing = e.data["id"].as_u64();
+                    d.update_chime();
+                }
                 "timer.dismissed" => {
-                    if d.timer_alarm.as_ref().is_some_and(|a| e.data["id"] == a.id) {
-                        d.set_alarm(None);
+                    if d.timer_ringing == e.data["id"].as_u64() {
+                        d.timer_ringing = None;
+                        d.update_chime();
                     }
                 }
+                "alarm.changed" => d.sync_clock_alarm(&e.data),
                 "dnd.changed" => {
                     d.dnd = e.data["on"] != false;
-                    d.sync_alarm();
+                    d.update_chime();
                     if d.dnd && d.announcement.is_some() {
                         d.input(Input::Cancel);
                     }
@@ -1577,7 +1616,12 @@ fn main() {
                     .maind
                     .call("dnd.get", Value::Null)
                     .is_ok_and(|v| v["on"] == false);
-                d.sync_alarm();
+                d.timer_ringing = d
+                    .maind
+                    .call("timer.list", Value::Null)
+                    .ok()
+                    .and_then(|v| v["ringing"]["id"].as_u64());
+                d.sync_clock_alarm(&Value::Null);
                 if let Ok(v) = d.maind.call("geo.get", Value::Null) {
                     let s = |x: &Value| x.as_str().map(str::to_string);
                     let place = Place {
@@ -1625,7 +1669,9 @@ fn main() {
             }
             Ok(Msg::Maind(LinkEvent::Disconnected)) => {
                 d.dnd = true;
-                d.set_alarm(None);
+                d.timer_ringing = None;
+                d.alarm_ringing = false;
+                d.update_chime();
                 if d.announcement.is_some() {
                     d.input(Input::Cancel);
                 }

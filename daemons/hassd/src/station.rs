@@ -48,6 +48,7 @@ impl Station {
                 "dnd.changed",
                 "mic.muted",
                 "ring.music.changed",
+                "alarm.changed",
             ],
             Update::Main as fn(_) -> _,
         );
@@ -68,6 +69,8 @@ impl Station {
                     Main(Connected) => {
                         snapshot["ring_music"] =
                             main.call("ring.music.get", Value::Null).unwrap_or_default();
+                        snapshot["alarms"] =
+                            main.call("alarm.list", Value::Null).unwrap_or_default();
                         for k in ["volume", "dnd", "mic"] {
                             snapshot[k] = main
                                 .call(&format!("{k}.get"), Value::Null)
@@ -75,7 +78,7 @@ impl Station {
                         }
                     }
                     Main(Disconnected) => {
-                        for k in ["volume", "dnd", "mic", "ring_music"] {
+                        for k in ["volume", "dnd", "mic", "ring_music", "alarms"] {
                             snapshot[k] = Value::Null;
                         }
                     }
@@ -84,6 +87,11 @@ impl Station {
                         "dnd.changed" => snapshot["dnd"] = e.data,
                         "mic.muted" => snapshot["mic"] = e.data,
                         "ring.music.changed" => snapshot["ring_music"] = e.data,
+                        "alarm.changed" => {
+                            // A queued event can predate our snapshot on connect.
+                            snapshot["alarms"] =
+                                main.call("alarm.list", Value::Null).unwrap_or(e.data);
+                        }
                         _ => continue,
                     },
                     Media(Connected) => {

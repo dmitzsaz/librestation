@@ -18,6 +18,7 @@ pub struct Config {
     pub geo: GeoCfg,
     pub dnd: DndCfg,
     pub timer: TimerCfg,
+    pub alarm: AlarmCfg,
 }
 
 /// "Do not disturb": all LEDs dark (screen, ring, rear light). On by schedule, by a button
@@ -27,8 +28,8 @@ pub struct Config {
 pub struct DndCfg {
     /// Local-time windows `{"from": "23:00", "to": "08:00"}`; may cross midnight.
     pub schedule: Vec<DndWindow>,
-    /// Still show reactions to the user's own actions (volume, mic switch, assistant, timer
-    /// alarm) for their usual short time; `false` = nothing lights up at all.
+    /// Still show reactions to volume, the mic switch, the assistant and a ringing alarm or timer.
+    /// `false` = nothing lights up at all.
     pub feedback: bool,
 }
 
@@ -61,6 +62,22 @@ impl Default for TimerCfg {
         TimerCfg {
             state_file: None,
             ring_seconds: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlarmCfg {
+    pub state_file: Option<String>,
+    pub ring_seconds: u64,
+}
+
+impl Default for AlarmCfg {
+    fn default() -> Self {
+        Self {
+            state_file: None,
+            ring_seconds: 120,
         }
     }
 }

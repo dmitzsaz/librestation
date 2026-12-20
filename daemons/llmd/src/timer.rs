@@ -1,5 +1,4 @@
-//! Fast, explicit GPT-Live delegations and the offline timer sound.
-//! Only maind owns the countdown and decides when ringing starts and stops.
+//! Fast, explicit GPT-Live delegations and the offline chime shared by timers and alarms.
 
 use crate::audio::{Player, Sink};
 use crate::thinker::DeviceCall;
@@ -8,6 +7,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 pub const VOICE: &str = "- This speaker has local countdown timers. For an explicit request to start one timer, immediately delegate exactly timer_start followed by a JSON object with total integer seconds (1 to 86400) and optional label. Example for eight minutes: timer_start {\"seconds\":480,\"label\":\"пельмени\"}. Ask for missing duration. To silence a ringing timer delegate exactly timer_dismiss. For remaining time, cancellation or complex requests delegate the full request in words. Always wait for confirmation. Never simulate a timer or end the conversation to stop a timer.\n";
+pub const ALARM_VOICE: &str = "- This speaker also has alarms for local clock times. Delegate alarm requests in the user's words, preserving the time, date, repeat days and label. Ask for the time if missing. To silence an alarm ringing now, immediately delegate exactly alarm_dismiss. To cancel, disable or edit a scheduled alarm, delegate the full request. Wait for confirmation and keep the conversation open.\n";
 
 pub fn start(device: &DeviceCall, args: &Value) -> Result<Value, String> {
     #[derive(Deserialize)]
@@ -46,6 +46,16 @@ pub fn cancel(device: &DeviceCall, args: &Value) -> Result<Value, String> {
 /// Only handle a dedicated delegation, never scan a transcript or tool output.
 /// Free-form delegations keep using the thinking model with the same device tools.
 pub fn direct(device: &DeviceCall, text: &str) -> Option<String> {
+    if text == "alarm_dismiss" {
+        return Some(match device("maind", "alarm.dismiss", Value::Null) {
+            Ok(v) if v["dismissed"] == true => "Сигнал будильника выключен.".into(),
+            Ok(_) => "Сейчас ни один будильник не звонит.".into(),
+            Err(e) => {
+                log::warn!("alarm dismiss: {e}");
+                "Не удалось подтвердить выключение сигнала будильника.".into()
+            }
+        });
+    }
     let result = if text == "timer_dismiss" {
         device("maind", "timer.dismiss", Value::Null).map(|v| {
             if v["dismissed"] == true {
@@ -78,15 +88,14 @@ pub fn direct(device: &DeviceCall, text: &str) -> Option<String> {
     }))
 }
 
-pub struct Alarm {
-    pub id: u64,
+pub struct Chime {
     next: Instant,
     player: Player,
     pcm: Vec<i16>,
 }
 
-impl Alarm {
-    pub fn new(id: u64, sink: Sink) -> Result<Self, String> {
+impl Chime {
+    pub fn new(sink: Sink) -> Result<Self, String> {
         const RATE: u32 = 48_000;
         let mut pcm = Vec::new();
         // Three short notes with a soft attack and decay, distinct from the wake sound.
@@ -99,9 +108,7 @@ impl Alarm {
             }
         }
         let player = Player::start(&sink, RATE)?;
-        log::info!("timer {id}: chime started");
         Ok(Self {
-            id,
             next: Instant::now(),
             player,
             pcm,
@@ -131,10 +138,12 @@ mod tests {
                     Ok(json!({"duration_ms":480000,"id":2}))
                 }
                 "timer.dismiss" => Ok(json!({"dismissed":true})),
+                "alarm.dismiss" => Ok(json!({"dismissed":true})),
                 _ => panic!("unexpected {method}"),
             }
         });
         assert!(direct(&device, "расскажи про timer_dismiss").is_none());
+        assert!(direct(&device, "расскажи про alarm_dismiss").is_none());
         assert!(direct(&device, "таймер на восемь минут").is_none());
         assert!(direct(&device, "timer_start {} extra").is_none());
         assert_eq!(
@@ -144,6 +153,10 @@ mod tests {
         assert_eq!(
             direct(&device, "timer_dismiss").unwrap(),
             "Сигнал таймера выключен."
+        );
+        assert_eq!(
+            direct(&device, "alarm_dismiss").unwrap(),
+            "Сигнал будильника выключен."
         );
     }
 

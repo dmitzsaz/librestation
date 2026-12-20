@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+jiff = { version = "0.2.38", default-features = false, features = ["serde", "tz-system", "tzdb-zoneinfo"] }
 ls-ipc.workspace = true
 ls-hal.workspace = true
 ls-vqe.workspace = true

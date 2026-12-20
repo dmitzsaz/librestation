@@ -12,6 +12,7 @@
     "music_ring_state_file": "/data/librestation/var/maind-music-ring.json"
   },
   "timer": { "state_file": "/data/librestation/var/timers.json" },
+  "alarm": { "state_file": "/data/librestation/var/alarms.json" },
   "dnd": { "schedule": [] },
   "geo": { "enabled": true, "cache_file": "/data/librestation/var/geo.json" },
   "volume": { "state_file": "/data/librestation/var/maind-volume.json" },

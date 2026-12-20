@@ -6,6 +6,7 @@
 //! Usage: `ls-maind [--config maind.json]`; `LS_RUN_DIR` selects the socket directory. The binary
 //! is not called `maind` because the stock process is, and stock scripts run `killall -9 maind`.
 
+mod alarm;
 mod brightness;
 mod config;
 mod display;
@@ -24,6 +25,7 @@ mod volume;
 use config::Config;
 use display::Compositor;
 use gestures::{Combo, Gesture, Gestures};
+use jiff::Timestamp;
 use ls_hal::backlight::{Backlight, SimBacklight, SysfsBacklight};
 use ls_hal::frame::{RingFrame, ScreenFrame};
 use ls_hal::input::{self as hin, DevKind, RawEvent};
@@ -107,6 +109,7 @@ struct Maind {
     clock_since: Option<Instant>,
     dnd: dnd::Dnd,
     timers: timer::Timers,
+    alarms: alarm::Alarms,
     /// The timer that ran out and is ringing, and since when.
     ringing: Option<(timer::Timer, Instant)>,
     /// Touch-ring volume remainder in 1/1000.
@@ -332,11 +335,12 @@ impl Maind {
         // Any button (the microphone key included; its switch state is still applied).
         let button_down = ev.ty == hin::EV_KEY && ev.value == 1 && ev.code != hin::BTN_TOUCH;
         let mut gestures = self.gestures.feed(ev, now);
-        if button_down && self.ringing.is_some() {
+        if button_down && self.ringing_since().is_some() {
             // Silence on the press itself; the whole press (short/long/double/chord, volume
             // autorepeat, until release) is consumed and does nothing else. The microphone
             // switch state is still applied.
             self.dismiss_timer("button");
+            self.dismiss_alarms();
             self.gestures.consume_held();
             gestures.retain(|g| matches!(g, Gesture::MicMute(_)));
         }
@@ -582,6 +586,27 @@ impl Maind {
                 Ok(json!({ "timers": list, "ringing": self.ringing.as_ref().map(|(t, _)| t) }))
             }
             "timer.dismiss" => Ok(json!({ "dismissed": self.dismiss_timer("api") })),
+            "alarm.list" => Ok(self.alarms.snapshot(Timestamp::now())),
+            "alarm.set" => {
+                let wall = Timestamp::now();
+                let alarm = self.alarms.set(params(p)?, wall)?;
+                self.alarm_changed(wall);
+                Ok(alarm)
+            }
+            "alarm.delete" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct P {
+                    id: u64,
+                }
+                let p: P = params(p)?;
+                let deleted = self.alarms.delete(p.id)?;
+                if deleted {
+                    self.alarm_changed(Timestamp::now());
+                }
+                Ok(json!({ "deleted": deleted }))
+            }
+            "alarm.dismiss" => Ok(json!({ "dismissed": self.dismiss_alarms() })),
             "geo.get" => Ok(json!({ "geo": self.geo, "tz": self.tz, "tz_source": self.tz_source })),
             "voice.status" => match &self.voice_status {
                 Some(s) => Ok(json!(*s.lock().unwrap())),
@@ -651,9 +676,10 @@ impl Maind {
             // Re-armed every tick; lapses right after the animation ends.
             self.compositor.overlay(f, now + Duration::from_millis(120));
         }
-        if let Some((_, since)) = &self.ringing {
-            // A ringing timer covers everything, like the system overlays.
-            let el = now.duration_since(*since).as_millis() as u64;
+        let ringing = self.ringing_since();
+        self.ring.set_alarm(ringing);
+        if let Some(since) = ringing {
+            let el = now.duration_since(since).as_millis() as u64;
             let f = match self.anim.bell() {
                 Some(c) => screen_anim::looped(c, el).clone(),
                 None if (el / 500).is_multiple_of(2) => gfx::countdown(0, 255),
@@ -703,7 +729,7 @@ impl Maind {
             self.clock_since = None;
         }
         // Do not disturb: idle screen and app leases go dark; system overlays (the user's own
-        // actions, a ringing timer) stay unless feedback is off.
+        // actions, a ringing alarm or timer) stay unless feedback is off.
         if self.dnd.on() && (kind != "overlay" || !self.cfg.dnd.feedback) {
             screen = ScreenFrame::default();
         }
@@ -790,7 +816,6 @@ impl Maind {
             return false;
         };
         log::info!("timer {} dismissed ({reason})", t.id);
-        self.ring.set_alarm(None);
         self.emit(
             "timer.dismissed",
             json!({ "id": t.id, "label": t.label, "reason": reason }),
@@ -806,13 +831,41 @@ impl Maind {
         for t in due {
             log::info!("timer {} finished {:?}", t.id, t.label);
             self.emit("timer.finished", json!(t));
-            self.ring.set_alarm(Some(now));
             self.ringing = Some((t, now));
         }
         if self.ringing.as_ref().is_some_and(|(_, since)| {
             now.duration_since(*since) >= Duration::from_secs(self.cfg.timer.ring_seconds)
         }) {
             self.dismiss_timer("timeout");
+        }
+    }
+
+    fn ringing_since(&self) -> Option<Instant> {
+        self.alarms
+            .ringing_since()
+            .or_else(|| self.ringing.as_ref().map(|(_, since)| *since))
+    }
+
+    fn alarm_changed(&self, wall: Timestamp) {
+        self.emit("alarm.changed", self.alarms.snapshot(wall));
+    }
+
+    fn dismiss_alarms(&mut self) -> bool {
+        let dismissed = self.alarms.dismiss();
+        if dismissed {
+            self.alarm_changed(Timestamp::now());
+        }
+        dismissed
+    }
+
+    fn update_alarms(&mut self, now: Instant) {
+        let wall = Timestamp::now();
+        if self
+            .alarms
+            .tick(wall, now, Duration::from_secs(self.cfg.alarm.ring_seconds))
+        {
+            self.alarms.persist(now);
+            self.alarm_changed(wall);
         }
     }
 
@@ -859,6 +912,7 @@ impl Maind {
         let (timers, path) = (&self.timers, self.cfg.timer.state_file.clone());
         self.timers_saver
             .poll(now, "timer state", || timers.save(path.as_deref()));
+        self.alarms.persist(now);
     }
 
     fn set_tz(&mut self, zone: &str, source: &'static str) {
@@ -866,6 +920,10 @@ impl Maind {
             Some(rule) if self.tz.as_deref() != Some(rule.as_str()) => {
                 apply_tz(&rule);
                 log::info!("time zone {zone} → TZ={rule} ({source})");
+                if self.cfg.display.utc_offset_minutes.is_none() {
+                    self.alarms.set_zone(alarm::zone(None, Some(&rule)));
+                    self.alarm_changed(Timestamp::now());
+                }
                 self.tz = Some(rule);
                 self.tz_source = source;
             }
@@ -1173,6 +1231,10 @@ fn run(cfg: Config) -> Result<(), String> {
         clock_since: None,
         dnd: dnd::Dnd::new(&cfg.dnd.schedule),
         timers: timer::Timers::load(cfg.timer.state_file.as_deref()),
+        alarms: alarm::Alarms::load(
+            cfg.alarm.state_file.clone(),
+            alarm::zone(cfg.display.utc_offset_minutes, None),
+        ),
         ringing: None,
         ring_acc: 0,
         api,
@@ -1196,6 +1258,7 @@ fn run(cfg: Config) -> Result<(), String> {
         }
         d.geo = Some(g);
     }
+    d.update_alarms(Instant::now());
     if d.cfg.geo.enabled {
         for p in d.cfg.geo.providers.iter().filter(|p| !geo::known(p)) {
             log::warn!("geo: unknown provider {p}");
@@ -1276,6 +1339,7 @@ fn run(cfg: Config) -> Result<(), String> {
         }
         d.persist(now);
         d.update_timers(now);
+        d.update_alarms(now);
         let minute = d.local_minute();
         let change = d.dnd.update(minute);
         d.dnd_changed(now, change, false);
