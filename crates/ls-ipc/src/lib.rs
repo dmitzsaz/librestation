@@ -208,6 +208,7 @@ pub mod services {
     pub const MEDIAD: &str = "mediad";
     pub const AMBILIGHTD: &str = "ambilightd";
     pub const LLMD: &str = "llmd";
+    pub const HASSD: &str = "hassd";
 }
 
 pub(crate) fn remove_stale_socket(path: &Path) {

@@ -5,6 +5,7 @@
 //! handed back to the voice and spoken.
 
 use crate::auth::TokenSource;
+use crate::hass;
 use crate::search::Search;
 use crate::session::END_SESSION;
 use crate::xsearch::XSearch;
@@ -280,7 +281,8 @@ impl Thinker {
             prompt += "</conversation>\n";
         }
         prompt += &format!("<request>{request}</request>");
-        let instructions = format!(
+        let mut home = hass::configured().then(hass::Home::default);
+        let mut instructions = format!(
             "You are the thinking part of a voice assistant in a smart speaker. The voice model hands you the user's request \
              (as it understood it) and the recent conversation; what you write is spoken to the user as the assistant's own words.\n\
              - Answer in the language the user speaks (usually Russian), in one to three short conversational sentences.\n\
@@ -301,6 +303,9 @@ impl Thinker {
              - If you cannot do the thing, say so plainly.\n{}",
             context
         );
+        if home.is_some() {
+            instructions.push_str(hass::THINK);
+        }
         let mut input = vec![
             json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": prompt }] }),
         ];
@@ -313,6 +318,9 @@ impl Thinker {
             let mut tools = tools;
             if round < MAX_TOOL_ROUNDS {
                 tools.extend(self.research.definitions(&self.x));
+                if home.is_some() {
+                    tools.extend(hass::definitions());
+                }
             }
             let items = self.respond(&instructions, &input, &tools)?;
             // A generic delegation may convey the user's intent in free text.
@@ -340,9 +348,11 @@ impl Thinker {
                             it["call_id"].clone(),
                         );
                         let args: Value = serde_json::from_str(args).unwrap_or(json!({}));
-                        let out = self
-                            .tool(name, &args)
-                            .unwrap_or_else(|e| format!("Error: {e}"));
+                        let out = match (&mut home, name) {
+                            (Some(h), "hass_list" | "hass_control") => h.call(name, &args),
+                            _ => self.tool(name, &args),
+                        }
+                        .unwrap_or_else(|e| format!("Error: {e}"));
                         // HTTP arguments and responses may contain authorization or private content.
                         log::info!("think tool {name} -> {} characters", out.chars().count());
                         input.push(json!({ "type": "function_call", "call_id": call_id, "name": name, "arguments": it["arguments"] }));

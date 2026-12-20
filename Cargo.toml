@@ -9,6 +9,7 @@ members = [
     "daemons/ambilightd",
     "daemons/mediad",
     "daemons/llmd",
+    "daemons/hassd",
     "daemons/tidal-adapter",
     "daemons/lsctl",
     "daemons/bled",

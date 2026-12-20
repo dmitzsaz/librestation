@@ -1,0 +1,41 @@
+# Librestation and Home Assistant
+
+The [Home Assistant component](https://github.com/dmitzsaz/librestation-hass) opens one local TLS WebSocket to the station. The speaker needs no Home Assistant account or access token. Matter pairing and room assignments stay in Home Assistant.
+
+## Pairing
+
+Build and deploy the workspace with the standard install script. Run these commands on the station.
+
+```sh
+/data/librestation/bin/hassd pair
+/etc/init.d/S96librestation start-hassd
+```
+
+The first command creates a device identity in `/data/librestation/etc/hassd.json` with mode 0600. It always prints the current pairing code. Treat that code as a secret. The JSON file stays on the station across deployments. It contains the private key, certificate, random token and listener address (default `0.0.0.0:9231`). The boot script starts the service only if the file exists. Keep the port local to the home network.
+
+To revoke access, stop the supervisor with `sh /data/librestation/init/supervise.sh --stop /run/librestation/hassd.pid` and remove the identity file. Pairing again generates a new identity. Remove the old entry in Home Assistant before adding its replacement.
+
+## Station API
+
+The Unix socket is restricted to the service owner. Use `lsctl hassd` with the following methods.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `hass.status` | none | `connected` reports an authenticated session |
+| `hass.list` | optional `domain`, `platform`, `area`, `query`, `offset` | `total`, `entities`, optional `next_offset` |
+| `hass.control` | `entity_ids`, `action`, optional `data` | `accepted` and current states after the service returns |
+
+```sh
+lsctl hassd hass.list '{"platform":"matter","domain":"light"}'
+lsctl hassd hass.control '{"entity_ids":["light.desk"],"action":"turn_on","data":{"brightness_pct":45}}'
+```
+
+GPT Live delegates smart home requests to the thinker. It must discover every target during the current delegation. Home Assistant checks exposure, entity availability and the action allowlist again at execution. A successful service call can precede physical completion. A lost response means the outcome is unknown. Never automatically replay writes.
+
+## Wire protocol v1
+
+The pairing code is a base64 SHA-256 certificate fingerprint, a dot and a base64 token. The HA client pins the certificate before sending `{"type":"auth","token":"…"}`. The server responds with `{"type":"hello","version":1}`. A probe sets `probe:true` and exits after authentication.
+
+- The station sends `{"type":"state","data":{…}}` on connect and on changes. A snapshot contains `volume`, `media`, `dnd`, `ambient`, `mic` and `assistant`. A missing or null field means its source is unavailable. The assistant field contains only the session state.
+- Either side can send `{"type":"request","id":1,"method":"…","params":{…}}`. Each direction allocates its own IDs. Responses use `{"type":"result","id":1,"result":…}` or an `error` string.
+- Only `volume.set`, `volume.mute`, `media.command` (transport), `dnd.set` and `ambient.set` reach the local daemons. The other direction carries only `hass.list` and `hass.control`.

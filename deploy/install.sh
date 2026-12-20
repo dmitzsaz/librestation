@@ -21,11 +21,13 @@ put() {
     chmod ${3:-644} \"\$t.new\"; sync; mv -f \"\$t.new\" \"\$t\"" < "$1"
 }
 
-for b in ls-bled ls-maind mediad ambilightd llmd tidal-adapter lsctl; do
+for b in ls-bled ls-maind mediad ambilightd llmd hassd tidal-adapter lsctl; do
   put "$BIN/$b" "/data/librestation/bin/$b" 755
 done
 put "$ROOT/deploy/config/daemons" /data/librestation/etc/daemons
 for c in "$ROOT"/deploy/config/*.json; do
+  # The station owns its TLS private key and pairing token.
+  [ "$(basename "$c")" = hassd.json ] && continue
   put "$c" "/data/librestation/etc/$(basename "$c")"
 done
 for f in supervise.sh adb-up.sh S41ls-bled S96librestation llmd-proxy.sh enable.sh rollback.sh; do

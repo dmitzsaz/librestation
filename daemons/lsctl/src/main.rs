@@ -7,7 +7,7 @@
 //! lsctl wifi --help                         manage the station's saved Wi-Fi networks
 //! lsctl show <art.txt> [seconds=5]           show 12×21 ASCII art (`#` on, `+` half) on the screen
 //! ```
-//! `<service>` is `maind`, `mediad`, `ambilightd`, `llmd` or a socket path.
+//! `<service>` is `maind`, `mediad`, `ambilightd`, `llmd`, `hassd` or a socket path.
 
 mod wifi;
 
@@ -166,6 +166,9 @@ fn main() -> ExitCode {
 /// on a provider's queue) wait for the provider, up to mediad's deadline (20 s, 35 s with
 /// wait: playing; music.call to llmd the same): beyond it.
 fn call_timeout(method: &str) -> Duration {
+    if matches!(method, "hass.list" | "hass.control") {
+        return Duration::from_secs(12);
+    }
     let provider = method.starts_with("music.") || method == "media.command";
     Duration::from_secs(if provider { 40 } else { 5 })
 }

@@ -27,6 +27,7 @@ mod debug;
 mod debug;
 mod g711;
 mod gptlive;
+mod hass;
 mod net;
 mod search;
 mod session;
@@ -874,10 +875,12 @@ fn instructions(cfg: &Config) -> String {
          - This is a spoken conversation: short, warm, natural replies, one or two sentences. No lists, no markdown.\n\
          {end_session}\
          {AMBIENT_RULE}\
+         {home}\
          - For other speaker actions and current events, delegate: \
          delegation is how you ask your client, which can act and look things up. Say a very short \"one moment\" (in the user's language) and delegate, then say the result as your own words.\n\
          - Never mention delegation, the client, channels or context messages.",
         lang = cfg.language,
+        home = if hass::configured() { hass::VOICE } else { "" },
         persona = persona(cfg),
         end_session = end_session_rule(),
     )
@@ -895,12 +898,14 @@ fn developer_brief(place: &str) -> String {
         "SPEAKER BRIEF:\n{place}\n\
          {end_session}\
          {AMBIENT_RULE}\
+         {home}\
          - Timers, alarms and reminders: you do NOT set them yourself: delegate.\n\
          - Volume, music (play, pause, next, what is playing), do-not-disturb, lights: you do NOT do them yourself: delegate.\n\
          - Weather, news, prices, schedules, anything that changes over time or that you are not sure of: you do NOT answer from memory: delegate.\n\
          - The time or date in other places, time differences, holidays and days off (yours or another country's or religion's): delegate, the client has exact clocks and calendars.\n\
          - When the user says goodbye or thanks and wants nothing else, say a short goodbye and delegate \"conversation finished\".\n\
          - Anything else you can answer yourself, answer directly.",
+        home = if hass::configured() { hass::VOICE } else { "" },
         end_session = end_session_rule(),
     )
 }
