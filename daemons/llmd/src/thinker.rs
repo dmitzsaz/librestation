@@ -190,7 +190,8 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
         ),
         f(
             "music_play",
-            "Play music on the speaker: builds a queue and starts it. Music the user did not name (\"put some music on\", a \
+            "Start music NOW, replacing the current queue. Use music_enqueue for requests to play something next. \
+             Music the user did not name (\"put some music on\", a \
              mood, a genre) is ref tidal:favorites:tracks or one of their mixes from tidal:my:mixes, never a query. Give either ref (from a search or list; \
              or current / current:album / current:artist for what plays now) or query (+ kind; same transliteration \
              rules and alt_queries as music_search). kind any (default) takes the best hit. For an artist, mode: \
@@ -233,14 +234,16 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
         ),
         f(
             "music_enqueue",
-            "Add music to the speaker's queue: at next (play after the current track) or end (default). ref or query+kind \
-             as in music_play. Fails with app_session while a phone casts its own queue.",
+            "Add music to the current queue, including TIDAL Connect from a phone. Use at next for the track \
+             immediately after the current one and end to append. Give a ref or query+kind as in music_play. \
+             For one song by an artist use kind artist and max 1. Returns the number added.",
             json!({
                 "ref": { "type": "string" },
                 "query": { "type": "string", "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
                 "kind": { "type": "string", "enum": ["any", "track", "album", "artist", "playlist", "mix"] },
                 "at": { "type": "string", "enum": ["next", "end"] },
+                "max": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Number of tracks requested, e.g. 1 for any song by the artist." },
             }),
             &[],
         ),
@@ -320,6 +323,75 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
     ]
 }
 
+/// A request to queue a named song can also contain "включи" or "следующую".
+/// Keep the destructive play and skip actions out of reach for that turn.
+struct QueueRequest {
+    enqueue: bool,
+    next: bool,
+    single: bool,
+}
+
+impl QueueRequest {
+    fn parse(request: &str) -> Self {
+        let text = request
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let contains = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
+        let single = contains(&[
+            "любую песню",
+            "любой трек",
+            "одну песню",
+            "один трек",
+            "одну композицию",
+            "следующим треком",
+            "следующей песней",
+            "следующей композицией",
+        ]);
+        let next = contains(&[
+            "следующим треком",
+            "следующей песней",
+            "следующей композицией",
+            "после текущ",
+            "после этой песни",
+            "после этого трека",
+            "поставь следующим",
+            "поставь следующей",
+            "включи следующим",
+            "включи следующей",
+            "добавь следующим",
+            "добавь следующей",
+            "добавь следующими",
+            "в начало очереди",
+        ]) || (single && contains(&["следующую", "следующий"]));
+        let enqueue = next || contains(&["в очередь", "в конец очереди"]);
+        Self {
+            enqueue,
+            next,
+            single,
+        }
+    }
+
+    fn prepare(&self, name: &str, args: &mut Value) -> Result<(), String> {
+        if self.enqueue && (name == "music_play" || (name == "media" && args["cmd"] == "next")) {
+            return Err(
+                "Keep the current track playing. Use music_enqueue for this request.".into(),
+            );
+        }
+        if name == "music_enqueue" && args.is_object() {
+            if self.next {
+                args["at"] = json!("next");
+            }
+            if self.single {
+                args["max"] = json!(1);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Thinker {
     /// Answers one delegated request or ends the current conversation.
     /// `context`: facts about the place and time for the instructions.
@@ -354,7 +426,11 @@ impl Thinker {
              - For a countdown on this speaker use timer_start once, with total seconds and optional label. Always use timer_list for time remaining or to identify the timer before cancelling. Use timer_dismiss to stop a ringing timer. Ask if the duration or the intended timer is unclear. Never guess or repeat a start after an uncertain result.\n\
              - For a wake-up or an alarm at a local clock time use alarm_set once per requested alarm. Preserve requested dates, repeat days and labels. For today or tomorrow pass the relative date directly. For other relative dates or a request to wake up in a number of minutes, use local_now from alarm_list to calculate the date and time. Ask when the time or schedule is ambiguous. Use alarm_list to identify the right alarm before editing, toggling or deleting, and ask if several match. Use alarm_dismiss to stop a ringing alarm. Confirm the returned schedule and, if enabled, the next local time. Never retry a write with an uncertain result.\n\
              - Use ambient_* for the speaker's own rear strip (подсветка, задняя полоска, амбилайт). If dnd is true, the strip stays dark until do-not-disturb ends. Explain this and leave DND alone unless explicitly asked. If output is sim or error, report the hardware is unavailable.\n\
-             - Music: play with music_play (query or a ref from music_search/music_list); say what started using its display \
+             - To add music to the queue use music_enqueue, including during phone playback. For a named artist or song \
+             requested next (включи следующую песню исполнителя, следующим треком, после этой) use at next. \
+             For one song by an artist use kind artist and max 1. For a plain skip with no music requested use media next. \
+             Keep the current music playing even if enqueue fails. Never fall back to music_play or retry an uncertain write.\n\
+             - To start music immediately use music_play (query or a ref from music_search/music_list); say what started using its display \
              string, in one short phrase. Continue with similar music (then: radio) only when the user asked for it. On an \
              error say plainly what happened (nothing found, TIDAL not signed in, no network).\n\
              - Music without a named artist, album, track or playlist (\"включи музыку\", \"поставь что-нибудь\", a mood \
@@ -376,6 +452,7 @@ impl Thinker {
             json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": prompt }] }),
         ];
         let mut forecast = false;
+        let queue = QueueRequest::parse(request);
         for round in 0.. {
             if cancelled.load(Ordering::Acquire) {
                 return Err("conversation closed".into());
@@ -386,6 +463,9 @@ impl Thinker {
                 vec![]
             };
             let mut tools = tools;
+            if queue.enqueue {
+                tools.retain(|t| t["name"] != "music_play");
+            }
             if round < MAX_TOOL_ROUNDS {
                 tools.extend(self.research.definitions(&self.x));
                 if home.is_some() {
@@ -421,7 +501,7 @@ impl Thinker {
                             it["arguments"].as_str().unwrap_or("{}"),
                             it["call_id"].clone(),
                         );
-                        let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                        let mut args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
                         let out = match (&mut home, name) {
                             (_, n) if n.starts_with("mcp__") && round < MAX_TOOL_ROUNDS => {
                                 let result = mcp.call(n, &args);
@@ -430,7 +510,9 @@ impl Thinker {
                                 result
                             }
                             (Some(h), "hass_list" | "hass_control") => h.call(name, &args),
-                            _ => self.tool(name, &args),
+                            _ => queue
+                                .prepare(name, &mut args)
+                                .and_then(|_| self.tool(name, &args)),
                         }
                         .unwrap_or_else(|e| format!("Error: {e}"));
                         // HTTP arguments and responses may contain authorization or private content.
@@ -675,6 +757,37 @@ impl Thinker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_song_next_preserves_cast_and_limits_artist_expansion() {
+        let queue = QueueRequest::parse(
+            "Мойша, включи следующую песню и, допустим, любую песню Канье Уэста",
+        );
+        let mut args = json!({"query":"Kanye West", "kind":"artist"});
+        assert!(queue.prepare("music_play", &mut args).is_err());
+        assert!(queue.prepare("media", &mut json!({"cmd":"next"})).is_err());
+        queue.prepare("music_enqueue", &mut args).unwrap();
+        assert_eq!(
+            args,
+            json!({"query":"Kanye West","kind":"artist","at":"next","max":1})
+        );
+    }
+
+    #[test]
+    fn queue_additions_and_transport_are_distinct() {
+        let mut args = json!({"ref":"tidal:artist:25022","max":3});
+        let add = QueueRequest::parse("Добавь три трека Ye в очередь");
+        assert!(add.prepare("music_play", &mut args).is_err());
+        add.prepare("music_enqueue", &mut args).unwrap();
+        assert_eq!(args, json!({"ref":"tidal:artist:25022","max":3}));
+        let followup = QueueRequest::parse("Следующую именно. Следующим треком");
+        followup.prepare("music_enqueue", &mut args).unwrap();
+        assert_eq!(args["at"], "next");
+        let skip = QueueRequest::parse("Включи следующую песню");
+        skip.prepare("media", &mut json!({"cmd":"next"})).unwrap();
+        let play = QueueRequest::parse("Включи любую песню Канье Уэста");
+        play.prepare("music_play", &mut args).unwrap();
+    }
 
     #[test]
     fn live_delegations_route_local_tools() {

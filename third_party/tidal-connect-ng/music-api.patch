@@ -68,7 +68,7 @@ index c6b4b62..5f79ca3 100644
      loop_->start();
      manager_->start(core::service::speaker);
 diff --git a/src/core/MessageIds.hpp b/src/core/MessageIds.hpp
-index 3b90ba3..793f257 100644
+index 3b90ba3..dfaaf6c 100644
 --- a/src/core/MessageIds.hpp
 +++ b/src/core/MessageIds.hpp
 @@ -14,6 +14,7 @@ inline constexpr const char* queue = "queue";
@@ -88,7 +88,7 @@ index 3b90ba3..793f257 100644
  // queue
  inline constexpr std::uint32_t QueueLoadMedia = 0x40101;
  inline constexpr std::uint32_t QueueLoadLocalQueue = 0x40102;
-@@ -43,6 +46,19 @@ inline constexpr std::uint32_t QueuePurge = 0x40201;
+@@ -43,6 +46,20 @@ inline constexpr std::uint32_t QueuePurge = 0x40201;
  inline constexpr std::uint32_t QueueNotifyMediaEnded = 0x40202;
  inline constexpr std::uint32_t QueueRequestNextMedia = 0x40203;
  inline constexpr std::uint32_t QueueNotifyTokenExpired = 0x40204;
@@ -105,10 +105,11 @@ index 3b90ba3..793f257 100644
 +inline constexpr std::uint32_t QueueMusicReplay = 0x4020e;         // playback → queue: seek/restart after the end
 +inline constexpr std::uint32_t QueuePublished = 0x4020f;           // music → queue: Connect IDs for a local list
 +inline constexpr std::uint32_t QueueRefreshed = 0x40210;           // music → queue: edited Connect list
++inline constexpr std::uint32_t QueueAppendResponse = 0x40211;      // queue server → queue: app queue edit
  inline constexpr std::uint32_t QueueNotifyLoaded = 0x40401;
  inline constexpr std::uint32_t QueueNotifyLoadError = 0x40402;
  inline constexpr std::uint32_t QueueNotifyQueueItemsChanged = 0x40403;
-@@ -56,6 +72,10 @@ inline constexpr std::uint32_t PlaybackSetServerInfo = 0x80202;
+@@ -56,6 +73,10 @@ inline constexpr std::uint32_t PlaybackSetServerInfo = 0x80202;
  inline constexpr std::uint32_t PlaybackSetMedia = 0x80203;
  inline constexpr std::uint32_t PlaybackSetNextMedia = 0x80204;
  inline constexpr std::uint32_t PlaybackInterruptSpeaker = 0x80205;
@@ -119,7 +120,7 @@ index 3b90ba3..793f257 100644
  inline constexpr std::uint32_t PlaybackNotifyPrepared = 0x80401;
  inline constexpr std::uint32_t PlaybackNotifyPreparedNext = 0x80402;
  inline constexpr std::uint32_t PlaybackNotifyMpCompleted = 0x80403;
-@@ -72,6 +92,14 @@ inline constexpr std::uint32_t MdnsSetConfig = 0x200201;
+@@ -72,6 +93,14 @@ inline constexpr std::uint32_t MdnsSetConfig = 0x200201;
  inline constexpr std::uint32_t MdnsStartServer = 0x200202;
  inline constexpr std::uint32_t MdnsStopServer = 0x200203;
  inline constexpr std::uint32_t MdnsChangeFriendlyName = 0x200204;
@@ -136,7 +137,7 @@ index 3b90ba3..793f257 100644
  inline constexpr std::uint32_t NotifySessionState = 0x80000202;
 diff --git a/src/core/MusicService.cpp b/src/core/MusicService.cpp
 new file mode 100644
-index 0000000..63b7469
+index 0000000..7a2a786
 --- /dev/null
 +++ b/src/core/MusicService.cpp
 @@ -0,0 +1,572 @@
@@ -509,7 +510,8 @@ index 0000000..63b7469
 +                    {{"requestId", requestId},
 +                     {"items", jv::at(result, "items")},
 +                     {"at", jv::string(call.extra, "at")},
-+                     {"generation", localGeneration_},
++                     {"generation", jv::at(call.extra, "generation")},
++                     {"appQueue", jv::boolean(call.extra, "appQueue")},
 +                     {"op", active_->generation}});
 +        return;
 +    }
@@ -580,12 +582,9 @@ index 0000000..63b7469
 +    while (!active_ && !ops_.empty()) {
 +        Op op = std::move(ops_.front());
 +        ops_.pop_front();
-+        if (!op.play && !localActive_) {
-+            if (sessionState_ == kSessionCasting && !sessionLocal_) {
-+                replyError(op.requestId, "app_session", "an app is casting; its queue belongs to the app");
-+                continue;
-+            }
-+            op.play = op.asEnqueue = true;  // nothing local plays: enqueue = play
++        if (!op.play && !localActive_ && !(sessionState_ == kSessionCasting && !sessionLocal_)) {
++            op.play = op.asEnqueue = true;  // idle: enqueue starts playback
++            op.packet["takeover"] = false;  // never displace a phone that connects during the build
 +        }
 +        startOp(std::move(op));
 +    }
@@ -600,7 +599,9 @@ index 0000000..63b7469
 +        args.erase("start");
 +        const std::string at = jv::at(active.op.packet, "at").is_string() ? jv::string(active.op.packet, "at") : "end";
 +        active_ = std::move(active);
-+        callWorker(requestId, "enqueue", "build", args, kBuildTimeout, {{"at", at}});
++        // Bind before the catalog lookup. A different cast may be playing by the time it returns.
++        callWorker(requestId, "enqueue", "build", args, kBuildTimeout,
++                   {{"at", at}, {"generation", localGeneration_}, {"appQueue", !localActive_}});
 +        return;
 +    }
 +    if (!active.op.kind.empty() && !args.contains("kind"))
@@ -889,7 +890,7 @@ index 0000000..50f9734
 +
 +}  // namespace tcng::core
 diff --git a/src/core/PlaybackController.cpp b/src/core/PlaybackController.cpp
-index 6b0b232..f29af1f 100644
+index 6b0b232..79939de 100644
 --- a/src/core/PlaybackController.cpp
 +++ b/src/core/PlaybackController.cpp
 @@ -37,6 +37,34 @@ int convertTrackStatus(int status) {
@@ -1157,7 +1158,21 @@ index 6b0b232..f29af1f 100644
      updateState(State::Preparing);
      if (playState_ == PlayState::None)
          updatePlayState(PlayState::Pause);
-@@ -506,13 +663,23 @@ void PlaybackController::appNotifyPlayerStatusChanged() {
+@@ -429,7 +586,12 @@ void PlaybackController::procNotifyMpCompleted(const Json& j) {
+         log::get()->debug("This message is old. state_={}, wait={}, recv={}", stateName(state_), mediaSeqNo_.load(), seq);
+         return;
+     }
+-    queueSend(msg::QueueNotifyMediaEnded, j);
++    // The app can edit a cast after the next track is buffered. Let the queue
++    // detect an old successor even when the gapless swap was already too late.
++    Json ended = j;
++    if (jv::boolean(j, "hasNextMedia"))
++        ended["nextItemId"] = jv::string(nextMedia_, "itemId");
++    queueSend(msg::QueueNotifyMediaEnded, ended);
+     if (jv::boolean(j, "hasNextMedia")) {
+         currentMedia_ = nextMedia_;
+         nextMedia_ = Json();
+@@ -506,13 +668,23 @@ void PlaybackController::appNotifyPlayerStatusChanged() {
                               {"duration", idle ? 0 : duration_.load()}}}});
  }
 
@@ -4268,7 +4283,7 @@ index 0000000..21673b2
 +
 +}  // namespace tcng::queue
 diff --git a/src/queue/QueueManager.cpp b/src/queue/QueueManager.cpp
-index e1ff6ae..f1dd2a5 100644
+index e1ff6ae..58c7a60 100644
 --- a/src/queue/QueueManager.cpp
 +++ b/src/queue/QueueManager.cpp
 @@ -1,7 +1,9 @@
@@ -4281,11 +4296,49 @@ index e1ff6ae..f1dd2a5 100644
  
  #include "util/JsonUtil.hpp"
  #include "core/MessageIds.hpp"
-@@ -97,6 +99,12 @@ void QueueManager::finish() {
+@@ -24,6 +26,11 @@ constexpr int kResultCancelled = 1004;
+ constexpr int kResultInvalidItems = 1097;
+ constexpr int kResultIllegalReport = 1099;
+
++bool needsMedia(const QueueItem& item, const Json& ended) {
++    const auto buffered = jv::string(ended, "nextItemId");
++    return !jv::boolean(ended, "hasNextMedia") || (!buffered.empty() && buffered != item.getItemId());
++}
++
+ const char* stateName(QueueManager::State s) {
+     switch (s) {
+     case QueueManager::State::Idle: return "IDLE";
+@@ -49,9 +56,23 @@ private:
+     QueueManager& m_;
+ };
+
+-class QueueManager::LoaderDelegate : public QueueWindowLoader::Delegate {
++class QueueManager::LoaderDelegate : public QueueWindowLoader::Delegate, public util::AsyncHttpClientDelegate {
+ public:
+     explicit LoaderDelegate(QueueManager& m) : m_(m) {}
++    void onReceived(std::uint32_t id, const util::HttpResponse& response) override {
++        std::string etag;
++        for (const auto& header : response.headers) {
++            std::string name = header.substr(0, 5);
++            for (auto& ch : name)
++                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++            if (name == "etag:" && header.find_first_not_of(" \t", 5) != std::string::npos)
++                etag = header.substr(header.find_first_not_of(" \t", 5));
++        }
++        Json body = Json::parse(response.bodyString(), nullptr, false);
++        m_.postMessage(msg::QueueAppendResponse,
++                       {{"task", id}, {"status", response.status}, {"etag", etag},
++                        {"body", body.is_object() ? std::move(body) : Json()}});
++    }
+     void onRequestQueueItems(const std::shared_ptr<QueueWindow>& window) override { m_.appRequestQueueItems(window); }
+     void onLoaded(const std::shared_ptr<QueueWindow>& window) override {
+         m_.postMessage(msg::QueueNotifyLoaded, {{"queueId", window->getQueueId()}});
+@@ -97,6 +118,13 @@ void QueueManager::finish() {
      }
      active_.reset();
      loading_.reset();
 +    local_.reset();  // TCNG: stopService/shutdown ends the local queue too
++    appAppend_.reset();
 +    refreshRequest_ = Json();
 +    afterRefresh_.clear();
 +    ++localGeneration_;
@@ -4294,7 +4347,7 @@ index e1ff6ae..f1dd2a5 100644
      setState(State::Idle);
      util::HttpClient::globalCloseAllKeepalive();
  }
-@@ -108,7 +116,69 @@ void QueueManager::setState(State state) {
+@@ -108,7 +136,70 @@ void QueueManager::setState(State state) {
  }
  
  void QueueManager::handleMessage(std::uint32_t id, const Json& j) {
@@ -4353,6 +4406,7 @@ index e1ff6ae..f1dd2a5 100644
 +    case msg::QueuePublished: procPublished(j); break;
 +    case msg::QueueRefreshed: procRefreshed(j); break;
 +    case msg::QueueLocalAppend: procLocalAppend(j); break;
++    case msg::QueueAppendResponse: procAppendResponse(j); break;
 +    case msg::QueueLocalGet: procLocalGet(j); break;
 +    case msg::QueueMusicShuffle: procMusicShuffle(j); break;
 +    case msg::QueueMusicRepeat: procMusicRepeat(j); break;
@@ -4364,7 +4418,7 @@ index e1ff6ae..f1dd2a5 100644
      case msg::QueueLoadMedia: break;  // no-op
      case msg::QueueLoadLocalQueue:
      case msg::QueueLoadCloudQueue: loadQueueWindow(j); break;
-@@ -120,7 +190,13 @@ void QueueManager::handleMessage(std::uint32_t id, const Json& j) {
+@@ -120,7 +211,13 @@ void QueueManager::handleMessage(std::uint32_t id, const Json& j) {
      case msg::QueueSetRepeatMode: procSetRepeatMode(j); break;
      case msg::QueueSetShuffle: procSetShuffle(j); break;
      case msg::QueueUpdateServerInfo: procUpdateServerInfo(j); break;
@@ -4379,7 +4433,7 @@ index e1ff6ae..f1dd2a5 100644
      case msg::QueueNotifyMediaEnded: procNotifyMediaEnded(j); break;
      case msg::QueueRequestNextMedia: procRequestNextMedia(j); break;
      case msg::QueueNotifyTokenExpired: procNotifyTokenExpired(j); break;
-@@ -140,6 +216,15 @@ void QueueManager::saveLoadRequest(const Json& j) {
+@@ -140,6 +237,17 @@ void QueueManager::saveLoadRequest(const Json& j) {
  }
  
  void QueueManager::loadQueueWindow(const Json& j) {
@@ -4390,12 +4444,38 @@ index e1ff6ae..f1dd2a5 100644
 +    // over the same way (the session ignores this when it is not local).
 +    if (local_)
 +        endLocal();
++    failAppAppend("superseded", "the app changed queues");
++    sendMessage(svc::music, msg::MusicLocalQueueState, {{"active", false}, {"generation", ++localGeneration_}});
 +    handedOver_ = true;
 +    sendMessage(svc::session, msg::SessionLocalReplaced, {{"socketId", jv::at(j, "socketId")}});
      const Json& packet = jv::at(j, "packet");
      setState(State::Loading);
      resetPlaybackMedia();
-@@ -444,6 +529,8 @@ void QueueManager::procUpdateServerInfo(const Json& j) {
+@@ -268,6 +376,7 @@ void QueueManager::procPrevious(const Json& j) {
+ }
+
+ void QueueManager::procSelectQueueItem(const Json& j) {
++    finishAppAppend();  // the selection owns the next load
+     if (state_ == State::Idle) {
+         log::get()->warn("Invalid state:IDLE");
+         appNotifyRequestResult(j, kResultIllegalState);
+@@ -325,6 +434,7 @@ void QueueManager::procSelectQueueItem(const Json& j) {
+ }
+
+ void QueueManager::procRefreshQueue(const Json& j) {
++    finishAppAppend();
+     const auto socketId = static_cast<std::uint32_t>(jv::number(j, "socketId"));
+     switch (state_) {
+     case State::Idle:
+@@ -355,6 +465,7 @@ void QueueManager::procRefreshQueue(const Json& j) {
+ }
+
+ void QueueManager::reloadWith(const Json& j, const std::function<void(const std::shared_ptr<QueueWindow>&)>& load) {
++    finishAppAppend();
+     if (state_ == State::Loading) {
+         if (!loadRequest_.is_null())
+             appNotifyRequestResult(loadRequest_, loading_ && loading_->getState() == QueueWindow::State::ItemsChanged
+@@ -444,6 +555,8 @@ void QueueManager::procUpdateServerInfo(const Json& j) {
  }
  
  void QueueManager::procPurgeQueue() {
@@ -4404,7 +4484,133 @@ index e1ff6ae..f1dd2a5 100644
      clearQueueWindow();
      setState(State::Idle);
      util::HttpClient::globalCloseAllKeepalive();
-@@ -778,6 +865,21 @@ void QueueManager::playbackSetNextMediaInfo(const QueueItem& item) {
+@@ -453,11 +566,11 @@ void QueueManager::procPurgeQueue() {
+
+ void QueueManager::procNotifyMediaEnded(const Json& j) {
+     const auto seq = static_cast<std::uint32_t>(jv::number(j, "mediaSeqNo"));
+-    const bool hasNextMedia = jv::boolean(j, "hasNextMedia");
+-    if (mediaSeqNo_ < seq) {
++    if (mediaSeqNo_ != seq) {
+         log::get()->warn("media_seq_no:{} received:{}", mediaSeqNo_, seq);
+         return;
+     }
++    nextRequestedSeq_ = 0;
+     switch (state_) {
+     case State::Idle:
+         log::get()->warn("State=IDLE. NOTREACHED");
+@@ -468,7 +581,7 @@ void QueueManager::procNotifyMediaEnded(const Json& j) {
+     case State::Loaded: {
+         Report report;
+         auto item = active_->next(report);
+-        if (item && !hasNextMedia) {
++        if (item && needsMedia(*item, j)) {
+             ++mediaSeqNo_;
+             setPlaybackMedia(*item, true);
+         }
+@@ -479,7 +592,7 @@ void QueueManager::procNotifyMediaEnded(const Json& j) {
+     case State::Moving: {
+         Report report;
+         auto item = active_->next(report);
+-        if (item && !hasNextMedia) {
++        if (item && needsMedia(*item, j)) {
+             ++mediaSeqNo_;
+             setPlaybackMedia(*item, false);
+         } else if (!item && report == Report::Exhausted) {
+@@ -495,10 +608,12 @@ void QueueManager::procRequestNextMedia(const Json& j) {
+     if (!seqField.is_number())
+         log::get()->error("[ASSERT] setMedia: mediaSeqNo missing or not a number");
+     const auto seq = static_cast<std::uint32_t>(jv::number(seqField));
+-    if (mediaSeqNo_ < seq) {
++    if (mediaSeqNo_ != seq) {
+         log::get()->warn("media_seq_no:{} received:{}", mediaSeqNo_, seq);
+         return;
+     }
++    nextRequestedSeq_ = seq;
++    cloudNextId_.clear();
+     switch (state_) {
+     case State::Idle:
+         return;
+@@ -546,12 +661,25 @@ void QueueManager::procNotifyLoaded(const Json& j) {
+     }
+     setState(State::Loaded);
+     handlePendingMessages();
++    syncCloudNext();
++    finishAppAppend();
+ }
+
+ void QueueManager::procNotifyLoadError(const Json& j) {
+     const int action = jv::integer(j, "recovery_action");
+     const int status = jv::integer(j, "status_code");
+     const std::string message = jv::string(j, "response_message");
++    if (appAppend_ && appAppend_->previous) {
++        // The write succeeded. Don't retry it or stop the playing song because
++        // the follow-up read failed. The phone can request another refresh.
++        active_ = appAppend_->previous;
++        loading_.reset();
++        setState(State::Loaded);
++        finishAppAppend();
++        handlePendingMessages();
++        appNotifyQueueServerError(false, status, message);
++        return;
++    }
+     if (action == static_cast<int>(QueueWindowLoader::RecoveryAction::Reset)) {
+         clearQueueWindow();
+         setState(State::Idle);
+@@ -657,7 +785,8 @@ void QueueManager::handlePendingMessages() {
+                 pending_.pop_front();
+                 continue;
+             }
+-            if (auto item = active_->next(report); item && !jv::boolean(m.data, "hasNextMedia")) {
++            nextRequestedSeq_ = 0;
++            if (auto item = active_->next(report); item && needsMedia(*item, m.data)) {
+                 play = item;
+                 ++mediaSeqNo_;
+                 nextInfo.reset();
+@@ -671,6 +800,7 @@ void QueueManager::handlePendingMessages() {
+                 continue;
+             }
+             // setNextMedia must carry the current seq.
++            nextRequestedSeq_ = seq;
+             if (auto item = active_->getNext(report))
+                 nextInfo = item;
+             break;
+@@ -714,6 +844,7 @@ void QueueManager::cancelLoading() {
+ }
+
+ void QueueManager::clearQueueWindow() {
++    failAppAppend("superseded", "the app queue was closed");
+     playbackReset();
+     if (loader_)
+         loader_->reset();
+@@ -769,15 +900,49 @@ void QueueManager::playbackSetMedia(const Json& mediaInfo, bool newQueue, int po
+ }
+
+ void QueueManager::playbackSetNextMediaInfo(const QueueItem& item) {
++    cloudNextId_ = item.getItemId();
+     sendMessage(svc::playback, msg::PlaybackSetNextMedia,
+                 {{"mediaSeqNo", mediaSeqNo_}, {"mediaInfo", item.makeMediaInfo()}});
+ }
+
++void QueueManager::syncCloudNext() {
++    if (!active_ || state_ != State::Loaded || nextRequestedSeq_ != mediaSeqNo_)
++        return;
++    Report report;
++    const auto next = active_->getNext(report);
++    if (cloudNextId_.empty()) {
++        if (next)
++            playbackSetNextMediaInfo(*next);
++        return;
++    }
++    if (next && next->getItemId() == cloudNextId_)
++        return;
++    cloudNextId_ = next ? next->getItemId() : "";
++    sendMessage(svc::playback, msg::PlaybackReplaceNextMedia,
++                {{"mediaSeqNo", mediaSeqNo_}, {"currentItemId", active_->getCurrent().getItemId()},
++                 {"mediaInfo", next ? next->makeMediaInfo() : Json()}});
++}
++
+ // --- App -------------------------------------------------------------------------------
+
  void QueueManager::appNotifyRequestResult(const Json& req, int code) {
      if (req.is_null())
          return;
@@ -4426,7 +4632,7 @@ index e1ff6ae..f1dd2a5 100644
      const Json& socketId = jv::at(req, "socketId");
      const bool fromController = jv::number(socketId) == 0;
      sendMessage(fromController ? svc::speaker : svc::clientcomm, msg::SendPacket,
-@@ -860,4 +962,703 @@ QueueWindowLoader::ServerInfo QueueManager::parseServerInfo(const Json& j) {
+@@ -860,4 +1025,835 @@ QueueWindowLoader::ServerInfo QueueManager::parseServerInfo(const Json& j) {
      return info;
  }
  
@@ -4719,21 +4925,25 @@ index e1ff6ae..f1dd2a5 100644
 +void QueueManager::procLocalAppend(const Json& j) {
 +    const int requestId = jv::integer(j, "requestId");
 +    const Json& items = jv::at(j, "items");
-+    if (takeCancelled(j))
++    if (!jv::boolean(j, "appQueue") && takeCancelled(j))
 +        return;
-+    if (!local_) {
-+        musicError(requestId, "nothing_playing", "the local queue is not playing");
-+        musicDone(requestId);
-+        return;
-+    }
 +    if (jv::at(j, "generation").is_number() &&
 +        static_cast<std::uint32_t>(jv::number(j, "generation")) != localGeneration_) {
 +        musicError(requestId, "superseded", "the queue it was meant for was replaced");
 +        musicDone(requestId);
 +        return;
 +    }
-+    if (!items.is_array()) {
++    if (!items.is_array() || items.empty()) {
 +        musicError(requestId, "provider_error", "no items");
++        musicDone(requestId);
++        return;
++    }
++    if (jv::boolean(j, "appQueue")) {
++        startAppAppend(j);
++        return;
++    }
++    if (!local_) {
++        musicError(requestId, "nothing_playing", "the local queue is not playing");
 +        musicDone(requestId);
 +        return;
 +    }
@@ -4749,6 +4959,134 @@ index e1ff6ae..f1dd2a5 100644
 +        playLocalCurrent(0);
 +        notifyLocalQueue();
 +    }
++}
++
++// An enqueue against a phone's queue edits that queue in place. The music service
++// serializes enqueues until musicDone. Never turn a refused edit into a new session.
++void QueueManager::startAppAppend(const Json& j) {
++    const int rid = jv::integer(j, "requestId");
++    const auto& items = jv::at(j, "items");
++    if (local_ || !active_ || state_ != State::Loaded || appAppend_ || active_->getCurrent().getItemId().empty()) {
++        musicError(rid, "app_session", "no loaded app queue to edit");
++        musicDone(rid);
++        return;
++    }
++    // Connect accepts at most 100 per PUT. Keep a single voice edit atomic.
++    if (items.size() > 100) {
++        musicError(rid, "bad_params", "TIDAL Connect accepts up to 100 tracks per edit");
++        musicDone(rid);
++        return;
++    }
++    Json tracks = Json::array();
++    for (const auto& item : items)
++        tracks.push_back(LocalQueue::trackIdOf(item));
++    const bool next = jv::string(j, "at") == "next";
++    appAppend_ = AppAppend{rid, jv::at(j, "op"), active_->getQueueId(), next ? active_->getCurrent().getItemId() : "",
++                           std::move(tracks), 0, {}, -1, {}};
++    appAppend_->task = loader_->editQueue(appAppend_->queueId, {}, loaderDelegate_);
++    if (!appAppend_->task)
++        failAppAppend("app_session", "the phone has no editable Connect queue");
++}
++
++void QueueManager::finishAppAppend() {
++    if (!appAppend_ || !appAppend_->previous)
++        return;
++    const int rid = appAppend_->requestId;
++    const auto added = appAppend_->tracks.size();
++    musicReply(rid, {{"added", added}, {"length", appAppend_->total + added}});
++    appAppend_.reset();
++    musicDone(rid);
++}
++
++void QueueManager::failAppAppend(const std::string& reason, const std::string& message) {
++    finishAppAppend();  // a confirmed write cannot be cancelled by a new cast
++    if (!appAppend_)
++        return;
++    const int rid = appAppend_->requestId;
++    appAppend_.reset();
++    musicError(rid, reason, message);
++    musicDone(rid);
++}
++
++void QueueManager::procAppendResponse(const Json& j) {
++    if (!appAppend_ || jv::at(j, "task") != appAppend_->task)
++        return;  // replaced queue
++    auto& edit = *appAppend_;
++    const int status = jv::integer(j, "status");
++    const auto& body = jv::at(j, "body");
++    if (status != 200) {
++        failAppAppend(status == 412 ? "superseded" : "provider_error",
++                      "Connect queue edit failed, status " + std::to_string(status));
++        return;
++    }
++    if (edit.total >= 0) {
++        const auto& added = jv::at(body, "items");
++        if (!added.is_array() || added.size() != edit.tracks.size()) {
++            failAppAppend("provider_error", "unconfirmed Connect queue edit");
++            return;
++        }
++        for (std::size_t i = 0; i < added.size(); ++i) {
++            if (jv::string(added[i], "id").empty() || jv::at(added[i], "media_id") != edit.tracks[i]) {
++                failAppAppend("provider_error", "unexpected Connect queue items");
++                return;
++            }
++        }
++        log::get()->info("app queue: added {} Connect items, length {}", added.size(), edit.total + added.size());
++        appNotifyQueueItemsChanged(active_ ? active_ : loading_, "REFRESH_REQUESTED", 0);
++        edit.previous = active_ ? active_ : loading_;
++        if (state_ != State::Loaded) {
++            // An app request already started a window load behind our PUT on
++            // the same HTTP worker. Leave its request and pending controls intact.
++            finishAppAppend();
++            return;
++        }
++        // Serialize the speaker's next command behind the refreshed window.
++        setState(State::Loading);
++        loading_ = active_->getNewWindow();
++        active_.reset();
++        loader_->load(loading_, true);
++        return;
++    }
++    if (state_ != State::Loaded || !active_ || active_->getQueueId() != edit.queueId ||
++        (!edit.after.empty() && edit.after != active_->getCurrent().getItemId())) {
++        failAppAppend("superseded", "the app changed the queue or current track");
++        return;
++    }
++    util::HttpRequest request;
++    if (edit.etag.empty()) {
++        edit.etag = jv::string(j, "etag");
++        if (edit.etag.empty() || jv::string(body, "id") != edit.queueId) {
++            failAppAppend("provider_error", "missing Connect queue version");
++            return;
++        }
++        // The local window has only a few neighbours. Read the actual server count.
++        request.query = {{"offset", "0"}, {"limit", "1"}};
++    } else {
++        edit.total = jv::integer(body, "total");
++        if (edit.total <= 0) {
++            failAppAppend("provider_error", "missing Connect queue length");
++            return;
++        }
++        Json items = Json::array();
++        for (const auto& track : edit.tracks) {
++            items.push_back({{"media_id", track}, {"type", "track"},
++                             {"properties", {{"active", "true"}, {"source_type", "TRACKLIST"}, {"source_id", track},
++                                             {"original_order", std::to_string(edit.total + items.size())}}}});
++        }
++        Json payload{{"mode", "append"}, {"items", std::move(items)}};
++        if (!edit.after.empty())
++            payload["item_id"] = edit.after;
++        request.method = util::HttpMethod::Put;
++        request.headers = {"If-Match: " + edit.etag};
++        request.body = payload.dump();
++        if (takeCancelled({{"op", edit.op}, {"requestId", edit.requestId}})) {
++            appAppend_.reset();
++            return;
++        }
++    }
++    edit.task = loader_->editQueue(edit.queueId, std::move(request), loaderDelegate_);
++    if (!edit.task)
++        failAppAppend("provider_error", "Connect queue is unavailable");
 +}
 +
 +Json QueueManager::cloudQueueWindow(unsigned before, unsigned after) const {
@@ -5131,7 +5469,7 @@ index e1ff6ae..f1dd2a5 100644
 +
  }  // namespace tcng::queue
 diff --git a/src/queue/QueueManager.hpp b/src/queue/QueueManager.hpp
-index 592c39d..95aac09 100644
+index 592c39d..8b4d513 100644
 --- a/src/queue/QueueManager.hpp
 +++ b/src/queue/QueueManager.hpp
 @@ -6,11 +6,16 @@
@@ -5160,13 +5498,18 @@ index 592c39d..95aac09 100644
      ~QueueManager() override;
  
      void start() override;
-@@ -61,6 +68,41 @@ private:
+@@ -61,6 +68,46 @@ private:
      void procNotifyQueueItemsChanged(const core::Json& j);
      void procRequestStatusNotification(const core::Json& j);
  
 +    // TCNG: the local queue (playContent from the speaker controller)
 +    void procLoadLocalList(const core::Json& j);
 +    void procLocalAppend(const core::Json& j);
++    void startAppAppend(const core::Json& j);
++    void procAppendResponse(const core::Json& j);
++    void finishAppAppend();
++    void failAppAppend(const std::string& reason, const std::string& message);
++    void syncCloudNext();
 +    void procLocalGet(const core::Json& j);
 +    void procMusicShuffle(const core::Json& j);
 +    void procMusicRepeat(const core::Json& j);
@@ -5202,10 +5545,24 @@ index 592c39d..95aac09 100644
      // Helpers
      void navigate(const core::Json& j, bool forward);
      void startMoving();
-@@ -109,6 +151,26 @@ private:
+@@ -109,6 +156,40 @@ private:
      std::deque<PendingMessage> pending_;
      bool requestItemDelete_ = false;
  
++    struct AppAppend {
++        int requestId;
++        core::Json op;
++        std::string queueId;
++        std::string after;  // empty means the end of the entire queue
++        core::Json tracks;
++        std::uint32_t task = 0;
++        std::string etag;
++        int total = -1;
++        std::shared_ptr<QueueWindow> previous;  // confirmed PUT, waiting for the new window
++    };
++    std::optional<AppAppend> appAppend_;
++    std::string cloudNextId_;
++
 +    // TCNG: local queue (queue thread only).
 +    std::unique_ptr<LocalQueue> local_;
 +    std::uint64_t connectRevision_ = 0;
@@ -5221,7 +5578,7 @@ index 592c39d..95aac09 100644
 +    std::uint32_t nextRequestedSeq_ = 0;  // playback asked for the next item (gapless) at this seq
 +    std::optional<std::size_t> sentNextIndex_;  // the item handed to playback as the next one
 +    bool replacingNext_ = false;      // a PlaybackReplaceNextMedia is on its way
-+    std::uint32_t localGeneration_ = 0;  // bumps with every local queue (stale radio is dropped)
++    std::uint32_t localGeneration_ = 0;  // bumps on every queue replacement, including a new cast
 +    std::uint64_t sessionEpoch_ = 0;
 +    bool handedOver_ = false;  // an app took the local session over since the last purge
 +    std::shared_ptr<core::OpBoard> opBoard_;  // shared with the music service  // from QueuePurge: a local load from an older session is stale
@@ -5799,11 +6156,203 @@ index aa50774..fd7185b 100644
  TEST_CASE("python-tidal: the embedded helper against a fake tidalapi") {
      FakePythonTidal fake;
      if (!fake.available)
+diff --git a/src/queue/QueueWindowLoader.cpp b/src/queue/QueueWindowLoader.cpp
+index 5149918..6409215 100644
+--- a/src/queue/QueueWindowLoader.cpp
++++ b/src/queue/QueueWindowLoader.cpp
+@@ -44,7 +44,24 @@ bool QueueWindowLoader::isIdle() const {
+     return state_ == State::Idle;
+ }
+
++std::uint32_t QueueWindowLoader::editQueue(const std::string& queueId, HttpRequest request,
++                                           const std::shared_ptr<util::AsyncHttpClientDelegate>& callback) {
++    std::lock_guard lock(mutex_);
++    if (!isCloud_ || server_.serverUrl.empty() || queueId.empty() ||
++        queueId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
++        return 0;
++    const bool write = request.method == HttpMethod::Put;
++    request.url = server_.serverUrl + "/" + queueId;
++    if (write || !request.query.empty())
++        request.url += "/items";
++    const auto auth = headers(write);
++    request.headers.insert(request.headers.end(), auth.begin(), auth.end());
++    request.timeoutSeconds = 4;
++    return http_->request(request, callback);
++}
++
+ void QueueWindowLoader::backToIdle() {
++    afterEdit_ = false;
+     taskId_ = 0;
+     loading_.reset();
+     state_ = State::Idle;
+@@ -75,16 +92,20 @@ std::uint32_t QueueWindowLoader::send(const util::HttpRequest& request) {
+     return id;
+ }
+
+-void QueueWindowLoader::load(const std::shared_ptr<QueueWindow>& window) {
++void QueueWindowLoader::load(const std::shared_ptr<QueueWindow>& window, bool afterEdit) {
+     std::shared_ptr<QueueWindow> askApp;
+     {
+         std::lock_guard lock(mutex_);
+         cancelLoading();
+         loading_ = window;
+         state_ = State::Loading;
+-        if (isCloud_)
+-            taskId_ = send(buildGetWindowRequest(*loading_));
+-        else
++        if (isCloud_) {
++            auto request = buildGetWindowRequest(*loading_);
++            afterEdit_ = afterEdit;
++            if (afterEdit_)
++                request.timeoutSeconds = 4;
++            taskId_ = send(request);
++        } else
+             askApp = loading_;
+     }
+     if (askApp)
+@@ -202,7 +223,7 @@ void QueueWindowLoader::onReceived(std::uint32_t id, const util::HttpResponse& r
+         log::get()->debug("recv data={}", response.bodyString());
+         const int status = response.status;
+         if (status != 200 && status != 204) {
+-            if (status == 400 || status == 404 || status == 500) {
++            if (status == 400 || status == 404 || status == 500 || (afterEdit_ && status != 401)) {
+                 then = Then::LoadError;
+                 action = RecoveryAction::Reset;
+             } else if (status == 401) {
+diff --git a/src/queue/QueueWindowLoader.hpp b/src/queue/QueueWindowLoader.hpp
+index 7bfe9b3..29e4450 100644
+--- a/src/queue/QueueWindowLoader.hpp
++++ b/src/queue/QueueWindowLoader.hpp
+@@ -47,7 +47,7 @@ public:
+
+     void setServerInfo(const ServerInfo& info);
+     void enableServerVerification(bool enable);
+-    void load(const std::shared_ptr<QueueWindow>& window);
++    void load(const std::shared_ptr<QueueWindow>& window, bool afterEdit = false);
+     void loadWithRepeatMode(const std::shared_ptr<QueueWindow>& window, RepeatMode mode);
+     void loadWithShuffle(const std::shared_ptr<QueueWindow>& window, bool shuffle);
+     void respondQueueItems(const std::vector<QueueItem>& items, bool hasBegin, bool hasEnd);
+@@ -56,6 +56,11 @@ public:
+     void reset();
+     bool isIdle() const;
+
++    // Voice edits use the same server and authorization as this phone's window.
++    // Their replies run independently of prefetch and navigation.
++    std::uint32_t editQueue(const std::string& queueId, util::HttpRequest request,
++                            const std::shared_ptr<util::AsyncHttpClientDelegate>& callback);
++
+     void onReceived(std::uint32_t id, const util::HttpResponse& response) override;
+
+     // Request builders (exposed for tests).
+@@ -87,6 +92,7 @@ private:
+     std::shared_ptr<util::AsyncHttpClient> http_;
+     State state_ = State::Idle;
+     bool isCloud_ = false;
++    bool afterEdit_ = false;
+     std::uint32_t taskId_ = 0;
+     std::map<std::uint32_t, DeleteTrackInfo> deletes_;
+     ServerInfo server_;
+diff --git a/src/util/AsyncHttpClient.cpp b/src/util/AsyncHttpClient.cpp
+index 9264b96..cb0eb5c 100644
+--- a/src/util/AsyncHttpClient.cpp
++++ b/src/util/AsyncHttpClient.cpp
+@@ -9,6 +9,7 @@ HttpTask::HttpTask(HttpRequest request, bool verifyServer)
+
+ void HttpTask::execute() {
+     auto client = std::make_shared<HttpClient>(true);
++    client->setTimeout(request_.timeoutSeconds);
+     client->enableServerVerification(verifyServer_);
+     {
+         std::lock_guard lock(mutex_);
+diff --git a/src/util/HttpTypes.hpp b/src/util/HttpTypes.hpp
+index 2f56c53..101aac7 100644
+--- a/src/util/HttpTypes.hpp
++++ b/src/util/HttpTypes.hpp
+@@ -20,6 +20,7 @@ struct HttpRequest {
+     std::map<std::string, std::string> query;
+     std::vector<std::string> headers;  // verbatim "Name: value" lines
+     std::string body;
++    unsigned timeoutSeconds = 0;
+ };
+
+ // Pseudo statuses besides real HTTP codes:
+diff --git a/tests/test_util/MiniHttpServer.hpp b/tests/test_util/MiniHttpServer.hpp
+index c7301a9..eca0583 100644
+--- a/tests/test_util/MiniHttpServer.hpp
++++ b/tests/test_util/MiniHttpServer.hpp
+@@ -59,9 +59,14 @@ public:
+ #endif
+     }
+
+-    void serve(const std::string& path, std::string body) {
++    void serve(const std::string& path, std::string body, std::string etag = {}) {
+         std::lock_guard l(m_);
+         bodies_[path] = std::move(body);
++        etags_[path] = std::move(etag);
++    }
++    std::string lastPut() {
++        std::lock_guard l(m_);
++        return lastPut_;
+     }
+     void setDelay(std::chrono::milliseconds delay) { delayMs_ = delay.count(); }
+     std::string url(const std::string& path) const { return "http://127.0.0.1:" + std::to_string(port_) + path; }
+@@ -95,19 +100,32 @@ private:
+         const auto sp1 = req.find(' ');
+         const auto sp2 = req.find(' ', sp1 + 1);
+         const std::string path = req.substr(sp1 + 1, sp2 - sp1 - 1);
+-        std::string body;
++        const auto length = req.find("\r\nContent-Length: ");
++        if (length != std::string::npos) {
++            const auto end = req.find("\r\n\r\n") + 4 + std::stoull(req.substr(length + 18));
++            while (req.size() < end) {
++                const auto n = ::recv(c, buf, sizeof(buf), 0);
++                if (n <= 0)
++                    return;
++                req.append(buf, static_cast<std::size_t>(n));
++            }
++        }
++        std::string body, extra;
+         bool found = false;
+         {
+             std::lock_guard l(m_);
++            if (req.starts_with("PUT "))
++                lastPut_ = req;
+             if (auto it = bodies_.find(path); it != bodies_.end()) {
+                 body = it->second;
++                if (!etags_[path].empty())
++                    extra = "\r\nETag: " + etags_[path];
+                 found = true;
+             }
+         }
+         if (delayMs_ > 0)
+             std::this_thread::sleep_for(std::chrono::milliseconds(delayMs_.load()));
+         std::string status = found ? "200 OK" : "404 Not Found";
+-        std::string extra;
+         std::string lower = req;
+         for (auto& ch : lower)
+             ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+@@ -146,6 +164,8 @@ private:
+     std::atomic<long long> delayMs_{0};
+     std::mutex m_;
+     std::map<std::string, std::string> bodies_;
++    std::map<std::string, std::string> etags_;
++    std::string lastPut_;
+     std::thread thread_;
+ };
+
 diff --git a/tests/queue_test.cpp b/tests/queue_test.cpp
-index a1bcbd1..de5e7e0 100644
+index a1bcbd1..c3dd372 100644
 --- a/tests/queue_test.cpp
 +++ b/tests/queue_test.cpp
-@@ -222,3 +222,388 @@ TEST_CASE("local queue: load, requestQueueItems, respond, next") {
+@@ -10,6 +10,7 @@
+ #include "queue/QueueManager.hpp"
+ #include "queue/QueueWindow.hpp"
+ #include "queue/QueueWindowLoader.hpp"
++#include "test_util/MiniHttpServer.hpp"
+
+ using namespace std::chrono_literals;
+ using namespace tcng;
+@@ -222,3 +223,487 @@ TEST_CASE("local queue: load, requestQueueItems, respond, next") {
      CHECK(q->getState() == queue::QueueManager::State::Loaded);
      manager->finishAll();
  }
@@ -6028,6 +6577,105 @@ index a1bcbd1..de5e7e0 100644
 +    r.q->postMessage(core::msg::QueueNotifyUserStop, Json::object());
 +    CHECK(r.playback->waitFor(core::msg::PlaybackReset));
 +    CHECK(r.music->waitFor(core::msg::MusicLocalQueueState, nullptr, [](const Json& j) { return j["active"] == false; }));
++}
++
++TEST_CASE("voice enqueue edits the phone's Connect queue and preserves playback") {
++    using namespace core::msg;
++    test::MiniHttpServer server;
++    LocalRig r(2, "off");
++    const std::string window = "/v1/queues/cast/window?aftersize=10&beforesize=10&itemid=now";
++    const Json now{{"id", "now"}, {"media_id", "10"}};
++    const Json wasNext{{"id", "old"}, {"media_id", "20"}};
++    const Json song{{"id", "added"}, {"media_id", "30"}};
++    const auto serveWindow = [&](const Json& list) {
++        server.serve(window, Json{{"items", list}, {"includes_head", true}, {"includes_tail", false}}.dump());
++    };
++    serveWindow(Json::array({now, wasNext}));
++    const Json queueServer{{"serverUrl", server.url("/v1/queues")}, {"authInfo", {{"headerAuth", "Bearer phone"}}}};
++    const Json current{{"itemId", "now"}, {"mediaId", "10"}, {"metadata", {{"title", "Don"}}}};
++    const Json load{{"socketId", 77}, {"packet", {{"requestId", 51}, {"currentMediaInfo", current},
++                     {"queueInfo", {{"queueId", "cast"}, {"maxBeforeSize", 10}, {"maxAfterSize", 10}}},
++                     {"queueServerInfo", queueServer}}}};
++    r.q->postMessage(QueueLoadCloudQueue, load);
++    Json packet;
++    REQUIRE(r.clientcomm->waitFor(SendPacket, &packet, packetCommand("notifyRequestResult")));
++    REQUIRE(packet["packet"]["resultCode"] == 0);
++    REQUIRE(r.playback->waitFor(PlaybackSetMedia, &packet));
++    r.seq = packet["mediaSeqNo"];
++    REQUIRE(r.requestNext() == "old");
++    server.serve("/v1/queues/cast", R"({"id":"cast"})", "\"rev1\"");
++    server.serve("/v1/queues/cast/items?limit=1&offset=0", R"({"total":80})");
++    server.serve("/v1/queues/cast/items", Json{{"items", Json::array({song})}}.dump());
++    Json edit{{"requestId", 52}, {"appQueue", true}, {"at", "next"},
++              {"items", Json::array({Json{{"ref", "tidal:track:30"}}})}};
++    auto apply = [&] {
++        r.q->postMessage(QueueLocalAppend, edit);
++        Json answer;
++        REQUIRE(r.speaker->waitFor(SendPacket, &answer, [](const Json& j) {
++            return j["packet"]["command"] == "notifyCommandResult" && j["packet"]["requestId"] == 52;
++        }));
++        return answer.at("packet");
++    };
++
++    SECTION("insert after the playing occurrence, even if the buffered successor cannot be swapped") {
++        serveWindow(Json::array({now, song, wasNext}));
++        const auto result = apply();
++        REQUIRE(result.at("ok") == true);
++        CHECK(result.at("result") == Json{{"added", 1}, {"length", 81}});
++        r.q->postMessage(QueueLocalGet, {{"requestId", 53}, {"after", 2}});
++        REQUIRE(r.speaker->waitFor(SendPacket, &packet, [](const Json& j) {
++            return j["packet"]["command"] == "notifyCommandResult" && j["packet"]["requestId"] == 53;
++        }));
++        CHECK(packet["packet"]["result"]["items"][1]["ref"] == "tidal:track:30");
++        const auto put = server.lastPut();
++        REQUIRE(put.starts_with("PUT /v1/queues/cast/items "));
++        CHECK(put.find("Authorization: Bearer phone") != std::string::npos);
++        CHECK(put.find("If-Match: \"rev1\"") != std::string::npos);
++        const auto body = Json::parse(put.substr(put.find("\r\n\r\n") + 4));
++        CHECK(body["item_id"] == "now");
++        CHECK(body["items"][0]["media_id"] == "30");
++        REQUIRE(r.clientcomm->waitFor(SendPacket, &packet, [](const Json& j) {
++            return j["packet"]["command"] == "notifyQueueItemsChanged" && j["packet"]["reason"] == "REFRESH_REQUESTED";
++        }));
++        CHECK(packet["packet"]["queueInfo"]["queueId"] == "cast");
++        REQUIRE(r.playback->waitFor(PlaybackReplaceNextMedia, &packet));
++        CHECK(packet["mediaInfo"]["itemId"] == "added");
++        r.q->postMessage(QueueNotifyMediaEnded, {{"mediaSeqNo", r.seq}, {"hasNextMedia", true}, {"nextItemId", "old"}});
++        REQUIRE(r.playback->waitFor(PlaybackSetMedia, &packet));
++        CHECK(packet["mediaInfo"]["itemId"] == "added");
++    }
++    SECTION("append at the real tail, not the end of the visible window") {
++        edit["at"] = "end";
++        REQUIRE(apply()["ok"] == true);
++        const auto put = server.lastPut();
++        REQUIRE(put.starts_with("PUT "));
++        CHECK_FALSE(Json::parse(put.substr(put.find("\r\n\r\n") + 4)).contains("item_id"));
++    }
++    SECTION("a missing version leaves the original queue untouched") {
++        server.serve("/v1/queues/cast", R"({"id":"cast"})");
++        CHECK(apply()["ok"] == false);
++        CHECK(server.lastPut().empty());
++        CHECK(r.requestNext() == "old");
++    }
++    SECTION("a failed follow-up read keeps the current media and acknowledges the committed write") {
++        server.serve(window, "invalid response");
++        CHECK(apply()["ok"] == true);
++        CHECK(r.requestNext() == "old");
++    }
++    SECTION("a cancelled lookup never writes to the app queue") {
++        const auto board = std::make_shared<core::OpBoard>();
++        r.q->setOpBoard(board);
++        edit["op"] = std::uint64_t{91};
++        REQUIRE(board->cancel(91, "cancelled"));
++        CHECK(apply()["error"]["reason"] == "cancelled");
++        CHECK(server.lastPut().empty());
++    }
++    SECTION("a catalog result for a replaced queue is never applied") {
++        edit["generation"] = 1;
++        CHECK(apply()["error"]["reason"] == "superseded");
++        CHECK(server.lastPut().empty());
++        CHECK(r.requestNext() == "old");
++    }
 +}
 +
 +TEST_CASE("a phone edits a published voice queue in place") {
