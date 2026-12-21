@@ -325,6 +325,7 @@ pub struct Player {
     tx: Option<Sender<Vec<i16>>>,
     rate: u32,
     queued: u64,
+    speech_end: u64,
     played: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
@@ -407,6 +408,7 @@ impl Player {
             tx: Some(tx),
             rate,
             queued: 0,
+            speech_end: 0,
             played,
             stop,
         })
@@ -418,6 +420,24 @@ impl Player {
 
     pub fn played_ms(&self) -> u64 {
         self.played.load(Ordering::Relaxed) * 1000 / u64::from(self.rate)
+    }
+
+    pub fn enqueue_reply(&mut self, pcm: Vec<i16>, loud: bool) {
+        self.enqueue(pcm);
+        if loud {
+            self.speech_end = self.queued;
+        }
+    }
+
+    /// GPT-Live sends silence continuously. Only wait for the last speech
+    /// packet, including the samples already written but buffered by ALSA.
+    pub fn pending_speech_ms(&self) -> u64 {
+        let played = self.played.load(Ordering::Relaxed);
+        (self.speech_end.saturating_sub(played) * 1000).div_ceil(u64::from(self.rate))
+    }
+
+    pub fn trailing_quiet_ms(&self) -> u64 {
+        (self.queued - self.speech_end) * 1000 / u64::from(self.rate)
     }
 
     pub fn enqueue(&mut self, pcm: Vec<i16>) {
@@ -665,6 +685,24 @@ mod tests {
         };
         assert!(peak(1000.0) > 9500, "{}", peak(1000.0)); // passband
         assert!(peak(12000.0) < 300, "{}", peak(12000.0)); // would alias to 4 kHz
+    }
+
+    #[test]
+    fn speech_tail_waits_for_the_device_but_not_streaming_silence() {
+        let mut p = Player::start(&Sink::Null, 48_000).unwrap();
+        p.enqueue_reply(vec![1000; 960], true);
+        p.enqueue_reply(vec![0; 9600], false);
+        assert_eq!(p.pending_speech_ms(), 20);
+        assert_eq!(p.trailing_quiet_ms(), 200);
+        p.played.store(959, Ordering::Relaxed);
+        assert_eq!(p.pending_speech_ms(), 1);
+        p.played.store(960, Ordering::Relaxed);
+        assert_eq!(p.pending_speech_ms(), 0);
+        p.enqueue_reply(vec![1000; 960], true);
+        assert_eq!(p.pending_speech_ms(), 220);
+        assert_eq!(p.trailing_quiet_ms(), 0);
+        p.played.store(11520, Ordering::Relaxed);
+        assert_eq!(p.pending_speech_ms(), 0);
     }
 
     #[test]

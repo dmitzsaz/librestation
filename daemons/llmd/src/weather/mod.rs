@@ -181,7 +181,24 @@ impl Weather {
         // Re-evaluate unfinished words ("двадцать" → "двадцать три",
         // "дождя" → "дождя не будет"). Already queued cues stay committed.
         let mut earliest = 0;
-        let parsed = turn.words.scenes(turn.plan.as_ref(), false);
+        // Keep full precision inside the legacy parser until the complete
+        // number is known. Only room sensors display fractional degrees.
+        let indoor = matches!(
+            &turn.plan,
+            Some(Plan::Home(_) | Plan::Directed(Script { home: Some(_), .. }))
+        );
+        let parsed = turn
+            .words
+            .scenes(turn.plan.as_ref(), false)
+            .filter_map(|(at, scene)| {
+                let scene = match scene {
+                    Scene::Tenths(n) if !indoor => {
+                        Scene::Temperature(directed::whole_degrees(f64::from(n) / 10.0)?)
+                    }
+                    _ => scene,
+                };
+                Some((at, scene))
+            });
         let timeline = match &turn.plan {
             Some(Plan::Directed(script)) => script.timeline(&turn.words, parsed),
             _ => parsed.collect(),

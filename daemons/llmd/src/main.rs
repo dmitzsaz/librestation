@@ -551,6 +551,12 @@ impl Daemon {
             Cmd::StopPlayback => {
                 self.weather = weather::Weather::default();
                 if let Some(mut p) = self.player.take() {
+                    if p.pending_speech_ms() > 0 {
+                        log::info!(
+                            "playback: stopped with {} ms of speech pending",
+                            p.pending_speech_ms()
+                        );
+                    }
                     p.stop();
                 }
                 self.play_end = None;
@@ -725,7 +731,16 @@ impl Daemon {
 
     /// The assistant is still audible (its speech is queued or just played).
     fn voice_out_recent(&self, now: Instant) -> bool {
-        self.loud_until.is_some_and(|t| now < t + PLAYBACK_SLACK)
+        self.loud_until.is_some_and(|t| {
+            // Device playback can lag our wall-clock estimate. Keep the
+            // last syllable, but don't wait indefinitely on a stalled sink.
+            now < t + PLAYBACK_SLACK
+                || (now < t + Duration::from_secs(3)
+                    && self
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.played_ms() != 0 && p.pending_speech_ms() != 0))
+        })
     }
 
     fn remember(&mut self, user: bool, text: String) {
@@ -960,6 +975,13 @@ impl Daemon {
                 }
                 SessionEvent::AssistantTurn(t) => {
                     self.weather.done();
+                    if let Some(p) = &self.player {
+                        log::info!(
+                            "playback: turn done, pending_speech_ms={} trailing_quiet_ms={}",
+                            p.pending_speech_ms(),
+                            p.trailing_quiet_ms()
+                        );
+                    }
                     self.remember(false, t);
                     self.input(Input::AssistantTurn);
                     if self.announcement.is_some() {
@@ -995,7 +1017,7 @@ impl Daemon {
                         if loud {
                             self.weather.voice(p.queued_ms());
                         }
-                        p.enqueue(pcm);
+                        p.enqueue_reply(pcm, loud);
                     }
                     if loud && self.assistant.state != State::Speaking {
                         self.input(Input::AnswerAudio);

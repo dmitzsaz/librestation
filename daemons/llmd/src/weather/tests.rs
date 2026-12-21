@@ -375,7 +375,7 @@ fn replay_on_maind() {
     let directed = (
         model_report(),
         DIRECTED_REPORT,
-        &[Cloud, Tenths(104), Wind, Humidity(92)][..],
+        &[Cloud, Temperature(10), Wind, Humidity(92)][..],
     );
     let frost = (
         model_frost(),

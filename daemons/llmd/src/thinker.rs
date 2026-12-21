@@ -551,12 +551,12 @@ impl Thinker {
                         }
                         let out = match name {
                             n if n.starts_with("mcp__") && round < MAX_TOOL_ROUNDS => {
-                                let result = mcp.call(n, &args);
-                                if let Ok(data) = &result {
+                                let mut result = mcp.call(n, &args);
+                                if let Ok(data) = &mut result {
                                     if n.ends_with("__openmeteo_get_forecast") {
                                         forecast
                                             .get_or_insert_with(directed::Forecast::default)
-                                            .include(data);
+                                            .prepare(data);
                                     }
                                 }
                                 result

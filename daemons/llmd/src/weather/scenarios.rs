@@ -28,7 +28,7 @@ pub(super) const REPORTS: &[(&str, &str, &[Scene])] = &[
     (
         "На метеостанции морозило до минус пятидесяти двух с половиной градусов.",
         "По последним данным, на метеостанции было минус пятьдесят два с половиной градуса.",
-        &[Tenths(-525)],
+        &[Temperature(-53)],
     ),
     (
         "Сейчас пасмурно, около девяти градусов, ощущается как восемь. Сегодня возможен дождь.",
@@ -48,17 +48,22 @@ pub(super) const REPORTS: &[(&str, &str, &[Scene])] = &[
     (
         "Пасмурно, +0.5°. Влажность 98%. Вероятность осадков 0%. Ощущается как −2°.",
         "Пасмурно, плюс ноль с половиной градуса. Влажность воздуха девяносто восемь процентов. Вероятность осадков ноль процентов. Ощущается как минус два.",
-        &[Cloud, Tenths(5), Humidity(98), Temperature(-2)],
+        &[Cloud, Temperature(1), Humidity(98), Temperature(-2)],
     ),
     (
         "Сейчас в городе десять и четыре десятых градуса тепла.",
         "Сейчас в городе десять и четыре десятых градуса тепла.",
-        &[Tenths(104)],
+        &[Temperature(10)],
     ),
     (
         FROST,
         FROST,
         &[Sun, Temperature(-51), Humidity(63), Wind],
+    ),
+    (
+        "Ясно, две и три десятых градуса тепла, ощущается как минус ноль целых четыре десятых градуса. Влажность воздуха — семьдесят шесть процентов.",
+        "Ясно, две и три десятых градуса тепла, ощущается как минус ноль целых четыре десятых градуса. Влажность воздуха — семьдесят шесть процентов.",
+        &[Sun, Temperature(2), Temperature(0), Humidity(76)],
     ),
 ];
 
@@ -738,8 +743,8 @@ fn different_spoken_forms_and_unrelated_measurements() {
         ("Пасмурно, около минус тринадцати, ощущается как минус девятнадцать. Температура от минус четырнадцати до минус одиннадцати градусов.",
         "Пасмурно, около минус тринадцати, ощущается как минус девятнадцать. Сегодня температура будет от минус четырнадцати до минус одиннадцати градусов.",
         &[Cloud,Temperature(-13),Temperature(-19),Temperature(-14),Temperature(-11)]),
-        ("−52,5°", "Минус пятьдесят два с половиной градуса.", &[Tenths(-525)]),
-        ("+4.5°C", "Плюс четыре с половиной градуса.", &[Tenths(45)]),
+        ("−52,5°", "Минус пятьдесят два с половиной градуса.", &[Temperature(-53)]),
+        ("+4.5°C", "Плюс четыре с половиной градуса.", &[Temperature(5)]),
         ("Снега до пятницы не ожидается.", "Снега в городе не ожидается.", &[]),
         ("Осадки маловероятны.", "Осадки сегодня маловероятны.", &[]),
         ("Нет данных о погоде.", "Не удалось получить прогноз.", &[]),
@@ -759,11 +764,11 @@ fn weather_extremes_from_search_without_a_forecast_tool() {
         "По данным наблюдений, минус пятьдесят два с половиной градуса.",
         false,
     );
-    assert_eq!(w.next_plan, Some(super::Plan::Forecast(scenes.to_vec())));
+    assert_eq!(w.next_plan, Some(super::Plan::Forecast(vec![Tenths(-525)])));
     w.fragment(200, 400, "Минус");
     w.created();
     w.voice(500);
-    assert_eq!(w.turn.picture(500), Some((Tenths(-525), 0)));
+    assert_eq!(w.turn.picture(500), Some((Temperature(-53), 0)));
 }
 
 #[test]
@@ -823,6 +828,37 @@ pub(super) fn scripted(speech: &str, cues: &serde_json::Value) -> Weather {
     w
 }
 
+#[test]
+fn forecast_and_room_readings_use_different_precision() {
+    let speech = "Ясно, плюс два градуса, ощущается как ноль. Влажность семьдесят шесть процентов.";
+    let scenes = [Sun, Temperature(2), Temperature(0), Humidity(76)];
+    for (actual, apparent) in [(2.3, -0.4), (2.0, 0.0)] {
+        let cues = serde_json::json!([
+            {"phrase":"ясно","show":"sun","value":null},
+            {"phrase":"плюс два","show":"temperature","value":actual},
+            {"phrase":"ноль","show":"temperature","value":apparent},
+            {"phrase":"семьдесят шесть","show":"humidity","value":76}
+        ]);
+        assert_stream(|| scripted(speech, &cues), speech, &scenes);
+    }
+    let speech = "Две целых три десятых градуса.";
+    let cues =
+        serde_json::json!([{"phrase":"две целых три десятых","show":"temperature","value":2.3}]);
+    assert_stream(|| scripted(speech, &cues), speech, &[Temperature(2)]);
+    assert_stream(
+        || {
+            let mut w = Weather::default();
+            w.directed(
+                super::directed::Script::parse(speech, &cues, None, Some(&temperatures(vec![23])))
+                    .unwrap(),
+            );
+            w
+        },
+        speech,
+        &[Tenths(23)],
+    );
+}
+
 pub(super) const DIRECTED_REPORT: &str = "Небо затянуло. Сейчас десять и четыре десятых градуса тепла. К вечеру задуло с моря, влажность девяносто два процента.";
 pub(super) fn model_report() -> Weather {
     scripted(
@@ -841,7 +877,7 @@ fn model_picks_icons_outside_the_dictionary_and_recovers_after_skips() {
     assert_stream(
         model_report,
         DIRECTED_REPORT,
-        &[Cloud, Tenths(104), Wind, Humidity(92)],
+        &[Cloud, Temperature(10), Wind, Humidity(92)],
     );
     assert_stream(
         model_report,
@@ -851,7 +887,7 @@ fn model_picks_icons_outside_the_dictionary_and_recovers_after_skips() {
     assert_stream(
         model_report,
         "Пасмурно, плюс десять целых четыре десятых. Влажность 92%.",
-        &[Cloud, Tenths(104), Humidity(92)],
+        &[Cloud, Temperature(10), Humidity(92)],
     );
     assert_stream(
         model_report,
@@ -952,7 +988,7 @@ pub(super) const COMPARISON_SCENES: &[Scene] = &[
     Temperature(-51),
     Humidity(63),
     Cloud,
-    Tenths(104),
+    Temperature(10),
     Humidity(92),
 ];
 
@@ -981,7 +1017,7 @@ fn long_model_phrases_start_during_the_number_and_wait_for_ambiguous_prefixes() 
     assert_eq!(w.turn.picture(1100).unwrap().0, Cloud);
     w.fragment(800, 1000, " десять ");
     w.voice(1500);
-    assert_eq!(w.turn.picture(1500), Some((Tenths(104), 0)));
+    assert_eq!(w.turn.picture(1500), Some((Temperature(10), 0)));
 
     let mut w = scripted(
         "Минус пятьдесят один, затем минус пятьдесят два.",

@@ -473,9 +473,16 @@ fn media_loop(
                                 let mut pcm = Vec::new();
                                 if let Some(e) = expected_in.filter(|e| t > *e) {
                                     let missing = (t - e) / OPUS_STEP;
+                                    if missing > 0 {
+                                        log::info!(
+                                            "gpt-live: Opus gap {} ms, conceal={}",
+                                            missing * FRAME.as_millis() as u64,
+                                            missing <= MAX_PLC_FRAMES
+                                        );
+                                    }
                                     if missing <= MAX_PLC_FRAMES {
                                         for _ in 0..missing {
-                                            if let Ok(n) = dec.decode(&[], &mut out_pcm, false) {
+                                            if let Ok(n) = conceal_packet(&mut dec, &mut out_pcm) {
                                                 pcm.extend_from_slice(&out_pcm[..n]);
                                             }
                                         }
@@ -660,6 +667,12 @@ fn media_loop(
     }
 }
 
+// For a missing packet Opus treats the output capacity as the requested
+// duration. The normal decode buffer holds 120 ms, one lost frame is 20 ms.
+fn conceal_packet(dec: &mut opus::Decoder, out: &mut [i16]) -> Result<usize, opus::Error> {
+    dec.decode(&[], &mut out[..OPUS_STEP as usize], false)
+}
+
 /// The control channel: events from GPT-Live → `SessionEvent`s; queued messages → server.
 fn sideband(
     url: &str,
@@ -837,6 +850,18 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_lost_opus_packet_fills_only_one_frame() {
+        let mut dec = opus::Decoder::new(RATE, opus::Channels::Mono).unwrap();
+        let mut out = [0; 5760];
+        for _ in 0..MAX_PLC_FRAMES {
+            assert_eq!(
+                conceal_packet(&mut dec, &mut out).unwrap(),
+                OPUS_STEP as usize
+            );
+        }
+    }
 
     #[test]
     fn timed_speech_preserves_spaces_and_ignores_mirrors_and_bad_ranges() {

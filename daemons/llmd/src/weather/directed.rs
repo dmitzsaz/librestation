@@ -9,6 +9,7 @@ pub(crate) const NAME: &str = "weather_reply";
 pub(crate) const INSTRUCTIONS: &str = "
 - When you have finished all lookups, deliver weather reports and measured room temperature/humidity answers by calling weather_reply once as your final answer. For other subjects answer normally. Never put tool arguments or display instructions in speech.
 - Write the actual spoken words, including numbers in words. In speaking order mark every stated temperature (including feels-like, highs and lows), relative humidity and positive weather condition with its own short, literal phrase copied from speech. Include the number in a measurement phrase. Distinguish repeated numbers with context. Omit negated conditions, rain probabilities, cloud percentages and thermostat targets. Use an empty list if there is nothing to show.
+- For outdoor weather use whole degrees in both speech and cues, including feels-like, highs and lows. Round to the nearest integer, halves away from zero. Say zero without a sign. Keep measured indoor temperatures to tenths. Finish the last sentence cleanly.
 - Use signed Celsius matching the spoken value, including a negative number for degrees of frost even when the minus is implicit. Use whole percent for relative humidity. Use null for icons. Only use readings supported by the lookup.
 ";
 
@@ -23,7 +24,7 @@ pub(crate) fn tool() -> Value {
                     "required":["phrase","show","value"],"properties":{
                         "phrase":{"type":"string","description":"Short exact excerpt of speech containing the condition or the spoken number."},
                         "show":{"type":"string","enum":["temperature","humidity","cloud","partly_cloudy","sun","rain","snow","precipitation","thunder","fog","wind"]},
-                        "value":{"type":["number","null"],"description":"Signed degrees Celsius to tenths, whole percent humidity, or null for icons."}
+                        "value":{"type":["number","null"],"description":"Signed Celsius (outdoors whole, indoors to tenths), whole percent humidity, or null for icons."}
                     }
                 }}
             }
@@ -43,50 +44,65 @@ pub(crate) struct Script {
 /// several places and days. Only resolve a sign if the data is unambiguous.
 #[derive(Default)]
 pub(crate) struct Forecast {
-    tenths: HashSet<i16>,
+    degrees: HashSet<i8>,
 }
 
 impl Forecast {
-    pub(crate) fn include(&mut self, result: &str) {
-        let Ok(data) = serde_json::from_str::<Value>(result) else {
+    /// Round only the copy sent to the voice assistant's thinking model.
+    /// Keep other measurements and the original MCP service unchanged.
+    pub(crate) fn prepare(&mut self, result: &mut String) {
+        let Ok(mut data) = serde_json::from_str::<Value>(result) else {
             return;
         };
+        let mut changed = false;
         for section in ["current", "hourly", "daily"] {
-            let Some(fields) = data[section].as_object() else {
+            let units = data
+                .get(format!("{section}_units"))
+                .cloned()
+                .unwrap_or_default();
+            let Some(fields) = data.get_mut(section).and_then(Value::as_object_mut) else {
                 continue;
             };
-            let units = &data[format!("{section}_units")];
             for (key, values) in fields {
                 if !(key.starts_with("temperature_2m") || key.starts_with("apparent_temperature"))
                     || units[key] != "°C"
                 {
                     continue;
                 }
-                let values = values
-                    .as_array()
-                    .map_or(std::slice::from_ref(values), Vec::as_slice);
-                for n in values
-                    .iter()
-                    .filter_map(Value::as_f64)
-                    .filter(|n| n.abs() < 100.0)
-                {
-                    self.tenths.insert((n * 10.0).round() as i16);
-                    self.tenths.insert(n.round() as i16 * 10);
+                let values = match values {
+                    Value::Array(values) => values.as_mut_slice(),
+                    v => std::slice::from_mut(v),
+                };
+                for v in values {
+                    let Some(n) = v.as_f64().and_then(whole_degrees) else {
+                        continue;
+                    };
+                    self.degrees.insert(n);
+                    *v = json!(n);
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            *result = data.to_string();
         }
     }
 
     fn signed(&self, scene: Scene) -> Scene {
-        let Some(n) = scene.tenths() else {
+        let Scene::Temperature(n) = scene else {
             return scene;
         };
-        if self.tenths.contains(&n) || !self.tenths.contains(&-n) {
+        if self.degrees.contains(&n) || !self.degrees.contains(&-n) {
             return scene;
         }
         log::info!("weather: corrected model sign from forecast");
-        temperature(-n)
+        Scene::Temperature(-n)
     }
+}
+
+pub(super) fn whole_degrees(n: f64) -> Option<i8> {
+    let n = n.round();
+    (-99.0..=99.0).contains(&n).then_some(n as i8)
 }
 
 fn temperature(n: i16) -> Scene {
@@ -97,9 +113,10 @@ fn temperature(n: i16) -> Scene {
     }
 }
 
-fn scene(cue: &Value) -> Option<Scene> {
+fn scene(cue: &Value, indoor: bool) -> Option<Scene> {
     let value = &cue["value"];
     Some(match cue["show"].as_str()? {
+        "temperature" if !indoor => Scene::Temperature(whole_degrees(value.as_f64()?)?),
         "temperature" => {
             let n = (value.as_f64()? * 10.0).round();
             if !(-999.0..=999.0).contains(&n) {
@@ -149,7 +166,8 @@ impl Script {
         let mut cues = vec![];
         let mut cursor = 0;
         for cue in data {
-            let (Some(scene), Some(phrase)) = (scene(cue), cue["phrase"].as_str()) else {
+            let (Some(scene), Some(phrase)) = (scene(cue, home.is_some()), cue["phrase"].as_str())
+            else {
                 continue;
             };
             if phrase.len() > 256 {
@@ -280,24 +298,73 @@ mod tests {
     #[test]
     fn forecast_signs_cover_current_hourly_rounded_and_conflicting_locations() {
         let mut f = Forecast::default();
-        f.include(&json!({
+        let mut data = json!({
             "current":{"temperature_2m":-50.8,"apparent_temperature":-55.4,"cloud_cover":51},
             "current_units":{"temperature_2m":"°C","apparent_temperature":"°C","cloud_cover":"%"},
             "daily":{"temperature_2m_max":[null,-21,-32]},
             "daily_units":{"temperature_2m_max":"°C"},
             "hourly":{"temperature_2m":[-0.5,-1,2],"apparent_temperature":[51]},
             "hourly_units":{"temperature_2m":"°C","apparent_temperature":"°F"}
-        }).to_string());
+        })
+        .to_string();
+        f.prepare(&mut data);
+        let rounded: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(rounded["current"]["temperature_2m"], -51);
+        assert_eq!(rounded["current"]["apparent_temperature"], -55);
+        assert_eq!(rounded["hourly"]["temperature_2m"], json!([-1, -1, 2]));
         assert_eq!(f.signed(Temperature(51)), Temperature(-51));
-        assert_eq!(f.signed(Tenths(554)), Tenths(-554));
-        assert_eq!(f.signed(Tenths(5)), Tenths(-5));
+        assert_eq!(f.signed(Temperature(55)), Temperature(-55));
+        assert_eq!(f.signed(Temperature(1)), Temperature(-1));
         assert_eq!(f.signed(Temperature(32)), Temperature(-32));
         assert_eq!(f.signed(Temperature(-2)), Temperature(2));
         assert_eq!(f.signed(Humidity(51)), Humidity(51));
-        f.include("unknown response format");
-        f.include(r#"{"current":{"temperature_2m":51},"current_units":{"temperature_2m":"°C"}}"#);
+        f.prepare(&mut "unknown response format".into());
+        f.prepare(
+            &mut r#"{"current":{"temperature_2m":51},"current_units":{"temperature_2m":"°C"}}"#
+                .into(),
+        );
         assert_eq!(f.signed(Temperature(51)), Temperature(51));
         assert_eq!(f.signed(Temperature(-51)), Temperature(-51));
+    }
+
+    #[test]
+    fn outdoor_speech_and_pictures_round_once_and_preserve_unrelated_values() {
+        let mut report = json!({
+            "current":{"temperature_2m":2.3,"apparent_temperature":-0.4,"wind_speed_10m":2.3,"relative_humidity_2m":76},
+            "current_units":{"temperature_2m":"°C","apparent_temperature":"°C","wind_speed_10m":"m/s","relative_humidity_2m":"%"},
+            "hourly":{"temperature_2m":[-2.5,-0.5,-0.49,0.49,0.5,2.5,null]},
+            "hourly_units":{"temperature_2m":"°C"},
+            "daily":{"temperature_2m_min":[-2.7],"apparent_temperature_max":[10.3],"sunrise":["06:25"]},
+            "daily_units":{"temperature_2m_min":"°C","apparent_temperature_max":"°C","sunrise":"iso8601"}
+        }).to_string();
+        Forecast::default().prepare(&mut report);
+        let data: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(
+            data["current"],
+            json!({"temperature_2m":2,"apparent_temperature":0,"wind_speed_10m":2.3,"relative_humidity_2m":76})
+        );
+        assert_eq!(
+            data["hourly"]["temperature_2m"],
+            json!([-3, -1, 0, 0, 1, 3, null])
+        );
+        assert_eq!(
+            data["daily"],
+            json!({"temperature_2m_min":[-3],"apparent_temperature_max":[10],"sunrise":["06:25"]})
+        );
+        for (n, expected) in [
+            (-52.5, -53),
+            (-0.49, 0),
+            (-0.5, -1),
+            (0.5, 1),
+            (2.3, 2),
+            (2.49, 2),
+            (10.5, 11),
+        ] {
+            assert_eq!(
+                scene(&json!({"show":"temperature","value":n}), false),
+                Some(Temperature(expected))
+            );
+        }
     }
 
     #[test]
@@ -346,13 +413,13 @@ mod tests {
     fn all_displayable_tenths_and_humidity_values_roundtrip() {
         for n in -999..=999 {
             let value = f64::from(n) / 10.0;
-            let picture = scene(&json!({"show":"temperature","value":value})).unwrap();
+            let picture = scene(&json!({"show":"temperature","value":value}), true).unwrap();
             assert_eq!(picture.tenths(), Some(n));
             assert_eq!(matches!(picture, Temperature(_)), n % 10 == 0);
         }
         for n in 0..=100 {
             assert_eq!(
-                scene(&json!({"show":"humidity","value":n})),
+                scene(&json!({"show":"humidity","value":n}), false),
                 Some(Humidity(n))
             );
         }
