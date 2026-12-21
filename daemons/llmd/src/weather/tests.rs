@@ -212,7 +212,10 @@ fn reads_forecasts_and_avoids_unrelated_numbers() {
     let scenes = |s: &str| {
         let mut words = text::Words::default();
         words.append(s, 0);
-        words.scenes(None).map(|(_, s)| s).collect::<Vec<_>>()
+        words
+            .scenes(None, false)
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
     };
     assert_eq!(
         scenes("В 12:30 +18°C, ощущается как −2°. Ноль градусов."),
@@ -224,7 +227,7 @@ fn reads_forecasts_and_avoids_unrelated_numbers() {
     );
     assert_eq!(
         scenes("Юго-западный ветер 8 м/с, влажность 60%, 755 мм."),
-        [Wind]
+        [Wind, Humidity(60)]
     );
     assert_eq!(
         scenes("От пяти градусов ночью до двадцати трёх днём. Ветер до десяти метров в секунду."),
@@ -246,13 +249,13 @@ fn reads_forecasts_and_avoids_unrelated_numbers() {
 fn split_numbers_never_flash_a_partial_value() {
     let mut words = text::Words::default();
     words.append("Плюс двадцать", 100);
-    assert!(words.scenes(None).next().is_none());
+    assert!(words.scenes(None, false).next().is_none());
     words.append(" тр", 300);
-    assert!(words.scenes(None).next().is_none());
+    assert!(words.scenes(None, false).next().is_none());
     words.append("и, вечером +1", 500);
     words.append("2.", 700);
     assert_eq!(
-        words.scenes(None).collect::<Vec<_>>(),
+        words.scenes(None, false).collect::<Vec<_>>(),
         [(100, Temperature(23)), (500, Temperature(12))]
     );
     let mut w = Weather::default();

@@ -21,6 +21,13 @@ fn humidity_word(word: &str) -> bool {
     matches!(word, "влажность" | "влажности" | "влажностью" | "humidity")
 }
 
+fn percent_unit(word: &str) -> bool {
+    matches!(
+        word,
+        "%" | "процент" | "процента" | "процентов" | "проценты" | "percent"
+    )
+}
+
 pub(super) fn weather_request(text: &str) -> bool {
     let lower = text.to_lowercase().replace('ё', "е");
     let mut words = lower.split(|c: char| !c.is_alphabetic());
@@ -148,7 +155,11 @@ impl Words {
         }
     }
 
-    pub fn scenes<'a>(&'a self, plan: Option<&'a Plan>) -> impl Iterator<Item = (u64, Scene)> + 'a {
+    pub fn scenes<'a>(
+        &'a self,
+        plan: Option<&'a Plan>,
+        humidity_query: bool,
+    ) -> impl Iterator<Item = (u64, Scene)> + 'a {
         let (forecast, home): (&[Scene], _) = match plan {
             Some(Plan::Home(values)) => (&[], Some(values)),
             Some(Plan::Forecast(values)) => (values, None),
@@ -158,7 +169,7 @@ impl Words {
             .iter()
             .enumerate()
             .filter_map(move |(i, (at, _))| {
-                let measurement = self.measurement(i, forecast, home);
+                let measurement = self.measurement(i, forecast, home, humidity_query);
                 if measurement.is_some() || home.is_some() {
                     return measurement;
                 }
@@ -363,8 +374,29 @@ impl Words {
         for (_, word) in self.tokens[..i].iter().rev().take(7) {
             match word.as_str() {
                 "." | "а" | "и" | "но" => break,
-                w if humidity_word(w) => label = Label::Humidity,
-                "температура" | "temperature" => label = Label::Temperature,
+                w if percent_unit(w) || degree(w) => break,
+                w if humidity_word(w) && label == Label::Unspecified => label = Label::Humidity,
+                "температура" | "temperature" if label == Label::Unspecified => {
+                    label = Label::Temperature
+                }
+                "шанс"
+                | "вероятность"
+                | "вероятностью"
+                | "осадков"
+                | "дождя"
+                | "облачность"
+                | "облачности"
+                | "облаками"
+                | "давление"
+                | "ветер"
+                | "chance"
+                | "probability"
+                | "cloud"
+                | "rain"
+                    if label == Label::Unspecified =>
+                {
+                    return Label::Other
+                }
                 "заряд"
                 | "заряда"
                 | "батарея"
@@ -373,7 +405,6 @@ impl Words {
                 | "аккумулятора"
                 | "яркость"
                 | "мощность"
-                | "вероятность"
                 | "задано"
                 | "цель"
                 | "целевая"
@@ -406,13 +437,11 @@ impl Words {
         let unfinished = next.is_empty() || self.decimal_point;
         let tens = is_tens(first) && span.end == start + 1;
         let bare = matches!(next, "" | ".");
-        let percent = matches!(
-            next,
-            "%" | "процент" | "процента" | "процентов" | "проценты" | "percent"
-        ) || (label == Label::Humidity
-            && self.in_word
-            && span.end + 1 == self.tokens.len()
-            && ("процентов".starts_with(next) || "percent".starts_with(next)));
+        let percent = percent_unit(next)
+            || (label == Label::Humidity
+                && self.in_word
+                && span.end + 1 == self.tokens.len()
+                && ("процентов".starts_with(next) || "percent".starts_with(next)));
 
         if label == Label::Other {
             return None;
@@ -423,7 +452,7 @@ impl Words {
             }
             let value = ((tenths + 5) / 10) as u8;
             // "сорок" can still grow into "сорок пять".
-            if unfinished
+            if (unfinished || next == "п")
                 && readings.humidity.iter().any(|&v| {
                     v != value
                         && ((tens && v / 10 == value / 10)
@@ -472,11 +501,55 @@ impl Words {
         Some((self.tokens[last_digit].0, scene))
     }
 
+    // Return the token that identifies a forecast percentage as humidity.
+    // Other percentages (rain probability, cloud cover) can be identical.
+    fn humidity_cue(
+        &self,
+        span: Range<usize>,
+        last_digit: usize,
+        label: Label,
+        value: u8,
+        plan: &[Scene],
+        humidity_query: bool,
+    ) -> Option<usize> {
+        let next = self.word(span.end);
+        let humidity = Scene::Humidity(value);
+        if label == Label::Humidity {
+            let complete = percent_unit(next)
+                || (next == "." && !self.decimal_point)
+                || (next.starts_with("пр") && "процентов".starts_with(next));
+            // "восемьдесят п..." could still be either "восемьдесят
+            // процентов" or "восемьдесят пять". Wait if both are possible.
+            let unambiguous = plan.contains(&humidity)
+                && !plan
+                    .iter()
+                    .any(|s| matches!(s, Scene::Humidity(_) if *s != humidity));
+            return (complete || (unambiguous && matches!(next, "" | "п"))).then_some(last_digit);
+        }
+        if label != Label::Unspecified {
+            return None;
+        }
+        // "80 процентов влажности" or a short humidity-only answer.
+        if humidity_word(self.word(span.end + 1)) {
+            return Some(span.end + 1);
+        }
+        let short = (humidity_query || plan == [humidity])
+            && self.tokens[..span.start].iter().all(|(_, w)| {
+                matches!(
+                    w.as_str(),
+                    "сейчас" | "около" | "примерно" | "там" | "на" | "улице"
+                )
+            })
+            && matches!(self.word(span.end + 1), "" | ".");
+        short.then_some(span.end)
+    }
+
     fn measurement(
         &self,
         i: usize,
         plan: &[Scene],
         home: Option<&Readings>,
+        humidity_query: bool,
     ) -> Option<(u64, Scene)> {
         let at = self.tokens[i].0;
         let sign = |w: &str| match w {
@@ -497,7 +570,7 @@ impl Words {
         let token = self.word(start);
         let (first, decimal) = token.split_once('.').unwrap_or((token, ""));
         let whole = match first {
-            "сто" | "ста" | "100" if home.is_some() => Some(100),
+            "сто" | "ста" | "100" => Some(100),
             _ => number(first),
         };
         let Some(mut n) = whole else {
@@ -516,6 +589,7 @@ impl Words {
             return Some((at, unique_temperature(plan, |v| v.signum() == sign)?));
         };
         let mut end = start + 1;
+        let label = self.reading_label(i);
         let context = self.temperature_context(i);
         let multiplier = signed.unwrap_or(1);
         if is_tens(first) {
@@ -523,6 +597,7 @@ impl Words {
                 n += unit;
                 end += 1;
             } else if home.is_none()
+                && !matches!(label, Label::Humidity | Label::Other)
                 && (self.word(end).is_empty() || (self.in_word && end + 1 == self.tokens.len()))
             {
                 // "двадцати" can be the start of "двадцати четырёх".
@@ -553,6 +628,19 @@ impl Words {
         };
         if let Some(readings) = home {
             return self.home_scene(i..end, last_digit, signed.is_some(), scene, readings);
+        }
+        if percent_unit(next) || (label == Label::Humidity && !degree(next)) {
+            if signed.is_some() || (n == 100 && fraction > 0) {
+                return None;
+            }
+            let value = n as u8 + u8::from(fraction >= 5);
+            let cue = self.humidity_cue(i..end, last_digit, label, value, plan, humidity_query)?;
+            return Some((self.tokens[cue].0, Scene::Humidity(value)));
+        }
+        // An unfinished cloud cover or precipitation probability can
+        // share the first digits of a later temperature in the plan.
+        if n == 100 || (label == Label::Other && signed.is_none() && next.is_empty()) {
+            return None;
         }
         let planned = plan.contains(&scene);
         if signed.is_none() && !degree(next) {

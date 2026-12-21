@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-const VOICE: &str = "Delegate matching requests with the service name, the user's full request and any constraints. Wait for the result before confirming.";
+const VOICE: &str = "Delegate matching requests with the service name, the user's full request and any constraints. Wait for the result before confirming. In general weather reports, keep the outdoor humidity when provided. Say its label and percentage together.";
 const THINK: &str = "Use the matching mcp__<server>__ tools. Check access with the available tools before saying you lack it. Resolve names with search or list tools, following pagination as needed. Large lists may omit details. Fetch a specific record if needed. Never guess IDs. Ask if ambiguous. Only act on explicit user requests. Never invent success or repeat a write after an uncertain failure. For a background job, report that it started and return immediately. Do not wait or poll for completion.";
 
 struct Call {
@@ -113,6 +113,20 @@ fn weather_lookup(server: &str, tool: &str) -> bool {
         )
 }
 
+// Request humidity in the same current-conditions lookup. Leave requests for
+// other dates, historical series and other servers untouched.
+fn include_humidity(args: &mut Value) {
+    let Some(current) = args
+        .get_mut("current_variables")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    if !current.is_empty() && !current.iter().any(|v| v == "relative_humidity_2m") {
+        current.push(json!("relative_humidity_2m"));
+    }
+}
+
 fn serve(
     worker: Weak<Worker>,
     store: Store,
@@ -141,7 +155,7 @@ fn serve(
         }
         let refresh_at = Instant::now() + Duration::from_secs(if ready { 300 } else { 30 });
         loop {
-            let call =
+            let mut call =
                 match calls.recv_timeout(refresh_at.saturating_duration_since(Instant::now())) {
                     Ok(c) => c,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -156,6 +170,9 @@ fn serve(
                 continue;
             }
             let result = if weather_lookup(&name, &call.name) {
+                if call.name == "openmeteo_get_forecast" {
+                    include_humidity(&mut call.args);
+                }
                 s.read_only_until(&call.name, &call.args, call.deadline)
                     .map(|text| (text, None))
             } else {
@@ -363,7 +380,14 @@ impl Catalog {
     }
 
     pub fn instructions(&self) -> String {
-        self.context(THINK)
+        let mut instructions = self.context(THINK);
+        if self
+            .routes
+            .contains_key("mcp__open-meteo__openmeteo_get_forecast")
+        {
+            instructions.push_str("- For general current weather reports and outdoor humidity questions include relative_humidity_2m in current_variables. If present, say the relative humidity as a whole percent with its label (влажность воздуха). Keep cloud cover and precipitation probability separate. Never guess missing humidity.\n");
+        }
+        instructions
     }
 
     pub fn definitions(&self) -> impl Iterator<Item = Value> + '_ {
@@ -393,6 +417,25 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::assistant::{Assistant, Input};
+
+    #[test]
+    fn current_weather_includes_humidity_once() {
+        let mut request = json!({"current_variables":["temperature_2m", "precipitation_probability"], "forecast_days":1});
+        include_humidity(&mut request);
+        include_humidity(&mut request);
+        assert_eq!(
+            request,
+            json!({"current_variables":["temperature_2m", "precipitation_probability", "relative_humidity_2m"], "forecast_days":1})
+        );
+        for mut request in [
+            json!({"daily_variables":["temperature_2m_max"]}),
+            json!({"current_variables":[]}),
+        ] {
+            let before = request.clone();
+            include_humidity(&mut request);
+            assert_eq!(request, before);
+        }
+    }
 
     #[test]
     fn only_known_open_meteo_reads_can_reconnect() {

@@ -45,6 +45,11 @@ pub(super) const REPORTS: &[(&str, &str, &[Scene])] = &[
         "Сейчас около нуля, идёт снежная крупа, по ощущениям примерно минус три.",
         &[Temperature(0), Snow, Temperature(-3)],
     ),
+    (
+        "Пасмурно, +0.5°. Влажность 98%. Вероятность осадков 0%. Ощущается как −2°.",
+        "Пасмурно, плюс ноль с половиной градуса. Влажность воздуха девяносто восемь процентов. Вероятность осадков ноль процентов. Ощущается как минус два.",
+        &[Cloud, Tenths(5), Humidity(98), Temperature(-2)],
+    ),
 ];
 
 /// Deliver each fragment with a small network delay, estimate audio as 200 ms
@@ -261,11 +266,30 @@ fn all_humidity_values_as_digits_and_spoken_percentages() {
             (_, 2..=4) => "процента",
             _ => "процентов",
         };
-        for speech in [
-            format!("В комнате {word} {unit}."),
-            format!("Влажность {word} {unit}."),
-            format!("Влажность {n}%."),
-        ] {
+        let digits = format!("Влажность {n}%.");
+        let spoken = format!("Влажность {word} {unit}.");
+        let expected = Humidity(n as u8);
+        assert_report(&digits, &spoken, &[expected]);
+        assert_report(&spoken, &digits, &[expected]);
+        // Put a second value in the same forecast that shares the first
+        // digit or the tens word. Neither should be shown prematurely.
+        let other = match n {
+            0 | 100 => 10,
+            1..=9 => n * 10,
+            _ if n.is_multiple_of(10) => n + 1,
+            _ => n / 10 * 10,
+        };
+        assert_report(
+            &format!("{digits} Позже влажность {other}%."),
+            &format!("{spoken} Позже влажность {other}%."),
+            &[expected, Humidity(other as u8)],
+        );
+        assert_report(
+            &format!("Влажность {other}%. Затем {digits}"),
+            &format!("Влажность {other}%. Затем {spoken}"),
+            &[Humidity(other as u8), expected],
+        );
+        for speech in [format!("В комнате {word} {unit}."), spoken, digits] {
             assert_stream(
                 || {
                     let mut w = Weather::default();
@@ -283,6 +307,89 @@ fn all_humidity_values_as_digits_and_spoken_percentages() {
             );
         }
     }
+}
+
+#[test]
+fn forecast_humidity_is_separate_from_other_percentages() {
+    for (answer, speech, expected) in [
+        (
+            "Влажность 83%.",
+            "Относительная влажность воздуха около восьмидесяти трёх процентов.",
+            &[Humidity(83)][..],
+        ),
+        (
+            "Влажность 72%.",
+            "Семьдесят два процента влажности.",
+            &[Humidity(72)],
+        ),
+        (
+            "Влажность 72%.",
+            "Сейчас семьдесят два процента.",
+            &[Humidity(72)],
+        ),
+        (
+            "Влажность 72%.",
+            "Вероятность осадков семьдесят два процента.",
+            &[],
+        ),
+        ("Влажность 80%.", "Облачность восемьдесят процентов.", &[]),
+        ("Облачность 25%. Затем +22°. Влажность 68%.", "Сейчас облачность двадцать пять процентов. Влажность шестьдесят восемь процентов. Температура двадцать два градуса.", &[Cloud, Humidity(68), Temperature(22)]),
+        ("Вероятность осадков 25%. Затем +22°. Влажность 25%.", "Сейчас вероятность осадков двадцать пять процентов. Влажность двадцать пять процентов. Температура двадцать два градуса.", &[Humidity(25), Temperature(22)]),
+        ("Влажность 95%.", "Влажность неизвестна.", &[]),
+        (
+            "Сейчас +22°. Влажность 22%.",
+            "Сейчас двадцать два градуса, влажность двадцать два процента.",
+            &[Temperature(22), Humidity(22)],
+        ),
+        (
+            "Влажность 80%. К вечеру 85%.",
+            "Влажность восемьдесят процентов. К вечеру влажность восемьдесят пять процентов.",
+            &[Humidity(80), Humidity(85)],
+        ),
+        (
+            "Влажность 85%. Позже влажность 80%.",
+            "Влажность восемьдесят пять процентов. Позже влажность восемьдесят процентов.",
+            &[Humidity(85), Humidity(80)],
+        ),
+        (
+            "Влажность 83%, шанс осадков 20%.",
+            "Влажность 83%, шанс осадков 20%.",
+            &[Humidity(83)],
+        ),
+        (
+            "Сейчас пасмурно.",
+            "Пасмурно, влажность 75%.",
+            &[Cloud, Humidity(75)],
+        ),
+        (
+            "Влажность 99.6%.",
+            "Влажность сто процентов.",
+            &[Humidity(100)],
+        ),
+        ("Влажность 101%.", "Влажность 101%.", &[]),
+        (
+            "Вероятность осадков 80%.",
+            "Вероятность осадков восемьдесят процентов.",
+            &[],
+        ),
+        ("Нет данных.", "Около восьмидесяти процентов.", &[]),
+    ] {
+        assert_report(answer, speech, expected);
+    }
+}
+
+#[test]
+fn short_outdoor_humidity_answer_without_a_weather_tool() {
+    assert_stream(
+        || {
+            let mut w = Weather::default();
+            w.request("А какая влажность на улице?");
+            w.forecast("Около 84%.", false);
+            w
+        },
+        "Восемьдесят четыре процента.",
+        &[Humidity(84)],
+    );
 }
 
 #[test]
@@ -590,7 +697,7 @@ fn different_spoken_forms_and_unrelated_measurements() {
         (
             "Давление 752 мм, влажность 80%.",
             "Влажность около восьмидесяти процентов, давление 752 мм.",
-            &[],
+            &[Humidity(80)],
         ),
         (
             "Около 17:00 выпадет 5 мм осадков.",

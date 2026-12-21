@@ -92,7 +92,7 @@ impl Weather {
         }
         let measurements = Plan::Home(readings);
         let mut selected = Readings::default();
-        for (_, scene) in text::Words::answer(answer).scenes(Some(&measurements)) {
+        for (_, scene) in text::Words::answer(answer).scenes(Some(&measurements), false) {
             match scene {
                 Scene::Humidity(percent) => selected.humidity.push(percent),
                 _ => selected.temperatures.extend(scene.tenths()),
@@ -108,11 +108,12 @@ impl Weather {
     pub fn forecast(&mut self, answer: &str, from_tool: bool) {
         // A follow-up like "and tomorrow?" can omit the word weather.
         let scenes: Vec<_> = text::Words::answer(answer)
-            .scenes(None)
+            .scenes(None, self.humidity_requested)
             .map(|(_, scene)| scene)
             .collect();
         if from_tool
             || self.requested
+            || (self.humidity_requested && scenes.iter().any(|s| matches!(s, Scene::Humidity(_))))
             || (scenes.iter().any(|s| s.degrees().is_some())
                 && (scenes.iter().any(|s| s.degrees().is_none()) || text::weather_request(answer)))
         {
@@ -174,7 +175,7 @@ impl Weather {
         let mut earliest = 0;
         turn.pending = turn
             .words
-            .scenes(turn.plan.as_ref())
+            .scenes(turn.plan.as_ref(), false)
             // A fragment such as "ясно, п" starts two cues. Give them
             // distinct positions so the committed icon cannot eat the next
             // word, and leave time for the transition to finish.
