@@ -109,6 +109,16 @@ pub(super) struct Words {
 }
 
 impl Words {
+    pub(super) fn lexical(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.tokens
+            .iter()
+            .filter_map(|(at, w)| (!matches!(w.as_str(), "." | ":")).then_some((*at, w.as_str())))
+    }
+
+    pub(super) fn unfinished(&self) -> bool {
+        self.in_word
+    }
+
     pub fn answer(answer: &str) -> Self {
         let mut words = Self::default();
         words.append(answer, 0);
@@ -162,6 +172,9 @@ impl Words {
     ) -> impl Iterator<Item = (u64, Scene)> + 'a {
         let (forecast, home): (&[Scene], _) = match plan {
             Some(Plan::Home(values)) => (&[], Some(values)),
+            // For a paraphrase, require the spoken value. Never predict a
+            // model cue from a sign or a prefix of a number.
+            Some(Plan::Directed(script)) => (&[], script.home.as_ref()),
             Some(Plan::Forecast(values)) => (values, None),
             None => (&[], None),
         };
@@ -351,7 +364,10 @@ impl Words {
                 i += 1;
                 i += usize::from(self.word(i) == "и");
             }
-            "и" if home => i += 1,
+            "и" if home || matches!(self.word(i + 2), "десятых" | "десятая" | "десятую") =>
+            {
+                i += 1;
+            }
             "запятая" | "точка" => i += 1,
             _ => return None,
         }
@@ -643,6 +659,24 @@ impl Words {
             return None;
         }
         let planned = plan.contains(&scene);
+        // A trailing sign ("... градус мороза") can arrive long after
+        // the number. Do not commit the opposite of the complete answer.
+        if signed.is_none()
+            && !frost
+            && !planned
+            && plan
+                .iter()
+                .any(|s| s.tenths() == scene.tenths().map(|n| -n))
+        {
+            return None;
+        }
+        let at = if frost {
+            self.tokens[if next == "мороза" { end } else { end + 1 }].0
+        } else if fraction != 0 {
+            self.tokens[last_digit].0
+        } else {
+            at
+        };
         if signed.is_none() && !degree(next) {
             let boundary = matches!(next, "." | "утром" | "днем" | "вечером" | "ночью");
             let around_zero =

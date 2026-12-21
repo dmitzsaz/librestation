@@ -2,6 +2,7 @@
 //! and PCM travel independently. Align each answer at its first voiced packet,
 //! then switch pictures when that packet reaches the player, even under buffering.
 
+pub(crate) mod directed;
 #[cfg(test)]
 mod scenarios;
 mod screen;
@@ -10,6 +11,7 @@ mod tests;
 mod text;
 
 use crate::hass::Readings;
+use directed::Script;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,6 +49,7 @@ impl Scene {
 enum Plan {
     Forecast(Vec<Scene>),
     Home(Readings),
+    Directed(Script),
 }
 
 #[derive(Default)]
@@ -103,6 +106,11 @@ impl Weather {
         self.requested |= count != 0;
         // An empty plan also blocks generic "сколько градусов" matching.
         self.next_plan = Some(Plan::Home(selected));
+    }
+
+    pub fn directed(&mut self, script: Script) {
+        self.requested = true;
+        self.next_plan = Some(Plan::Directed(script));
     }
 
     pub fn forecast(&mut self, answer: &str, from_tool: bool) {
@@ -173,9 +181,13 @@ impl Weather {
         // Re-evaluate unfinished words ("двадцать" → "двадцать три",
         // "дождя" → "дождя не будет"). Already queued cues stay committed.
         let mut earliest = 0;
-        turn.pending = turn
-            .words
-            .scenes(turn.plan.as_ref(), false)
+        let parsed = turn.words.scenes(turn.plan.as_ref(), false);
+        let timeline = match &turn.plan {
+            Some(Plan::Directed(script)) => script.timeline(&turn.words, parsed),
+            _ => parsed.collect(),
+        };
+        turn.pending = timeline
+            .into_iter()
             // A fragment such as "ясно, п" starts two cues. Give them
             // distinct positions so the committed icon cannot eat the next
             // word, and leave time for the transition to finish.

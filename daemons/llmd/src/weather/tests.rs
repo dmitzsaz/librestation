@@ -354,7 +354,8 @@ fn replay_on_maind() {
     // Advance the virtual audio clock between changes, then allow maind to
     // compose the first frame of each new scene before checking its pixels.
     use super::scenarios::{
-        rooms, stream, AIR_PLAN, AIR_SPOKEN, REPORTS, ROOMS_PLAN, ROOMS_SPOKEN,
+        model_comparison, model_frost, model_report, rooms, stream, AIR_PLAN, AIR_SPOKEN,
+        COMPARISON, COMPARISON_SCENES, DIRECTED_REPORT, FROST, REPORTS, ROOMS_PLAN, ROOMS_SPOKEN,
     };
     let forecasts = REPORTS.iter().map(|&(plan, spoken, expected)| {
         let mut w = Weather::default();
@@ -371,7 +372,18 @@ fn replay_on_maind() {
         AIR_SPOKEN,
         &[Tenths(224), Humidity(45), Humidity(53)][..],
     );
-    for (w, spoken, expected) in forecasts.chain([indoor, combined]) {
+    let directed = (
+        model_report(),
+        DIRECTED_REPORT,
+        &[Cloud, Tenths(104), Wind, Humidity(92)][..],
+    );
+    let frost = (
+        model_frost(),
+        FROST,
+        &[Sun, Temperature(-51), Humidity(63), Wind][..],
+    );
+    let comparison = (model_comparison(), COMPARISON, COMPARISON_SCENES);
+    for (w, spoken, expected) in forecasts.chain([indoor, combined, directed, frost, comparison]) {
         let mut seen = Vec::new();
         let mut previous = None;
         let mut snow_animated = false;

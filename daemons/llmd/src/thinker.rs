@@ -8,6 +8,7 @@ use crate::auth::TokenSource;
 use crate::hass;
 use crate::search::Search;
 use crate::session::END_SESSION;
+use crate::weather::directed;
 use crate::xsearch::XSearch;
 use serde_json::{json, Value};
 use std::io::BufRead;
@@ -42,11 +43,36 @@ pub struct Turn {
 
 pub enum Answer {
     Speak(String),
+    Directed(String, directed::Script),
     /// A successful forecast lookup also identifies location-only follow-ups.
     Forecast(String),
     /// Live room measurements from this delegation only.
     Home(String, hass::Readings),
     EndSession,
+}
+
+fn spoken_answer(
+    text: &str,
+    cues: &Value,
+    forecast: Option<&directed::Forecast>,
+    home: Option<hass::Home>,
+) -> Result<Answer, String> {
+    let spoken: String = text.trim().chars().take(SPOKEN_MAX).collect();
+    if spoken.is_empty() {
+        return Err("the model returned no text".into());
+    }
+    let readings = home
+        .filter(|_| forecast.is_none())
+        .map(hass::Home::readings);
+    if let Some(script) = directed::Script::parse(&spoken, cues, forecast, readings.as_ref()) {
+        Ok(Answer::Directed(spoken, script))
+    } else if forecast.is_some() {
+        Ok(Answer::Forecast(spoken))
+    } else if let Some(readings) = readings {
+        Ok(Answer::Home(spoken, readings))
+    } else {
+        Ok(Answer::Speak(spoken))
+    }
 }
 
 /// Most searches per `parallel_search` call.
@@ -419,7 +445,7 @@ impl Thinker {
         }
         prompt += &format!("<request>{request}</request>");
         let hass_enabled = hass::configured();
-        let mut home = None;
+        let mut home: Option<hass::Home> = None;
         let mut instructions = format!(
             "You are the thinking part of a voice assistant in a smart speaker. The voice model hands you the user's request \
              (as it understood it) and the recent conversation; what you write is spoken to the user as the assistant's own words.\n\
@@ -454,7 +480,8 @@ impl Thinker {
         let mut input = vec![
             json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": prompt }] }),
         ];
-        let mut forecast = false;
+        let mut forecast = None;
+        let mut searched = false;
         let queue = QueueRequest::parse(request);
         for round in 0.. {
             if cancelled.load(Ordering::Acquire) {
@@ -476,7 +503,16 @@ impl Thinker {
                 }
                 tools.extend(mcp.definitions());
             }
-            let items = self.respond(&instructions, &input, &tools)?;
+            // Offer a local final answer only after a data lookup. Leave the
+            // other tools available for comparisons and multi-room requests.
+            let display =
+                forecast.is_some() || home.as_ref().map_or(searched, hass::Home::has_readings);
+            let mut brief = std::borrow::Cow::Borrowed(instructions.as_str());
+            if display {
+                tools.push(directed::tool());
+                brief.to_mut().push_str(directed::INSTRUCTIONS);
+            }
+            let items = self.respond(&brief, &input, &tools)?;
             // A generic delegation may convey the user's intent in free text.
             // Terminate locally without a second round trip or spoken confirmation.
             if items
@@ -505,16 +541,34 @@ impl Thinker {
                             it["call_id"].clone(),
                         );
                         let mut args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                        if display && name == directed::NAME {
+                            return spoken_answer(
+                                args["speech"].as_str().unwrap_or_default(),
+                                &args["cues"],
+                                forecast.as_ref(),
+                                home,
+                            );
+                        }
                         let out = match name {
                             n if n.starts_with("mcp__") && round < MAX_TOOL_ROUNDS => {
                                 let result = mcp.call(n, &args);
-                                forecast |=
-                                    result.is_ok() && n.ends_with("__openmeteo_get_forecast");
+                                if let Ok(data) = &result {
+                                    if n.ends_with("__openmeteo_get_forecast") {
+                                        forecast
+                                            .get_or_insert_with(directed::Forecast::default)
+                                            .include(data);
+                                    }
+                                }
                                 result
                             }
                             "hass_list" | "hass_control" if hass_enabled => home
                                 .get_or_insert_with(hass::Home::default)
                                 .call(name, &args),
+                            "parallel_search" => {
+                                let result = self.tool(name, &args);
+                                searched |= result.is_ok();
+                                result
+                            }
                             _ => queue
                                 .prepare(name, &mut args)
                                 .and_then(|_| self.tool(name, &args)),
@@ -529,16 +583,7 @@ impl Thinker {
                 }
             }
             if !called {
-                let spoken: String = text.trim().chars().take(SPOKEN_MAX).collect();
-                return if spoken.is_empty() {
-                    Err("the model returned no text".into())
-                } else if forecast {
-                    Ok(Answer::Forecast(spoken))
-                } else if let Some(home) = home {
-                    Ok(Answer::Home(spoken, home.readings()))
-                } else {
-                    Ok(Answer::Speak(spoken))
-                };
+                return spoken_answer(&text, &Value::Null, forecast.as_ref(), home);
             }
         }
         unreachable!()
@@ -764,6 +809,39 @@ impl Thinker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weather_tool_metadata_stays_out_of_the_live_voice_channel() {
+        let definition = directed::tool();
+        assert_eq!(definition["name"], "weather_reply");
+        let speech = "На улице пятьдесят один градус мороза.";
+        let args = json!({"speech":speech,"cues":[
+            {"phrase":"пятьдесят один","show":"temperature","value":-51}
+        ]});
+        let forecast = directed::Forecast::default();
+        let Answer::Directed(text, _) = spoken_answer(
+            args["speech"].as_str().unwrap(),
+            &args["cues"],
+            Some(&forecast),
+            None,
+        )
+        .unwrap() else {
+            panic!("expected display cues")
+        };
+        let messages =
+            crate::gptlive::append_messages(&text, crate::session::Channel::Speak, Some("d"));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"][0]["text"], speech);
+        assert_eq!(messages[0]["delegation_item_id"], "d");
+        assert!(!messages[0].to_string().contains("temperature"));
+        for invalid in [Value::Null, json!("invalid"), json!([{"show":"unknown"}])] {
+            assert!(
+                matches!(spoken_answer(speech, &invalid, Some(&forecast), None),
+                Ok(Answer::Forecast(s)) if s == speech)
+            );
+        }
+        assert!(spoken_answer(" ", &args["cues"], Some(&forecast), None).is_err());
+    }
 
     #[test]
     fn named_song_next_preserves_cast_and_limits_artist_expansion() {

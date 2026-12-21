@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-const VOICE: &str = "Delegate matching requests with the service name, the user's full request and any constraints. Wait for the result before confirming. In general weather reports, keep the outdoor humidity when provided. Say its label and percentage together.";
+const VOICE: &str = "Delegate matching requests with the service name, the user's full request and any constraints. Wait for the result before confirming. Read weather reports verbatim in the supplied order to keep the screen synchronized. Keep outdoor humidity when provided. Say its label and percentage together.";
 const THINK: &str = "Use the matching mcp__<server>__ tools. Check access with the available tools before saying you lack it. Resolve names with search or list tools, following pagination as needed. Large lists may omit details. Fetch a specific record if needed. Never guess IDs. Ask if ambiguous. Only act on explicit user requests. Never invent success or repeat a write after an uncertain failure. For a background job, report that it started and return immediately. Do not wait or poll for completion.";
 
 struct Call {

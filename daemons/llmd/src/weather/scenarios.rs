@@ -50,6 +50,16 @@ pub(super) const REPORTS: &[(&str, &str, &[Scene])] = &[
         "Пасмурно, плюс ноль с половиной градуса. Влажность воздуха девяносто восемь процентов. Вероятность осадков ноль процентов. Ощущается как минус два.",
         &[Cloud, Tenths(5), Humidity(98), Temperature(-2)],
     ),
+    (
+        "Сейчас в городе десять и четыре десятых градуса тепла.",
+        "Сейчас в городе десять и четыре десятых градуса тепла.",
+        &[Tenths(104)],
+    ),
+    (
+        FROST,
+        FROST,
+        &[Sun, Temperature(-51), Humidity(63), Wind],
+    ),
 ];
 
 /// Deliver each fragment with a small network delay, estimate audio as 200 ms
@@ -805,4 +815,185 @@ fn all_whole_temperatures_from_minus_sixty_to_plus_sixty() {
             &[Temperature(value)],
         );
     }
+}
+
+pub(super) fn scripted(speech: &str, cues: &serde_json::Value) -> Weather {
+    let mut w = Weather::default();
+    w.directed(super::directed::Script::parse(speech, cues, None, None).unwrap());
+    w
+}
+
+pub(super) const DIRECTED_REPORT: &str = "Небо затянуло. Сейчас десять и четыре десятых градуса тепла. К вечеру задуло с моря, влажность девяносто два процента.";
+pub(super) fn model_report() -> Weather {
+    scripted(
+        DIRECTED_REPORT,
+        &serde_json::json!([
+            {"phrase":"небо затянуло","show":"cloud","value":null},
+            {"phrase":"десять и четыре десятых","show":"temperature","value":10.4},
+            {"phrase":"задуло с моря","show":"wind","value":null},
+            {"phrase":"девяносто два","show":"humidity","value":92}
+        ]),
+    )
+}
+
+#[test]
+fn model_picks_icons_outside_the_dictionary_and_recovers_after_skips() {
+    assert_stream(
+        model_report,
+        DIRECTED_REPORT,
+        &[Cloud, Tenths(104), Wind, Humidity(92)],
+    );
+    assert_stream(
+        model_report,
+        "Ну, небо затянуло! К вечеру задуло с моря.",
+        &[Cloud, Wind],
+    );
+    assert_stream(
+        model_report,
+        "Пасмурно, плюс десять целых четыре десятых. Влажность 92%.",
+        &[Cloud, Tenths(104), Humidity(92)],
+    );
+    assert_stream(
+        model_report,
+        "Сегодня гроза, плюс тридцать. Влажность 95%.",
+        &[],
+    );
+}
+
+pub(super) const FROST: &str = "Ясно, около пятидесяти одного градуса мороза, осадков нет. Влажность воздуха — шестьдесят три процента, ветер слабый.";
+
+pub(super) fn model_frost() -> Weather {
+    let cues = serde_json::json!([
+        {"phrase":"ясно","show":"sun","value":null},
+        {"phrase":"пятидесяти одного","show":"temperature","value":-51},
+        {"phrase":"шестьдесят три","show":"humidity","value":63},
+        {"phrase":"ветер","show":"wind","value":null}
+    ]);
+    scripted(FROST, &cues)
+}
+
+#[test]
+fn model_controls_the_sign_before_a_late_qualifier() {
+    assert_stream(
+        model_frost,
+        FROST,
+        &[Sun, Temperature(-51), Humidity(63), Wind],
+    );
+    assert_stream(
+        model_frost,
+        "Сейчас минус пятьдесят один градус.",
+        &[Temperature(-51)],
+    );
+    for spoken in [
+        "Пятьдесят один градус мороза.",
+        "Сейчас примерно пятьдесят один градус мороза.",
+    ] {
+        assert_report(spoken, spoken, &[Temperature(-51)]);
+    }
+}
+
+#[test]
+fn anchors_can_repeat_without_turning_rain_probability_into_humidity() {
+    let speech = "Шанс дождя двадцать процентов. Днём двадцать. Влажность двадцать процентов. Ночью двадцать.";
+    let cues = serde_json::json!([
+        {"phrase":"днем двадцать","show":"temperature","value":20},
+        {"phrase":"влажность двадцать","show":"humidity","value":20},
+        {"phrase":"ночью двадцать","show":"temperature","value":-20}
+    ]);
+    assert_stream(
+        || scripted(speech, &cues),
+        speech,
+        &[Temperature(20), Humidity(20), Temperature(-20)],
+    );
+    assert_stream(
+        || scripted(speech, &cues),
+        "Шанс дождя двадцать процентов.",
+        &[],
+    );
+    let speech = "Le matin brume, puis soleil, et le soir brume.";
+    let cues = serde_json::json!([
+        {"phrase":"brume","show":"fog","value":null},
+        {"phrase":"soleil","show":"sun","value":null},
+        {"phrase":"brume","show":"fog","value":null}
+    ]);
+    assert_stream(|| scripted(speech, &cues), speech, &[Fog, Sun, Fog]);
+}
+
+#[test]
+fn anchors_follow_playback_and_survive_a_second_lookup() {
+    let mut w = model_report();
+    w.fragment(200, 400, "Небо ");
+    w.created();
+    w.voice(1000);
+    w.fragment(400, 600, "затя");
+    assert_eq!(w.turn.picture(1000), None);
+    let next = scripted(
+        "Льёт.",
+        &serde_json::json!([{"phrase":"льет","show":"rain","value":null}]),
+    );
+    w.next_plan = next.next_plan;
+    w.fragment(600, 800, "нуло.");
+    w.voice(1400);
+    assert_eq!(w.turn.picture(1200), None);
+    assert_eq!(w.turn.picture(1400), Some((Cloud, 0)));
+    w.done();
+    w.fragment(0, 200, "ЛЬЁТ");
+    w.created();
+    w.voice(2000);
+    assert_eq!(w.turn.picture(2000), Some((Rain, 0)));
+    w.clear_turn();
+    assert_eq!(w.turn.picture(2020), None);
+}
+
+// A text-only model response to a fictional two-city comparison.
+pub(super) const COMPARISON: &str = "В Северограде ясно, минус пятьдесят один градус, влажность шестьдесят три процента. В Южнограде пасмурно, плюс десять целых четыре десятых градуса, влажность девяносто два процента.";
+pub(super) const COMPARISON_SCENES: &[Scene] = &[
+    Sun,
+    Temperature(-51),
+    Humidity(63),
+    Cloud,
+    Tenths(104),
+    Humidity(92),
+];
+
+pub(super) fn model_comparison() -> Weather {
+    scripted(
+        COMPARISON,
+        &serde_json::json!([
+            {"phrase":"ясно","show":"sun","value":null},
+            {"phrase":"минус пятьдесят один градус","show":"temperature","value":-51},
+            {"phrase":"влажность шестьдесят три процента","show":"humidity","value":63},
+            {"phrase":"пасмурно","show":"cloud","value":null},
+            {"phrase":"плюс десять целых четыре десятых градуса","show":"temperature","value":10.4},
+            {"phrase":"влажность девяносто два процента","show":"humidity","value":92}
+        ]),
+    )
+}
+
+#[test]
+fn long_model_phrases_start_during_the_number_and_wait_for_ambiguous_prefixes() {
+    assert_stream(model_comparison, COMPARISON, COMPARISON_SCENES);
+    let mut w = model_comparison();
+    w.fragment(0, 200, "В Южнограде пасмурно,");
+    w.voice(500);
+    w.fragment(400, 600, " плюс");
+    w.voice(1100);
+    assert_eq!(w.turn.picture(1100).unwrap().0, Cloud);
+    w.fragment(800, 1000, " десять ");
+    w.voice(1500);
+    assert_eq!(w.turn.picture(1500), Some((Tenths(104), 0)));
+
+    let mut w = scripted(
+        "Минус пятьдесят один, затем минус пятьдесят два.",
+        &serde_json::json!([
+            {"phrase":"минус пятьдесят один","show":"temperature","value":-51},
+            {"phrase":"минус пятьдесят два","show":"temperature","value":-52}
+        ]),
+    );
+    w.fragment(0, 200, "Минус пятьдесят ");
+    w.voice(500);
+    assert_eq!(w.turn.picture(500), None);
+    w.fragment(200, 400, "один");
+    w.voice(900);
+    assert_eq!(w.turn.picture(900), Some((Temperature(-51), 0)));
 }

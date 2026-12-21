@@ -108,6 +108,10 @@ impl Home {
         }
     }
 
+    pub fn has_readings(&self) -> bool {
+        !self.controlled && self.seen.values().any(|(t, h)| t.is_some() || h.is_some())
+    }
+
     pub fn readings(self) -> Readings {
         let mut readings = Readings::default();
         // A control acknowledgement can contain a setpoint and stale readings.

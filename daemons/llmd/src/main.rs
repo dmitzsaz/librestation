@@ -785,7 +785,12 @@ impl Daemon {
                 return;
             }
             match &result {
-                Ok(Answer::Speak(a) | Answer::Forecast(a) | Answer::Home(a, _)) => {
+                Ok(
+                    Answer::Speak(a)
+                    | Answer::Forecast(a)
+                    | Answer::Home(a, _)
+                    | Answer::Directed(a, _),
+                ) => {
                     log::info!("thought ({:.1}s): {a}", started.elapsed().as_secs_f32())
                 }
                 Ok(Answer::EndSession) => log::info!("end_session tool called"),
@@ -801,6 +806,10 @@ impl Daemon {
         }
         let text = match result {
             Ok(Answer::EndSession) => return self.input(Input::Finished),
+            Ok(Answer::Directed(text, script)) => {
+                self.weather.directed(script);
+                text
+            }
             Ok(Answer::Home(text, readings)) => {
                 self.weather.home(&text, readings);
                 text
