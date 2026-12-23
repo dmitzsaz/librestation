@@ -1,4 +1,4 @@
-# AirPlay 2 в mediad на Orion
+# AirPlay 2 на Orion
 
 Выберите **LibreStation** в меню AirPlay на телефоне или компьютере в той же
 Wi-Fi сети. На станции приёмник работает без пароля. Любой клиент с доступом
@@ -9,8 +9,8 @@ Wi-Fi сети. На станции приёмник работает без п�
 
 За приём звука отвечает [Shairport Sync 5.8.2](https://github.com/mikebrady/shairport-sync/tree/5.8.2),
 за синхронизацию часов по PTP отвечает [NQPTP 1.2.9](https://github.com/mikebrady/nqptp/tree/1.2.9).
-Обоими процессами управляет `mediad`. Отдельные службы для них запускать не нужно.
-При сбое любого процесса `mediad` запускает оба заново, чтобы приёмник
+Обоими процессами управляет `airplay-adapter`. Отдельные службы для них запускать не нужно.
+При сбое любого процесса `airplay-adapter` запускает оба заново, чтобы приёмник
 подключился к новой области общей памяти часов.
 
 ## Установка
@@ -28,12 +28,12 @@ NQPTP начинает собирать отсчёты, пока отправи�
 (`wlan0` на Orion). Соединения только для управления не меняют источник часов.
 Момент воспроизведения по-прежнему задаёт отправитель.
 
-Из корня репозитория соберите `mediad` и пакет приёмника. Скрипт собирает
+Из корня репозитория соберите `airplay-adapter` и пакет приёмника. Скрипт собирает
 закреплённые версии из исходников в локальной Lima VM `tidal-build`
 (Alpine 3.24, aarch64), как при сборке TIDAL Connect.
 
 ```sh
-cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.36 -p mediad
+cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.36 -p airplay-adapter
 deploy/airplay/build-orion.sh
 deploy/airplay/install-runtime.sh -p 2222 -i ~/.ssh/station3_ed25519 root@station
 ```
@@ -42,64 +42,43 @@ deploy/airplay/install-runtime.sh -p 2222 -i ~/.ssh/station3_ed25519 root@statio
 программ, затем переключает ссылку `/data/librestation/airplay`. Он сохраняет
 конфигурацию, работающий процесс и прежнюю версию пакета. Для отката можно
 вернуть ссылку на прежний каталог и восстановить соответствующий бинарник
-`mediad` перед перезапуском. При обновлении установите обе части вместе.
-Для единой громкости `mediad` проверяет свойство D-Bus `NativeVolume`
+`airplay-adapter` перед перезапуском. При обновлении установите обе части вместе.
+Для единой громкости `airplay-adapter` проверяет свойство D-Bus `NativeVolume`
 и получает команды телефона через сигнал `VolumeRequested`. Старый пакет
 приёмника без этих изменений не подойдёт.
 
-При полной установке бинарник `mediad` копирует `deploy/install.sh` после
-сборки всего рабочего пространства. Для обновления только `mediad` на
-действующей станции можно выполнить следующие команды с компьютера.
-Замените `station` именем или адресом колонки.
-
-```sh
-bin=target/aarch64-unknown-linux-gnu/release/mediad
-sum=$(shasum -a 256 "$bin" | cut -d' ' -f1)
-ssh -p 2222 -i ~/.ssh/station3_ed25519 root@station "set -eu
-  cd /data/librestation
-  umask 077
-  backup=\$(mktemp -d var/pre-airplay.XXXXXX)
-  cp -p bin/mediad etc/mediad.json \"\$backup/\"
-  echo \"\$backup\"
-  cat > bin/mediad.new
-  echo '$sum  bin/mediad.new' | sha256sum -c -
-  chmod 755 bin/mediad.new
-  mv -f bin/mediad.new bin/mediad" < "$bin"
-```
-
-Внесите изменения в существующий `/data/librestation/etc/mediad.json`,
-сохранив раздел `music` и прочие локальные настройки.
+Полная установка через `deploy/install.sh` переносит старый раздел `airplay`
+из конфига `mediad` в отдельный `/data/librestation/etc/airplay.json`.
+При обновлении сохраняются прежние разрешения на звук и микшер.
+Пример конфига для станции с разрешённым аудиовыходом
 
 ```json
 {
   "mode": "device",
   "outputs": { "audio": true, "mixer": true },
-  "airplay": {
-    "enabled": true,
-    "name": "LibreStation",
-    "artwork_ip": "192.0.2.10"
-  }
+  "enabled": true,
+  "name": "LibreStation",
+  "artwork_ip": "192.0.2.10"
 }
 ```
 
 Приёмник по умолчанию выключен. Для запуска нужны режим `device`,
-`outputs.audio` и `airplay.enabled`. Включите `outputs.mixer` для плавного
+`outputs.audio` и `enabled`. Включите `outputs.mixer` для плавного
 приглушения. Имя в Bonjour занимает до 50 байт UTF-8, символ `%` запрещён.
 Для показа обложек в Home Assistant укажите в `artwork_ip` адрес самой
 станции в локальной сети. Без него HTTP-сервер слушает только `127.0.0.1`.
 Картинка доступна по временному случайному пути на динамическом TCP-порту.
 При замене обложки или отключении отправителя прежняя ссылка закрывается.
 
-Когда станция свободна, перезапустите `mediad` на колонке под штатным
-супервизором. Для отключения AirPlay установите `airplay.enabled` в `false`
-и повторите перезапуск.
+Служба управления остаётся доступной при выключенном приёмнике. Включение
+и переименование выполняются без перезапуска других плееров. При смене имени
+активная сессия AirPlay завершится.
 
 ```sh
 cd /data/librestation
-kill -TERM "$(pidof mediad)"
-sleep 3
-bin/lsctl mediad airplay.status
-tail -20 log/mediad.log
+bin/lsctl airplay settings.set '{"airplay_enabled":true}'
+bin/lsctl airplay airplay.status
+tail -20 log/airplay-adapter.log
 ```
 
 После запуска ожидаются `ready: true` и `session: null`. Если D-Bus или
@@ -116,9 +95,9 @@ Avahi ещё запускается, смотрите поле `error`. Попы
 `airplay.status`.
 
 ```sh
-bin/lsctl mediad airplay.status
+bin/lsctl airplay airplay.status
 bin/lsctl mediad media.status
-bin/lsctl mediad airplay.volume '{"level":25}'
+bin/lsctl airplay airplay.volume '{"level":25}'
 bin/lsctl mediad media.command '{"player":"airplay","cmd":"pause"}'
 bin/lsctl mediad media.command '{"player":"airplay","cmd":"play"}'
 bin/lsctl mediad media.command '{"player":"airplay","cmd":"next"}'
@@ -153,7 +132,8 @@ bin/lsctl mediad media.command '{"player":"airplay","cmd":"stop"}'
 На Orion проверены Realtime ALAC 16 бит / 44,1 кГц и Buffered AAC и ALAC
 (16 бит / 44,1 кГц и 24 бита / 48 кГц для ALAC). Кодек AirPlay выбирает
 отправитель. Пометка Lossless в Apple Music относится к треку. При передаче
-на колонку приложение может использовать AAC.
+на колонку приложение может использовать AAC. Даже если станция получила
+ALAC, по одному кодеку нельзя узнать, как отправитель подготовил звук.
 
 Проверяйте формат во время воспроизведения, когда в `airplay.status` уже
 видны `state: playing` и тип потока. На станции выполните
@@ -177,3 +157,33 @@ Orion, `48000/S16_LE/2`. Он ограничивает разрядность д
 или `audioFormat` запроса `SETUP`. Если оба поля не позволяют определить
 частоту, приёмник подтверждает запрос без описания потока. После начала
 декодирования приоритет имеет фактическая частота.
+
+### Совместимость с iPhone
+
+Оставьте `general.airplay_2_realtime_only = "off"` в `deploy/airplay/shairport-sync.conf`.
+По умолчанию станция предлагает и Buffered, и Realtime. В экспериментальном
+режиме `"on"` приёмник снимает бит 40 (SupportsBufferedAudio) в Bonjour и
+`/info` и убирает `supportedFormats.bufferStream`. При этом отправитель
+по-прежнему может запросить Buffered.
+
+В AirPlay 2 отправитель указывает тип потока в `SETUP`. Для типа 96
+Shairport Sync открывает UDP-порт Realtime, для типа 103 — TCP-порт Buffered.
+Оба режима используют UDP для служебных сообщений, поэтому наличие UDP
+само по себе не подтверждает передачу звука в ALAC.
+
+Результаты проверок Apple Music на iPhone с LibreStation
+
+| Объявление приёмника | Результат |
+|---|---|
+| Штатное, Realtime и Buffered | Трек с пометкой Lossless пришёл как Buffered `AAC/48000/F24/2`. |
+| Скрыт Buffered | Телефон дважды выбрал Classic AirPlay и предложил ALAC 16 бит / 44,1 кГц. Shairport Sync отклонил `ANNOUNCE` с FairPlay до начала воспроизведения. |
+| Сохранён бит 40, только ALAC в `supportedFormats` (`audioStream=0x40000`, `bufferStream=0x240000`) | На отдельном тестовом приёмнике iPhone дошёл до `SETPEERS`, затем Apple Music пропускала треки. За 27 секунд ни один аудиопорт не открылся. |
+
+Тестовый отправитель с принудительным Realtime подтвердил приём ALAC 16 бит /
+44,1 кГц. Выбор режима в Apple Music зависит от источника. См. также
+[наблюдения автора Shairport Sync](https://github.com/mikebrady/shairport-sync/discussions/2007#discussioncomment-16123386)
+и [проверку с Apple TV 4K и HomePod mini](https://github.com/mikebrady/shairport-sync/discussions/2208#discussioncomment-17205318).
+
+Проверить оба ответа `/info` можно командой
+`python3 deploy/airplay/test-info.py station mixed`. Замените `station` адресом
+колонки. Для проверки экспериментального объявления укажите `realtime`.

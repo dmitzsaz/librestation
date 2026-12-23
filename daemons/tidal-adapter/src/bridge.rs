@@ -209,8 +209,7 @@ impl Bridge {
 
     /// Registration sent whenever mediad (re)connects or the provider's state changes.
     pub fn register(&self) -> Action {
-        let mut p =
-            json!({ "player": PLAYER, "caps": ["play", "pause", "stop", "next", "previous"] });
+        let mut p = json!({ "player": PLAYER, "handoff":"pause", "caps": ["play", "pause", "stop", "next", "previous"] });
         if let Some(c) = &self.duck_control {
             p["duck"] = json!({ "control": c, "max": 255 });
         }
@@ -463,7 +462,7 @@ impl Bridge {
         if r["local"].as_bool() == Some(true) {
             info["local"] = json!(true);
         }
-        self.from_tcng(&json!({ "command": "notifySessionState", "state": state, "appInfo": info }))
+        self.on_tcng(&json!({ "command": "notifySessionState", "state": state, "appInfo": info }))
     }
 
     /// The receiver (re)connected: ask what it can do and what plays now, show it the current
@@ -482,7 +481,7 @@ impl Bridge {
             Action::Tcng(json!({ "command": "getStatus", "requestId": status })),
         ];
         if let Some(v) = self.volume.clone().filter(|_| self.forward_app_volume) {
-            out.extend(self.from_mediad("media.volume", &v, now));
+            out.extend(self.on_mediad("media.volume", &v, now));
         }
         out
     }
@@ -513,7 +512,7 @@ impl Bridge {
         out
     }
 
-    pub fn from_tcng(&mut self, msg: &Value) -> Vec<Action> {
+    pub fn on_tcng(&mut self, msg: &Value) -> Vec<Action> {
         if msg["command"] == "notifyCommandResult" {
             return self.command_result(msg);
         }
@@ -637,7 +636,7 @@ impl Bridge {
         }
     }
 
-    pub fn from_mediad(&mut self, event: &str, data: &Value, now: Instant) -> Vec<Action> {
+    pub fn on_mediad(&mut self, event: &str, data: &Value, now: Instant) -> Vec<Action> {
         match event {
             "provider.request" => self.provider_request(data, now),
             "provider.cancel" => {
@@ -718,9 +717,9 @@ mod tests {
     #[test]
     fn grants_resources_and_maps_status() {
         let mut b = Bridge::new(false, None);
-        let a = b.from_tcng(&json!({"command": "requestResources"}));
+        let a = b.on_tcng(&json!({"command": "requestResources"}));
         assert!(matches!(&a[0], Action::Tcng(v) if v["command"] == "grantResources"));
-        let a = b.from_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PLAYING", "progress": 1200, "duration": 5000}));
+        let a = b.on_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PLAYING", "progress": 1200, "duration": 5000}));
         assert_eq!(
             a,
             vec![Action::Mediad {
@@ -730,29 +729,39 @@ mod tests {
         );
         // App volume ignored unless forwarding is enabled.
         assert!(b
-            .from_tcng(
-                &json!({"command": "setVolumeMute", "volume": {"level": 0.5, "mute": false}})
-            )
+            .on_tcng(&json!({"command": "setVolumeMute", "volume": {"level": 0.5, "mute": false}}))
             .is_empty());
     }
 
     #[test]
     fn idle_drops_the_current_item_paused_keeps_it() {
         let mut b = Bridge::new(false, None);
-        let a = b.from_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PAUSED", "progress": 7}));
-        assert_eq!(a, vec![Action::Mediad { method: "player.update",
-                                            params: json!({"player": "tidal", "state": "paused", "position_ms": 7}) }]);
-        let a = b.from_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "IDLE", "progress": 0}));
-        assert_eq!(a, vec![Action::Mediad { method: "player.update",
-                                            params: json!({"player": "tidal", "state": "idle", "position_ms": 0,
-                                                           "metadata": {}, "item": null}) }]);
+        let a = b.on_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PAUSED", "progress": 7}));
+        assert_eq!(
+            a,
+            vec![Action::Mediad {
+                method: "player.update",
+                params: json!({"player": "tidal", "state": "paused", "position_ms": 7})
+            }]
+        );
+        let a = b.on_tcng(
+            &json!({"command": "notifyPlayerStatusChanged", "playerState": "IDLE", "progress": 0}),
+        );
+        assert_eq!(
+            a,
+            vec![Action::Mediad {
+                method: "player.update",
+                params: json!({"player": "tidal", "state": "idle", "position_ms": 0,
+                                                           "metadata": {}, "item": null})
+            }]
+        );
     }
 
     #[test]
     fn replays_state_after_reconnects() {
         let mut b = Bridge::new(true, None);
-        b.from_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PLAYING", "progress": 5}));
-        b.from_tcng(
+        b.on_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PLAYING", "progress": 5}));
+        b.on_tcng(
             &json!({"command": "notifyMediaChanged", "mediaInfo": {"metadata": {"title": "T"}}}),
         );
         let a = b.on_mediad_connected();
@@ -768,7 +777,7 @@ mod tests {
         assert_eq!(a.len(), 2);
         assert!(matches!(&a[0], Action::Tcng(v) if v["command"] == "getCapabilities"));
         assert!(matches!(&a[1], Action::Tcng(v) if v["command"] == "getStatus"));
-        b.from_mediad("media.volume", &json!({"level": 40, "muted": false}), t());
+        b.on_mediad("media.volume", &json!({"level": 40, "muted": false}), t());
         assert!(
             matches!(&b.on_tcng_up(t())[2], Action::Tcng(v) if v["volume"]["level"] == json!(0.4))
         );
@@ -809,11 +818,11 @@ mod tests {
             up[0]["requestId"].as_i64().unwrap(),
             up[1]["requestId"].as_i64().unwrap(),
         );
-        b.from_tcng(
+        b.on_tcng(
             &json!({"command": "notifyCommandResult", "requestId": status, "ok": true,
             "result": {"sessionState": 0, "local": false, "appName": "", "localQueue": false}}),
         );
-        let a = b.from_tcng(
+        let a = b.on_tcng(
             &json!({"command": "notifyCommandResult", "requestId": id, "ok": true,
             "result": {"protocol": 1, "kinds": ["track"], "features": ["search", "play", "seek"]}}),
         );
@@ -832,14 +841,14 @@ mod tests {
         let now = t();
         let status = tcng(&b.on_tcng_up(now))[1]["requestId"].as_i64().unwrap();
         // A local queue plays: source/app from the answer…
-        let a = b.from_tcng(&json!({"command": "notifyCommandResult", "requestId": status, "ok": true,
+        let a = b.on_tcng(&json!({"command": "notifyCommandResult", "requestId": status, "ok": true,
             "result": {"sessionState": 2, "local": true, "appName": "librestation", "localQueue": true}}));
         let up = &mediad_calls(&a)[0];
         assert_eq!(up.0, "player.update");
         assert_eq!(up.1["source"], "local");
         assert_eq!(up.1["app"], "librestation");
         // …then the repeated notifications fill in the item.
-        let a = b.from_tcng(&json!({"command": "notifyMediaChanged", "mediaInfo": {"mediaId": "5", "mediaType": 0,
+        let a = b.on_tcng(&json!({"command": "notifyMediaChanged", "mediaInfo": {"mediaId": "5", "mediaType": 0,
             "metadata": {"title": "S"}, "item": {"ref": "tidal:track:5", "kind": "track", "title": "S"}}}));
         assert_eq!(mediad_calls(&a)[0].1["item"]["ref"], "tidal:track:5");
         assert_eq!(b.next_deadline(), Some(now + CAPS_RETRY));
@@ -849,10 +858,8 @@ mod tests {
     fn late_status_cannot_overwrite_a_newer_session_notification() {
         let mut b = Bridge::new(false, None);
         let status = tcng(&b.on_tcng_up(t()))[1]["requestId"].clone();
-        b.from_tcng(
-            &json!({"command":"notifySessionState","state":2,"appInfo":{"appName":"Phone"}}),
-        );
-        let a = b.from_tcng(&json!({"command":"notifyCommandResult","requestId":status,
+        b.on_tcng(&json!({"command":"notifySessionState","state":2,"appInfo":{"appName":"Phone"}}));
+        let a = b.on_tcng(&json!({"command":"notifyCommandResult","requestId":status,
             "ok":true,"result":{"sessionState":0}}));
         assert!(a.is_empty());
         assert_eq!(b.player["app"], "Phone");
@@ -870,17 +877,17 @@ mod tests {
         assert_eq!(b.register_params()["provider"]["status"], "down");
         let caps = json!({"command":"notifyCommandResult","requestId":up[0]["requestId"],
             "ok":true,"result":{"protocol":1,"features":["search","play"],"kinds":["track"]}});
-        let registered = b.from_tcng(&caps);
+        let registered = b.on_tcng(&caps);
         assert_eq!(mediad_calls(&registered)[0].1["provider"]["status"], "ok");
-        assert!(b.from_tcng(&caps).is_empty());
+        assert!(b.on_tcng(&caps).is_empty());
         assert_eq!(b.next_deadline(), None);
         assert!(b.tick(now + MAX_CAPS_RETRY).is_empty());
-        let a = b.from_tcng(
+        let a = b.on_tcng(
             &json!({"command": "notifyCommandResult", "requestId": up[1]["requestId"], "ok": true,
             "result": {"sessionState": 0, "local": false, "appName": "", "localQueue": false}}),
         );
         assert_eq!(mediad_calls(&a)[0].1["state"], "idle");
-        let play = b.from_mediad(
+        let play = b.on_mediad(
             "provider.request",
             &json!({"rid":8,"method":"play","params":{"ref":"tidal:track:1"}}),
             now,
@@ -895,7 +902,7 @@ mod tests {
         let up = tcng(&b.on_tcng_up(now));
         let id = &up[0]["requestId"];
         assert!(b
-            .from_tcng(&json!({"command":"notifyCommandResult","requestId":id,
+            .on_tcng(&json!({"command":"notifyCommandResult","requestId":id,
             "ok":false,"error":{"reason":"busy","retryable":true}}))
             .is_empty());
         for seconds in [2, 4, 8, 16, 30, 30] {
@@ -909,7 +916,7 @@ mod tests {
         assert!(b.tick(now + MAX_CAPS_RETRY).is_empty());
         b.on_tcng_up(now);
         assert!(b
-            .from_tcng(&json!({"command":"notifyCommandResult","requestId":id,
+            .on_tcng(&json!({"command":"notifyCommandResult","requestId":id,
             "ok":true,"result":{"features":["play"]}}))
             .is_empty());
         assert_eq!(b.register_params()["provider"]["status"], "down");
@@ -921,14 +928,14 @@ mod tests {
         assert_eq!(b.register_params()["provider"]["status"], "down");
         let now = t();
         let up = tcng(&b.on_tcng_up(now));
-        let a = b.from_tcng(
+        let a = b.on_tcng(
             &json!({"command":"notifyCommandResult","requestId":up[0]["requestId"],
             "ok":false,"error":{"reason":"not_supported"}}),
         );
         assert_eq!(mediad_calls(&a)[0].1["provider"]["status"], "outdated");
         assert_eq!(b.next_deadline(), None);
         // Requests to an old receiver fail right away.
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "provider.request",
             &json!({"rid": 4, "method": "search", "params": {"query": "x"}}),
             now,
@@ -943,7 +950,7 @@ mod tests {
     fn mediad_restart_drops_old_requests() {
         let mut b = ready();
         let now = t();
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "provider.request",
             &json!({"rid": 1, "method": "search",
             "params": {"query": "a"}}),
@@ -956,7 +963,7 @@ mod tests {
         assert_eq!(tcng(&a)[0]["target"], old);
         assert_eq!(b.next_deadline(), None);
         // The new mediad reuses rid 1; the late answer to the old one must not complete it.
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "provider.request",
             &json!({"rid": 1, "method": "search",
             "params": {"query": "b"}}),
@@ -964,9 +971,9 @@ mod tests {
         );
         let new = tcng(&a)[0]["requestId"].as_i64().unwrap();
         assert_ne!(old, new);
-        let late = b.from_tcng(&json!({"command": "notifyCommandResult", "requestId": old, "ok": true, "result": {"q": "a"}}));
+        let late = b.on_tcng(&json!({"command": "notifyCommandResult", "requestId": old, "ok": true, "result": {"q": "a"}}));
         assert!(mediad_calls(&late).is_empty());
-        let a = b.from_tcng(&json!({"command": "notifyCommandResult", "requestId": new, "ok": true, "result": {"q": "b"}}));
+        let a = b.on_tcng(&json!({"command": "notifyCommandResult", "requestId": new, "ok": true, "result": {"q": "b"}}));
         assert_eq!(
             mediad_calls(&a)[0].1,
             json!({"rid": 1, "result": {"q": "b"}})
@@ -977,7 +984,7 @@ mod tests {
     fn provider_request_roundtrip() {
         let mut b = ready();
         let now = t();
-        let a = b.from_mediad("provider.request", &json!({"rid": 9, "method": "play",
+        let a = b.on_mediad("provider.request", &json!({"rid": 9, "method": "play",
             "params": {"query": "ok computer", "kind": "album", "wait": "playing"}, "deadline_ms": 15000}), now);
         let p = &tcng(&a)[0];
         assert_eq!(p["command"], "playContent");
@@ -985,7 +992,7 @@ mod tests {
         assert!(p.get("wait").is_none());
         let id = p["requestId"].as_i64().unwrap();
         assert_eq!(b.next_deadline(), Some(now + Duration::from_secs(15)));
-        let a = b.from_tcng(&json!({"command": "notifyCommandResult", "requestId": id, "ok": true, "result": {"length": 12}}));
+        let a = b.on_tcng(&json!({"command": "notifyCommandResult", "requestId": id, "ok": true, "result": {"length": 12}}));
         assert_eq!(
             mediad_calls(&a),
             vec![(
@@ -994,21 +1001,21 @@ mod tests {
             )]
         );
         // Error mapping.
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "provider.request",
             &json!({"rid": 10, "method": "get", "params": {"ref": "tidal:album:1"}}),
             now,
         );
         let id = tcng(&a)[0]["requestId"].as_i64().unwrap();
         assert_eq!(tcng(&a)[0]["command"], "getItem");
-        let a = b.from_tcng(&json!({"command": "notifyCommandResult", "requestId": id, "ok": false,
+        let a = b.on_tcng(&json!({"command": "notifyCommandResult", "requestId": id, "ok": false,
             "error": {"reason": "rate_limited", "message": "429", "retryable": true, "retry_after_ms": 2000}}));
         assert_eq!(
             mediad_calls(&a)[0].1["error"],
             json!({"reason": "rate_limited", "message": "429", "retryable": true, "retry_after_ms": 2000})
         );
         // restart = seek to 0
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "provider.request",
             &json!({"rid": 11, "method": "restart", "params": {}}),
             now,
@@ -1021,18 +1028,18 @@ mod tests {
     fn decided_cancel_reports_the_receivers_answer_and_keeps_the_target() {
         let mut b = ready();
         let now = t();
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "provider.request",
             &json!({"rid": 1, "method": "play", "params": {"query": "x"}}),
             now,
         );
         let id = tcng(&a)[0]["requestId"].as_i64().unwrap();
-        let a = b.from_mediad("provider.cancel", &json!({"rid": 1, "reply": 7}), now);
+        let a = b.on_mediad("provider.cancel", &json!({"rid": 1, "reply": 7}), now);
         let cancel = tcng(&a)[0].clone();
         assert_eq!(cancel["command"], "cancel");
         assert_eq!(cancel["target"], id);
         // The receiver had already applied it: mediad learns cancelled:false…
-        let a = b.from_tcng(
+        let a = b.on_tcng(
             &json!({"command": "notifyCommandResult", "requestId": cancel["requestId"],
                                     "ok": true, "result": {"cancelled": false}}),
         );
@@ -1041,14 +1048,14 @@ mod tests {
             json!({"rid": 7, "result": {"cancelled": false}})
         );
         // …and the play's own result still goes through.
-        let a = b.from_tcng(
+        let a = b.on_tcng(
             &json!({"command": "notifyCommandResult", "requestId": id, "ok": true,
                                     "result": {"now": {"ref": "tidal:track:1"}}}),
         );
         assert_eq!(mediad_calls(&a)[0].1["rid"], 1);
         assert!(mediad_calls(&a)[0].1["result"].is_object());
         // Nothing in flight for that rid any more: answered at once.
-        let a = b.from_mediad("provider.cancel", &json!({"rid": 1, "reply": 8}), now);
+        let a = b.on_mediad("provider.cancel", &json!({"rid": 1, "reply": 8}), now);
         assert_eq!(
             mediad_calls(&a)[0].1,
             json!({"rid": 8, "result": {"cancelled": false}})
@@ -1059,19 +1066,19 @@ mod tests {
     fn cancel_timeout_and_disconnect() {
         let mut b = ready();
         let now = t();
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "provider.request",
             &json!({"rid": 1, "method": "search", "params": {"query": "x"}}),
             now,
         );
         let id = tcng(&a)[0]["requestId"].as_i64().unwrap();
-        let a = b.from_mediad("provider.cancel", &json!({"rid": 1}), now);
+        let a = b.on_mediad("provider.cancel", &json!({"rid": 1}), now);
         assert_eq!(tcng(&a)[0]["command"], "cancel");
         assert_eq!(tcng(&a)[0]["target"], id);
         // Its late answer is dropped.
-        assert!(b.from_tcng(&json!({"command": "notifyCommandResult", "requestId": id, "ok": true, "result": {}})).is_empty());
+        assert!(b.on_tcng(&json!({"command": "notifyCommandResult", "requestId": id, "ok": true, "result": {}})).is_empty());
 
-        b.from_mediad(
+        b.on_mediad(
             "provider.request",
             &json!({"rid": 2, "method": "search", "params": {"query": "x"}, "deadline_ms": 100}),
             now,
@@ -1080,7 +1087,7 @@ mod tests {
         assert_eq!(tcng(&a)[0]["command"], "cancel");
         assert_eq!(mediad_calls(&a)[0].1["error"]["reason"], "timeout");
 
-        b.from_mediad(
+        b.on_mediad(
             "provider.request",
             &json!({"rid": 3, "method": "search", "params": {"query": "x"}}),
             now,
@@ -1093,7 +1100,7 @@ mod tests {
         assert!(calls
             .iter()
             .any(|(m, p)| *m == "player.register" && p["provider"]["status"] == "down"));
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "provider.request",
             &json!({"rid": 4, "method": "search", "params": {"query": "x"}}),
             now,
@@ -1107,14 +1114,14 @@ mod tests {
     #[test]
     fn local_session_queue_items_and_errors() {
         let mut b = ready();
-        let a = b.from_tcng(&json!({"command": "notifySessionState", "state": 2,
+        let a = b.on_tcng(&json!({"command": "notifySessionState", "state": 2,
             "appInfo": {"appId": "tidal", "appName": "librestation", "local": true}}));
         assert_eq!(
             mediad_calls(&a)[0].1,
             json!({"player": "tidal", "source": "local", "app": "librestation"})
         );
         let ctx = json!({"ref": "tidal:album:1", "kind": "album", "title": "A"});
-        let a = b.from_tcng(
+        let a = b.on_tcng(
             &json!({"command": "notifyLocalQueue", "active": true, "context": ctx,
             "index": 2, "length": 12, "shuffle": false, "repeat": "off"}),
         );
@@ -1124,17 +1131,17 @@ mod tests {
             "queue": {"index": 2, "length": 12, "shuffle": false, "repeat": "off"}})
         );
         let item = json!({"ref": "tidal:track:5", "kind": "track", "title": "S"});
-        let a = b.from_tcng(
+        let a = b.on_tcng(
             &json!({"command": "notifyMediaChanged", "mediaInfo": {"mediaId": "5", "mediaType": 0,
             "metadata": {"title": "S"}, "item": item}}),
         );
         assert_eq!(mediad_calls(&a)[0].1["item"], item);
-        let a = b.from_tcng(&json!({"command": "notifyLocalQueue", "active": false}));
+        let a = b.on_tcng(&json!({"command": "notifyLocalQueue", "active": false}));
         assert_eq!(
             mediad_calls(&a)[0].1,
             json!({"player": "tidal", "context": null, "queue": null})
         );
-        let a = b.from_tcng(
+        let a = b.on_tcng(
             &json!({"command": "notifyMusicError", "reason": "unavailable", "message": "m",
             "ref": "tidal:track:5", "skipped": true}),
         );
@@ -1146,7 +1153,7 @@ mod tests {
             )]
         );
         // A phone casts: source app, the local queue is gone.
-        let a = b.from_tcng(&json!({"command": "notifySessionState", "state": 2, "appInfo": {"appId": "tidal", "appName": "TIDAL"}}));
+        let a = b.on_tcng(&json!({"command": "notifySessionState", "state": 2, "appInfo": {"appId": "tidal", "appName": "TIDAL"}}));
         assert_eq!(
             mediad_calls(&a)[0].1,
             json!({"player": "tidal", "source": "app", "app": "TIDAL", "context": null, "queue": null})
@@ -1183,22 +1190,21 @@ mod tests {
     #[test]
     fn commands_and_volume() {
         let mut b = Bridge::new(true, Some("LS Duck TIDAL Playback Volume".into()));
-        let a = b.from_mediad(
+        let a = b.on_mediad(
             "player.command",
             &json!({"player": "tidal", "cmd": "next"}),
             t(),
         );
         assert!(matches!(&a[0], Action::Tcng(v) if v["command"] == "next"));
         assert!(b
-            .from_mediad(
+            .on_mediad(
                 "player.command",
                 &json!({"player": "other", "cmd": "next"}),
                 t()
             )
             .is_empty());
-        let a = b.from_tcng(
-            &json!({"command": "setVolumeMute", "volume": {"level": 0.4, "mute": false}}),
-        );
+        let a = b
+            .on_tcng(&json!({"command": "setVolumeMute", "volume": {"level": 0.4, "mute": false}}));
         assert_eq!(
             a,
             vec![Action::Mediad {
@@ -1206,9 +1212,8 @@ mod tests {
                 params: json!({"level": 0.4, "muted": false})
             }]
         );
-        let a = b.from_tcng(
-            &json!({"command": "setVolumeMute", "volume": {"level": 0.4, "mute": true}}),
-        );
+        let a =
+            b.on_tcng(&json!({"command": "setVolumeMute", "volume": {"level": 0.4, "mute": true}}));
         assert_eq!(
             a,
             vec![Action::Mediad {
@@ -1216,7 +1221,7 @@ mod tests {
                 params: json!({"level": 0.4, "muted": true})
             }]
         );
-        let a = b.from_mediad("media.volume", &json!({"level": 30, "muted": false}), t());
+        let a = b.on_mediad("media.volume", &json!({"level": 30, "muted": false}), t());
         assert!(matches!(&a[0], Action::Tcng(v) if v["volume"]["level"] == json!(0.3)));
         assert!(
             matches!(b.register(), Action::Mediad { params, .. } if params["duck"]["control"] == "LS Duck TIDAL Playback Volume")

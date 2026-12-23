@@ -44,6 +44,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "airplay-adapter"
+version = "0.1.0"
+dependencies = [
+ "futures-lite",
+ "libc",
+ "log",
+ "ls-hal",
+ "ls-ipc",
+ "ls-media",
+ "serde",
+ "serde_json",
+ "zbus",
+]
+
+[[package]]
 name = "ambilightd"
 version = "0.1.0"
 dependencies = [
@@ -241,6 +256,22 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "auvren-adapter"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "ls-hal",
+ "ls-ipc",
+ "ls-media",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tempfile",
+ "ureq",
+]
 
 [[package]]
 name = "aws-lc-rs"
@@ -1576,6 +1607,7 @@ dependencies = [
 name = "ls-ipc"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "serde",
  "serde_json",
@@ -1593,6 +1625,16 @@ dependencies = [
  "tempfile",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "ls-media"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -1683,16 +1725,12 @@ dependencies = [
 name = "mediad"
 version = "0.1.0"
 dependencies = [
- "futures-lite",
- "libc",
  "log",
  "ls-hal",
  "ls-ipc",
+ "ls-media",
  "serde",
  "serde_json",
- "symphonia",
- "ureq",
- "zbus",
 ]
 
 [[package]]
@@ -2969,6 +3007,7 @@ dependencies = [
 name = "tidal-adapter"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "ls-ipc",
  "serde",

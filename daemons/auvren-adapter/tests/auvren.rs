@@ -9,7 +9,23 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct Daemon(Child, PathBuf);
+struct Daemon(Child);
+
+fn mediad_binary() -> PathBuf {
+    // Cargo sets CARGO_BIN_EXE only for binaries of the package under test.
+    let output = Command::new(env!("CARGO"))
+        .args(["build", "--locked", "-p", "mediad", "--message-format=json"])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+        .unwrap()
+}
 
 const COVER: &[u8] = b"\xff\xd8\xfftest\xff\xd9";
 
@@ -32,7 +48,6 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
-        let _ = std::fs::remove_dir_all(&self.1);
     }
 }
 
@@ -115,32 +130,47 @@ fn search_revalidate_stream_and_control() {
             }
         }
     });
-    let dir = PathBuf::from(format!("/tmp/ls-auvren-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let config = dir.join("config.json");
+    let mediad = mediad_binary();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let config = dir.path().join("config.json");
     std::fs::write(
         &config,
         json!({"mode":"sim","outputs":{"audio":true},
-        "music":{"auvren":{"url":url,"pcm":"invalid-in-sim"}}})
+        "url":url,"pcm":"invalid-in-sim"})
         .to_string(),
     )
     .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_mediad"))
-        .arg("--config")
-        .arg(config)
-        .env("LS_RUN_DIR", &dir)
-        .spawn()
-        .unwrap();
-    let _daemon = Daemon(child, dir.clone());
-    let timeout = Duration::from_secs(3);
-    let until = Instant::now() + timeout;
-    let client = loop {
-        if let Ok(c) = Client::connect(dir.join("mediad.sock"), |_| {}, || {}) {
-            break c;
+    let timeout = Duration::from_secs(5);
+    let start = || {
+        let daemon = Daemon(
+            Command::new(&mediad)
+                .env("LS_RUN_DIR", dir.path())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + timeout;
+        loop {
+            if let Ok(c) = Client::connect(dir.path().join("mediad.sock"), |_| {}, || {}) {
+                if c.call("music.providers", Value::Null, timeout).unwrap()["providers"][0]
+                    ["available"]
+                    == true
+                {
+                    return (daemon, c);
+                }
+            }
+            assert!(Instant::now() < until, "provider did not register");
+            thread::sleep(Duration::from_millis(30));
         }
-        assert!(Instant::now() < until);
-        thread::sleep(Duration::from_millis(10));
     };
+    let _adapter = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_auvren-adapter"))
+            .arg("--config")
+            .arg(config)
+            .env("LS_RUN_DIR", dir.path())
+            .spawn()
+            .unwrap(),
+    );
+    let (coordinator, client) = start();
     let call = |method, params| client.call(method, params, timeout).unwrap();
     let query = json!({"provider":"auvren","query":"missing","alt_queries":["ЕЖ"],"limit":1});
     let err = client
@@ -233,10 +263,17 @@ fn search_revalidate_stream_and_control() {
         assert!(Instant::now() < until);
         thread::sleep(Duration::from_millis(10));
     }
+    drop(coordinator);
+    let (_restarted, client) = start();
+    let call = |method, params| client.call(method, params, timeout).unwrap();
     let queue = call("music.queue", Value::Null);
     assert_eq!(queue["index"], 1);
     assert_eq!(queue["length"], 2);
     call("media.command", json!({"cmd":"next"}));
-    assert!(wait("stopped")["item"].is_null());
+    let until = Instant::now() + timeout;
+    while !call("media.status", Value::Null)["item"].is_null() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(10));
+    }
     server_thread.join().unwrap();
 }

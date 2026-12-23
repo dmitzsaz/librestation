@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install only the receiver runtime. Does not change mediad.json or restart audio.
+# Install only the receiver runtime. Does not change airplay.json or restart audio.
 # Usage: deploy/airplay/install-runtime.sh [-p port -i identity] root@station
 set -eu
 ROOT=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)

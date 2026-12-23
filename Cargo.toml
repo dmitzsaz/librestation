@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ls-ipc",
+    "crates/ls-media",
     "crates/ls-mcp",
     "crates/ls-hal",
     "crates/ls-vqe",
@@ -12,6 +13,8 @@ members = [
     "daemons/llmd",
     "daemons/hassd",
     "daemons/tidal-adapter",
+    "daemons/airplay-adapter",
+    "daemons/auvren-adapter",
     "daemons/lsctl",
     "daemons/bled",
     "daemons/radiod",
@@ -29,6 +32,7 @@ serde_json = "1"
 libc = "0.2"
 libloading = "0.8"
 log = { version = "0.4", features = ["std"] }
+ls-media = { path = "crates/ls-media" }
 ls-ipc = { path = "crates/ls-ipc" }
 ls-mcp = { path = "crates/ls-mcp" }
 ls-hal = { path = "crates/ls-hal" }

@@ -10,6 +10,7 @@
 //!                       [--duck-control "LS Duck TIDAL Playback Volume"]`
 
 mod bridge;
+mod receiver;
 mod spkcon;
 
 use bridge::{Action, Bridge};
@@ -114,6 +115,7 @@ fn send_tcng(writer: &Writer, v: &Value) {
 
 fn main() {
     ls_ipc::init_logging("tidal-adapter");
+    receiver::serve().expect("bind tidal control socket");
     let args: Vec<String> = std::env::args().collect();
     let arg = |k: &str| {
         args.iter()
@@ -169,12 +171,12 @@ fn main() {
             Some(Msg::TcngUp) => run(bridge.on_tcng_up(Instant::now()), &mediad),
             Some(Msg::TcngDown) => run(bridge.on_tcng_down(), &mediad),
             Some(Msg::Tcng(v)) => {
-                let a = bridge.from_tcng(&v);
+                let a = bridge.on_tcng(&v);
                 run(a, &mediad);
             }
             Some(Msg::Mediad(LinkEvent::Connected)) => run(bridge.on_mediad_connected(), &mediad),
             Some(Msg::Mediad(LinkEvent::Event(e))) => {
-                let a = bridge.from_mediad(&e.event, &e.data, Instant::now());
+                let a = bridge.on_mediad(&e.event, &e.data, Instant::now());
                 run(a, &mediad);
             }
             Some(Msg::Mediad(LinkEvent::Disconnected)) => {

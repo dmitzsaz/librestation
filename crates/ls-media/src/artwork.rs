@@ -5,9 +5,8 @@ use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
-use symphonia::core::meta::{Metadata, StandardVisualKey, Visual};
 
-pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Dropping this with the playback session retires its URL and releases the image.
 pub struct Artwork {
@@ -15,7 +14,7 @@ pub struct Artwork {
     _lease: Sender<()>,
 }
 
-pub(super) fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -30,31 +29,8 @@ pub(super) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub(super) fn embedded(mut metadata: Metadata<'_>) -> Option<(&'static str, Box<[u8]>)> {
-    let mut fallback = None;
-    loop {
-        let rev = metadata.current()?;
-        let pictures = rev
-            .media
-            .visuals
-            .iter()
-            .chain(rev.per_track.iter().flat_map(|t| &t.metadata.visuals));
-        for Visual { data, usage, .. } in pictures {
-            if let Some(mime) = image_type(data) {
-                if *usage == Some(StandardVisualKey::FrontCover) {
-                    return Some((mime, data.clone()));
-                }
-                fallback.get_or_insert_with(|| (mime, data.clone()));
-            }
-        }
-        if metadata.pop().is_none() {
-            return fallback;
-        }
-    }
-}
-
 impl Artwork {
-    pub(super) fn publish(ip: IpAddr, mime: &'static str, bytes: Box<[u8]>) -> io::Result<Self> {
+    pub fn publish(ip: IpAddr, mime: &'static str, bytes: Box<[u8]>) -> io::Result<Self> {
         let mut secret = [0; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
         let path = format!("/cover/{:032x}", u128::from_be_bytes(secret));

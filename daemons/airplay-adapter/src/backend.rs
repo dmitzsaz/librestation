@@ -1,8 +1,8 @@
-//! Both subprocesses belong to mediad. Restart them together: Shairport
+//! Both subprocesses belong to the adapter. Restart them together: Shairport
 //! maps NQPTP's shared memory and cannot follow a replacement clock itself.
 use super::{Command, Config, Metadata, Msg, PlayState, Session, Status};
-use crate::artwork::{self, Artwork};
 use futures_lite::{future::block_on, StreamExt};
+use ls_media::artwork::{self, Artwork};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -44,7 +44,7 @@ impl Helper {
         {
             use std::os::unix::process::CommandExt;
             let parent = std::process::id();
-            // The supervisor may restart mediad after a crash or SIGKILL.
+            // The supervisor may restart the adapter after a crash or SIGKILL.
             // Close the fork/prctl race as well. Only async-signal-safe calls.
             unsafe {
                 cmd.pre_exec(move || {
@@ -241,11 +241,12 @@ fn publish(ip: IpAddr, uri: &str) -> Option<Artwork> {
 
 fn run(
     cfg: &Config,
+    epoch: u64,
     rx: &Receiver<Command>,
     tx: &Sender<Msg>,
     pending: &Mutex<Option<u8>>,
 ) -> Result<()> {
-    if cfg.name.trim().is_empty() || cfg.name.len() > 50 || cfg.name.contains(['%', '\0']) {
+    if !super::valid_name(&cfg.name) {
         return Err("airplay.name must be a literal name of 1..50 bytes".into());
     }
     if cfg.artwork_ip.is_unspecified() || cfg.artwork_ip.is_multicast() {
@@ -281,7 +282,9 @@ fn run(
             .ok()
             != Some(sps.0.id())
         {
-            if crate::STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::STOP.load(std::sync::atomic::Ordering::Relaxed)
+                || rx.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected)
+            {
                 return Ok(());
             }
             sps.check("shairport-sync")?;
@@ -311,7 +314,7 @@ fn run(
         async move {
             while let Some(message) = requests.next().await {
                 if let Some(level) = message.body().deserialize::<f64>().ok().and_then(from_db) {
-                    if events.send(Msg::AirPlayVolume(level)).is_err() {
+                    if events.send(Msg::Volume(epoch, level)).is_err() {
                         break;
                     }
                 }
@@ -358,7 +361,7 @@ fn run(
             error: None,
         };
         if status != previous {
-            tx.send(Msg::AirPlay(status.clone()))?;
+            tx.send(Msg::Status(epoch, status.clone()))?;
             previous = status;
         }
         match rx.recv_timeout(Duration::from_millis(400)) {
@@ -377,6 +380,7 @@ fn run(
 
 pub(super) fn supervise(
     cfg: Config,
+    epoch: u64,
     rx: Receiver<Command>,
     tx: Sender<Msg>,
     pending: &Mutex<Option<u8>>,
@@ -384,7 +388,7 @@ pub(super) fn supervise(
     let mut delay = Duration::from_secs(1);
     loop {
         let start = Instant::now();
-        let Err(e) = run(&cfg, &rx, &tx, pending) else {
+        let Err(e) = run(&cfg, epoch, &rx, &tx, pending) else {
             break;
         };
         log::warn!("AirPlay: {e}");
@@ -392,7 +396,7 @@ pub(super) fn supervise(
             error: Some(e.to_string()),
             ..Default::default()
         };
-        if tx.send(Msg::AirPlay(status)).is_err() {
+        if tx.send(Msg::Status(epoch, status)).is_err() {
             break;
         }
         if start.elapsed() > Duration::from_secs(60) {

@@ -13,7 +13,29 @@ use std::time::Duration;
 use symphonia::core::common::Limit;
 use symphonia::core::formats::{probe::Hint, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{Metadata, MetadataOptions, StandardVisualKey, Visual};
+fn embedded(mut metadata: Metadata<'_>) -> Option<(&'static str, Box<[u8]>)> {
+    let mut fallback = None;
+    loop {
+        let rev = metadata.current()?;
+        let pictures = rev
+            .media
+            .visuals
+            .iter()
+            .chain(rev.per_track.iter().flat_map(|t| &t.metadata.visuals));
+        for Visual { data, usage, .. } in pictures {
+            if let Some(mime) = artwork::image_type(data) {
+                if *usage == Some(StandardVisualKey::FrontCover) {
+                    return Some((mime, data.clone()));
+                }
+                fallback.get_or_insert_with(|| (mime, data.clone()));
+            }
+        }
+        if metadata.pop().is_none() {
+            return fallback;
+        }
+    }
+}
 
 struct Source {
     http: ureq::Agent,
@@ -140,7 +162,7 @@ fn decode(
             MetadataOptions::default().limit_visual_bytes(Limit::Maximum(artwork::MAX_BYTES)),
         )
         .map_err(|e| e.to_string())?;
-    if let Some((mime, bytes)) = artwork::embedded(format.metadata()) {
+    if let Some((mime, bytes)) = embedded(format.metadata()) {
         picture(mime, bytes);
     }
     let track = format
