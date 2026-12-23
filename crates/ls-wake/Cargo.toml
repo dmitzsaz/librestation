@@ -16,3 +16,6 @@ cc = "1"
 
 [dependencies.ls-hal]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3"

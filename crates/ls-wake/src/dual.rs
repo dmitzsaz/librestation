@@ -561,7 +561,9 @@ mod tests {
 mod verification_tests {
     use super::*;
     use sha2::{Digest, Sha256};
-    use std::{fs, time::SystemTime};
+    use std::fs;
+
+    const PUBLIC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/wakeword/default");
 
     // Exercise actual manifest loading with the public model and a one-unit
     // test verifier. No personal model or audio is needed in the checkout.
@@ -570,39 +572,39 @@ mod verification_tests {
     }
 
     fn detector_with_overlap(logit: Option<f32>, overlap: Option<f32>) -> Detector {
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("ls-wake-{}-{nonce}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("test.json");
-        let model = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/wakeword/default/moysha.tflite");
-        let manifest = serde_json::json!({
-            "wake_word": "test", "model": model,
-            "micro": {"probability_cutoff": 0.98, "sliding_window_size": 10}
+        let mut d = load_detector(logit.map(|value| network(value, overlap)));
+        assert_eq!(d.has_verifier(), logit.is_some());
+        assert_eq!(d.has_overlap_verifier(), overlap.is_some());
+        d.set_quiet_paired_cutoff(Some(0.81));
+        d
+    }
+
+    fn network(value: f32, overlap: Option<f32>) -> serde_json::Value {
+        let bytes = fs::read(Path::new(PUBLIC).join("moysha.tflite")).unwrap();
+        let hash: [u8; 32] = Sha256::digest(bytes).into();
+        let mut net = serde_json::json!({
+            "version": 1, "model_sha256": hash, "weights": vec![0.;640],
+            "bias": [0.], "output": [0.], "offset": value
         });
-        fs::write(&path, manifest.to_string()).unwrap();
-        if let Some(value) = logit {
-            let hash: [u8; 32] = Sha256::digest(fs::read(model).unwrap()).into();
-            let mut net = serde_json::json!({
-                "version": 1, "model_sha256": hash, "weights": vec![0.;640],
-                "bias": [0.], "output": [0.], "offset": value
+        if let Some(value) = overlap {
+            net["overlap"] = serde_json::json!({
+                "weights": vec![0.;640], "bias": [0.], "output": [0.], "offset": value
             });
-            if let Some(value) = overlap {
-                net["overlap"] = serde_json::json!({
-                    "weights": vec![0.;640], "bias": [0.], "output": [0.], "offset": value
-                });
-            }
+        }
+        net
+    }
+
+    fn load_detector(net: Option<serde_json::Value>) -> Detector {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["moysha.json", "moysha.tflite"] {
+            fs::copy(Path::new(PUBLIC).join(name), dir.path().join(name)).unwrap();
+        }
+        let path = dir.path().join("moysha.json");
+        if let Some(net) = net {
             fs::write(path.with_extension("verify.json"), net.to_string()).unwrap();
         }
         let mut d = Detector::load(&path, true, None, 2000).unwrap();
-        fs::remove_dir_all(dir).unwrap();
-        assert_eq!(d.has_verifier(), logit.is_some());
-        assert_eq!(d.has_overlap_verifier(), overlap.is_some());
         d.set_background_margin_db(4.);
-        d.set_quiet_paired_cutoff(Some(0.81));
         d.set_paired_cutoff(Some(0.93));
         d.set_playback_cutoff(Some(0.95));
         d
@@ -619,6 +621,81 @@ mod verification_tests {
 
     fn pair(p: f32) -> Scores {
         Scores { omni: p, bnr: p }
+    }
+
+    #[test]
+    fn public_model_quiet_wake_without_verifier() {
+        // Five 120 ms tone pairs give the public model a marginal score.
+        // Exercise the real frontend and both streams without a speech fixture.
+        let mut pcm = vec![0; 96 * 512];
+        for (a, b) in [
+            (250, 1125),
+            (500, 1000),
+            (250, 2250),
+            (3000, 3500),
+            (750, 1375),
+        ] {
+            pcm.extend((0..1920).map(|i| {
+                let tone = |hz: i32| (std::f64::consts::TAU * f64::from(i * hz) / 16000.).sin();
+                (120. * (tone(a) + tone(b))).round() as i16
+            }));
+        }
+        pcm.resize(144 * 512, 0);
+
+        let replay = |d: &mut Detector, playback, speaking| {
+            d.reset().unwrap();
+            let mut peak = Scores::default();
+            let mut hits = 0;
+            for block in pcm.chunks(512) {
+                let (scores, hit) = d.feed(block, block, playback, speaking).unwrap();
+                peak.merge(scores);
+                hits += usize::from(hit.is_some());
+            }
+            assert!(
+                peak.paired(Some(0.81)) && !peak.paired(Some(0.93)),
+                "{peak:?}"
+            );
+            hits
+        };
+        let mut d = load_detector(None);
+        assert!(!d.has_verifier());
+        assert_eq!(replay(&mut d, false, false), 0);
+        d.set_quiet_paired_cutoff(Some(0.81));
+        assert_eq!(replay(&mut d, false, false), 1);
+        assert_eq!(replay(&mut d, true, false), 0);
+        assert_eq!(replay(&mut d, true, true), 0);
+        d.set_background_margin_db(0.);
+        assert_eq!(replay(&mut d, false, false), 0);
+    }
+
+    #[test]
+    fn incompatible_verifier_falls_back_to_unverified_detection() {
+        let mut wrong_model = network(-10., Some(13.));
+        wrong_model["model_sha256"] = serde_json::json!(vec![0u8; 32]);
+        let mut broken_overlap = network(-10., Some(13.));
+        broken_overlap["overlap"]["weights"] = serde_json::json!([]);
+        for net in [wrong_model, broken_overlap] {
+            let mut d = load_detector(Some(net));
+            assert!(!d.has_verifier() && !d.has_overlap_verifier());
+            assert!(d.room_accepts(&[], pair(0.95), true));
+            d.set_quiet_paired_cutoff(Some(0.81));
+            d.background.feed(&vec![0; 64 * 512]);
+            assert!(d.room_accepts(&vec![40; 32 * 512], pair(0.85), false));
+        }
+    }
+
+    #[test]
+    fn word_logit_minimum_depends_on_the_candidate() {
+        for (score, regular, minimum) in [(0.85, false, -1.), (0.95, true, 0.), (0.99, true, -3.)] {
+            for logit in [minimum - 0.01, minimum] {
+                let mut d = detector(Some(logit));
+                prime(&mut d);
+                d.background.feed(&vec![0; 64 * 512]);
+                let hit = d.room_accepts(&vec![40; 32 * 512], pair(score), regular);
+                assert_eq!(hit, logit == minimum, "score={score}, logit={logit}");
+                assert_eq!(d.verification(), Some(logit));
+            }
+        }
     }
 
     #[test]
@@ -657,6 +734,9 @@ mod verification_tests {
                 bnr: 0.2
             }));
             d.set_quiet_paired_cutoff(None);
+            assert!(!d.overlap_accepts(pair(0.161)));
+            d.set_quiet_paired_cutoff(Some(0.81));
+            d.set_background_margin_db(0.);
             assert!(!d.overlap_accepts(pair(0.161)));
         }
     }
