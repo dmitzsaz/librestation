@@ -1665,6 +1665,7 @@ dependencies = [
  "ls-hal",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

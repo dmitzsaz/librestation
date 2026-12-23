@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -193,6 +193,7 @@ impl Hub {
     /// Disconnects every client (their writer threads end when the queue closes).
     pub fn drop_clients(&mut self) {
         self.clients.clear();
+        self.history.clear();
     }
 
     pub fn clients(&self) -> usize {
@@ -205,14 +206,11 @@ impl Hub {
 
 /// Accepts voice clients.
 pub fn serve(path: &Path, hub: Arc<Mutex<Hub>>, allow_vqe: bool) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
+    let (listener, lock) = ls_ipc::listen(path)?;
     std::thread::Builder::new()
         .name("voice-accept".into())
         .spawn(move || {
+            let _lock = lock;
             for conn in listener.incoming().flatten() {
                 let hub = hub.clone();
                 std::thread::spawn(move || {
@@ -536,13 +534,16 @@ mod tests {
 
         let mut c = UnixStream::connect(&path).unwrap();
         c.write_all(b"{\"history_ms\": 2}\n").unwrap(); // 2 ms = 32 samples
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut r = BufReader::new(c.try_clone().unwrap());
         let mut hdr = String::new();
         r.read_line(&mut hdr).unwrap();
         let v: serde_json::Value = serde_json::from_str(&hdr).unwrap();
         assert_eq!(v["position"], 68);
         // Wait for registration, then push live data.
+        let deadline = Instant::now() + Duration::from_secs(2);
         while hub.lock().unwrap().clients() == 0 {
+            assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
         hub.lock().unwrap().push(&[1000, 1001], &[], false);
@@ -587,6 +588,10 @@ mod tests {
         h.push(&[1000; 320], &[], false);
         assert!(h.history.iter().all(|&s| s == 0));
         assert_eq!(h.history.len(), 320);
+        h.set_muted(false);
+        h.push(&[1000; 160], &[], false);
+        h.drop_clients();
+        assert!(h.history.is_empty());
     }
 
     #[test]
@@ -637,7 +642,7 @@ mod tests {
         let tone: Vec<f32> = (0..9600)
             .flat_map(|i| {
                 let v = 0.3 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 96000.0).sin();
-                std::iter::repeat(v).take(13)
+                std::iter::repeat_n(v, 13)
             })
             .collect();
         w.write_f32(&tone).unwrap();

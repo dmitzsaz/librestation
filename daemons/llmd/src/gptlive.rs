@@ -70,6 +70,11 @@ pub struct GptLiveFactory {
 }
 
 impl SessionFactory for GptLiveFactory {
+    fn configure(&mut self, voice: &str, instructions: String) {
+        self.cfg.voice = voice.to_owned();
+        self.cfg.instructions = instructions;
+    }
+
     fn open(&mut self, brief: &str) -> Result<Box<dyn LiveSession>, String> {
         let brief = brief.to_string();
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -788,6 +793,18 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
             Some("assistant") => vec![SessionEvent::AssistantSpeaking],
             _ => vec![],
         },
+        "input_transcript.added" => {
+            // Progress alone buys time for turn.done. Do not retain partial
+            // words, feed them to a tool, or count mirrored turn.delta events.
+            if v["item"]["text"]
+                .as_str()
+                .is_some_and(|t| !t.trim().is_empty())
+            {
+                vec![SessionEvent::InputProgress]
+            } else {
+                vec![]
+            }
+        }
         // This stream includes the first fragment (often before turn.created).
         // turn.delta mirrors the rest. Preserve whitespace across fragments.
         "output_transcript.added" => match (
@@ -844,6 +861,64 @@ pub fn parse_event(payload: &[u8], started: &AtomicBool) -> Vec<SessionEvent> {
             }
             vec![]
         }
+    }
+}
+
+/// What went to and came from GPT-Live, logged every 5 s of a call: levels only, no audio is
+/// kept. Tells "the server hears nothing" (too quiet, silence) from "nothing gets through".
+struct Stats {
+    since: Instant,
+    sent: u32,
+    voiced: u32,
+    sumsq: f64,
+    samples: u64,
+    peak: u16,
+    received: u32,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Stats {
+            since: Instant::now(),
+            sent: 0,
+            voiced: 0,
+            sumsq: 0.0,
+            samples: 0,
+            peak: 0,
+            received: 0,
+        }
+    }
+
+    fn mic(&mut self, frame: &[i16]) {
+        self.voiced += 1;
+        for &x in frame {
+            self.sumsq += f64::from(x) * f64::from(x);
+            self.peak = self.peak.max(x.unsigned_abs());
+        }
+        self.samples += frame.len() as u64;
+    }
+
+    fn report(&mut self) {
+        if self.since.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        let db = |v: f64| {
+            if v > 0.0 {
+                20.0 * (v / 32768.0).log10()
+            } else {
+                -120.0
+            }
+        };
+        let rms = if self.samples > 0 {
+            (self.sumsq / self.samples as f64).sqrt()
+        } else {
+            0.0
+        };
+        log::info!(
+            "gpt-live: 5 s: sent {} frames ({} from the mic), mic {:.0} dBFS rms / {:.0} dBFS peak, received {} packets",
+            self.sent, self.voiced, db(rms), db(f64::from(self.peak)), self.received
+        );
+        *self = Stats::new();
     }
 }
 
@@ -965,6 +1040,25 @@ mod tests {
     }
 
     #[test]
+    fn input_fragments_only_signal_progress() {
+        let started = AtomicBool::new(true);
+        let event = |kind: &str, text: &str| {
+            let payload = json!({"type":kind, "item":{"type":"input_transcript","text":text}});
+            parse_event(payload.to_string().as_bytes(), &started)
+        };
+        assert_eq!(
+            event("input_transcript.added", "таймер"),
+            [SessionEvent::InputProgress]
+        );
+        assert_eq!(
+            event("input_transcript.added", "end_session"),
+            [SessionEvent::InputProgress]
+        );
+        assert!(event("input_transcript.added", "   ").is_empty());
+        assert!(event("turn.delta", "таймер").is_empty());
+    }
+
+    #[test]
     fn parses_control_events() {
         let st = AtomicBool::new(false);
         assert!(parse_event(br#"{"type":"session.started"}"#, &st).is_empty());
@@ -986,63 +1080,5 @@ mod tests {
                 && call_id("123e4567-e89b-12d3-a456-426614174000")
                 && !call_id("calls")
         );
-    }
-}
-
-/// What went to and came from GPT-Live, logged every 5 s of a call: levels only, no audio is
-/// kept. Tells "the server hears nothing" (too quiet, silence) from "nothing gets through".
-struct Stats {
-    since: Instant,
-    sent: u32,
-    voiced: u32,
-    sumsq: f64,
-    samples: u64,
-    peak: u16,
-    received: u32,
-}
-
-impl Stats {
-    fn new() -> Self {
-        Stats {
-            since: Instant::now(),
-            sent: 0,
-            voiced: 0,
-            sumsq: 0.0,
-            samples: 0,
-            peak: 0,
-            received: 0,
-        }
-    }
-
-    fn mic(&mut self, frame: &[i16]) {
-        self.voiced += 1;
-        for &x in frame {
-            self.sumsq += f64::from(x) * f64::from(x);
-            self.peak = self.peak.max(x.unsigned_abs());
-        }
-        self.samples += frame.len() as u64;
-    }
-
-    fn report(&mut self) {
-        if self.since.elapsed() < Duration::from_secs(5) {
-            return;
-        }
-        let db = |v: f64| {
-            if v > 0.0 {
-                20.0 * (v / 32768.0).log10()
-            } else {
-                -120.0
-            }
-        };
-        let rms = if self.samples > 0 {
-            (self.sumsq / self.samples as f64).sqrt()
-        } else {
-            0.0
-        };
-        log::info!(
-            "gpt-live: 5 s: sent {} frames ({} from the mic), mic {:.0} dBFS rms / {:.0} dBFS peak, received {} packets",
-            self.sent, self.voiced, db(rms), db(f64::from(self.peak)), self.received
-        );
-        *self = Stats::new();
     }
 }

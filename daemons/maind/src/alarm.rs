@@ -106,6 +106,8 @@ pub struct Settings {
 struct Saved {
     alarms: BTreeMap<u64, Alarm>,
     next_id: u64,
+    #[serde(default)]
+    ringing_ms: BTreeMap<u64, i64>,
 }
 
 pub struct Alarms {
@@ -276,6 +278,9 @@ impl Alarms {
         }
         let result = alarm.view(id, alarm.next(now, &self.zone), &self.zone);
         saved.alarms.insert(id, alarm);
+        if p.enabled == Some(false) {
+            saved.ringing_ms.remove(&id);
+        }
         self.commit(saved)?;
         if p.enabled == Some(false) {
             self.ringing.remove(&id);
@@ -288,13 +293,22 @@ impl Alarms {
         if saved.alarms.remove(&id).is_none() {
             return Ok(false);
         }
+        saved.ringing_ms.remove(&id);
         self.commit(saved)?;
         self.ringing.remove(&id);
         Ok(true)
     }
 
     pub fn dismiss(&mut self) -> bool {
-        !std::mem::take(&mut self.ringing).is_empty()
+        if self.ringing.is_empty() {
+            return false;
+        }
+        self.ringing.clear();
+        self.saved.ringing_ms.clear();
+        let now = Instant::now();
+        self.saver.mark(now, Duration::ZERO);
+        self.persist(now);
+        true
     }
 
     pub fn ringing_since(&self) -> Option<Instant> {
@@ -302,10 +316,28 @@ impl Alarms {
     }
 
     pub fn tick(&mut self, now: Timestamp, tick: Instant, ring_for: Duration) -> bool {
-        let before = self.ringing.len();
+        // Use the wall clock only to restore the remaining time. Once running,
+        // a clock correction must not extend or cut short a signal.
+        if self.last_checked.is_none() {
+            for (&id, &start) in &self.saved.ringing_ms {
+                let age = now.as_millisecond().saturating_sub(start);
+                if age >= 0 && self.saved.alarms.contains_key(&id) {
+                    if let Some(since) = tick.checked_sub(Duration::from_millis(age as u64)) {
+                        self.ringing.insert(id, since);
+                    }
+                }
+            }
+        }
+        let before = self.saved.ringing_ms.len();
         self.ringing
             .retain(|_, since| tick.duration_since(*since) < ring_for);
         let expired = self.ringing.len() != before;
+        if expired {
+            self.saved
+                .ringing_ms
+                .retain(|id, _| self.ringing.contains_key(id));
+            self.saver.mark(tick, Duration::ZERO);
+        }
         let second = now.as_second();
         let previous = self.last_checked.replace(second);
         if previous == Some(second) {
@@ -331,6 +363,7 @@ impl Alarms {
             if at >= earliest && !ring_for.is_zero() {
                 log::info!("alarm {id} ringing");
                 self.ringing.insert(id, tick);
+                self.saved.ringing_ms.insert(id, now.as_millisecond());
             }
         }
         if changed {
@@ -394,6 +427,10 @@ mod tests {
         assert_eq!(snapshot["ringing"], json!([id]));
         assert_eq!(snapshot["alarms"][0]["enabled"], false);
         assert!(snapshot["next_alarm_ms"].is_null());
+        alarms.persist(tick);
+        let mut alarms = Alarms::load(Some(path.clone()), zone());
+        alarms.tick(at, tick, GRACE);
+        assert_eq!(alarms.snapshot(at)["ringing"], json!([id]));
         assert!(alarms.dismiss());
         alarms.persist(tick);
         let mut alarms = Alarms::load(Some(path), zone());

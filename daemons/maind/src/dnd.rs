@@ -84,6 +84,10 @@ impl Dnd {
         self.on
     }
 
+    pub fn last_scheduled(&self) -> bool {
+        self.last_scheduled.unwrap_or(false)
+    }
+
     pub fn manual(&self) -> Option<bool> {
         self.manual
     }

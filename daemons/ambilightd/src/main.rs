@@ -208,7 +208,10 @@ impl Daemon {
         self.out.deliver(&bytes, now, "ambient", || {
             ls_hal::sink::write_frame(sink.as_mut(), &bytes)
         });
-        self.last = Some(bytes);
+        if self.last.as_ref() != Some(&bytes) {
+            self.last = Some(bytes);
+            self.api.emit_with("ambient.frame", || json!(self.last));
+        }
     }
 }
 

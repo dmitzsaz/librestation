@@ -48,7 +48,7 @@ mod weather;
 mod xsearch;
 
 use assistant::{Assistant, Cmd, Input, State, Timeout};
-use audio::{Player, Sink};
+use ls_hal::playback::{handle_signals, rms, Player, Sink};
 use ls_hal::{HwMode, OutputPolicy};
 use ls_ipc::{services, socket_path, Link, LinkEvent, RpcError, Server, ServerMsg};
 use serde::{Deserialize, Serialize};
@@ -146,10 +146,6 @@ struct Config {
     /// Sound played when a conversation starts (wake word or button), like the stock
     /// "I'm listening" earcon: `builtin` (a short soft chime), a WAV file path, or "" for none.
     earcon: String,
-    /// Repeat a local three-note chime while maind reports a ringing timer.
-    timer_chime: bool,
-    /// Play a ringing wall-clock alarm, including during DND.
-    alarm_chime: bool,
     /// Wake word (microWakeWord models); off when absent.
     wake_word: Option<WakeCfg>,
 }
@@ -165,6 +161,10 @@ struct WakeCfg {
     playback_cutoff: Option<f32>,
     /// Optional threshold for closely matching peaks in both VQE outputs.
     paired_cutoff: Option<f32>,
+    /// Optional paired threshold for an isolated word after a quiet baseline.
+    quiet_paired_cutoff: Option<f32>,
+    /// Minimum rise over sustained external sound on Orion. Zero disables it.
+    background_margin_db: f32,
     /// Ignore further detections for this long.
     refractory_ms: u64,
 }
@@ -176,6 +176,8 @@ impl Default for WakeCfg {
             cutoff: None,
             playback_cutoff: None,
             paired_cutoff: None,
+            quiet_paired_cutoff: None,
+            background_margin_db: 4.0,
             refractory_ms: 2000,
         }
     }
@@ -225,8 +227,6 @@ impl Default for Config {
             scrape_timeout: None,
 
             earcon: "builtin".into(),
-            timer_chime: true,
-            alarm_chime: true,
             wake_word: None,
         }
     }
@@ -265,14 +265,9 @@ struct Place {
     tz: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChimeSource {
-    Alarm,
-    Timer(u64),
-}
-
 struct Daemon {
     cfg: Config,
+    config_path: Option<PathBuf>,
     api: Server,
     maind: Link,
     mediad: Link,
@@ -292,7 +287,6 @@ struct Daemon {
     earcon_player: Option<Player>,
     timer_ringing: Option<u64>,
     alarm_ringing: bool,
-    chime: Option<(ChimeSource, timer::Chime)>,
     /// Opt-in debug recordings (development only).
     debug: Option<debug::Debug>,
     session: Option<Box<dyn LiveSession>>,
@@ -335,10 +329,6 @@ const VOICE_OUT_RMS: f32 = 150.0;
 /// Output latency after a chunk's computed end (ALSA/PipeWire buffering) before it is surely
 /// heard; the answer counts as played this long after its last loud sample.
 const PLAYBACK_SLACK: Duration = Duration::from_millis(150);
-
-fn rms(pcm: &[i16]) -> f32 {
-    (pcm.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / pcm.len().max(1) as f32).sqrt()
-}
 
 /// Local time as people say it (the process TZ: maind's zone once known, else the system's).
 fn local_time() -> String {
@@ -404,6 +394,10 @@ impl Daemon {
             s += ". ";
         }
         s += &format!("Local time now: {}.", local_time());
+        if self.alarm_ringing {
+            s += "\n";
+            s += timer::RINGING;
+        }
         s
     }
 
@@ -449,6 +443,11 @@ impl Daemon {
         }
         let before = self.assistant.state;
         let cmds = self.assistant.input(i.clone());
+        #[cfg(feature = "wake-samples")]
+        self.wake
+            .samples
+            .busy
+            .store(self.assistant.state != State::Idle, Ordering::Release);
         if i == Input::UserSpeaking {
             self.weather = weather::Weather::default();
         } else if before == State::Speaking && self.assistant.state != State::Speaking {
@@ -457,6 +456,9 @@ impl Daemon {
         }
         if self.assistant.state != before {
             log::info!("{before:?} -> {:?} ({i:?})", self.assistant.state);
+            if before == State::Speaking && self.announcement.is_none() {
+                self.reply.finish();
+            }
             if self.announcement.is_none()
                 && (self.assistant.state == State::Connecting
                     || (self.assistant.state == State::Listening && before != State::Connecting))
@@ -482,10 +484,10 @@ impl Daemon {
     fn exec(&mut self, c: Cmd) {
         match c {
             Cmd::Ring(state) => {
-                if let Err(e) = self
-                    .maind
-                    .notify("ring.set_state", json!({ "state": state }))
-                {
+                if let Err(e) = self.maind.notify(
+                    "ring.set_state",
+                    json!({ "state": state, "conversation":self.announcement.is_none() }),
+                ) {
                     log::debug!("ring: {e}");
                 }
             }
@@ -581,6 +583,10 @@ impl Daemon {
             .unwrap_or(0) as usize)
             % self.earcon.len();
         let (pcm, rate) = self.earcon[pick].clone();
+        self.play_cue(pcm, rate);
+    }
+
+    fn play_cue(&mut self, pcm: Vec<i16>, rate: u32) {
         match Player::start(&self.sink(), rate) {
             Ok(mut p) => {
                 self.played(&pcm, rate, true);
@@ -591,45 +597,127 @@ impl Daemon {
         }
     }
 
-    fn update_chime(&mut self) {
-        let source = if self.cfg.alarm_chime && self.alarm_ringing {
-            Some(ChimeSource::Alarm)
-        } else if self.cfg.timer_chime && !self.dnd {
-            self.timer_ringing.map(ChimeSource::Timer)
-        } else {
-            None
-        };
-        if self.chime.as_ref().map(|(source, _)| *source) != source {
-            self.chime = None;
-            self.chime = source.and_then(|source| match timer::Chime::new(self.sink()) {
-                Ok(chime) => {
-                    log::info!("{source:?}: chime started");
-                    Some((source, chime))
-                }
-                Err(e) => {
-                    log::warn!("{source:?}: chime: {e}");
-                    None
-                }
-            });
+    fn turn_failed(&mut self, code: &'static str) {
+        let notify = self.announcement.is_none()
+            && !self.dnd
+            && !self.alarm_ringing
+            && self.timer_ringing.is_none()
+            && !self.earcon.is_empty()
+            && self.reply.level() != Some(0);
+        self.last_error = Some(code);
+        self.api.emit("assistant.error", json!({"code":code}));
+        self.input(Input::Closed(true));
+        if notify {
+            // A falling pair distinguishes a failed turn from the rising wake cue.
+            self.play_cue(two_notes(880., 554.37), 48_000);
         }
     }
 
-    fn sync_clock_alarm(&mut self, fallback: &Value) {
-        if self.cfg.alarm_chime {
-            let snapshot = self
-                .maind
-                .call("alarm.list", Value::Null)
-                .unwrap_or_else(|e| {
-                    if e.code != RpcError::NO_METHOD {
-                        log::warn!("alarm.list: {e}");
-                    }
-                    fallback.clone()
-                });
-            self.alarm_ringing = snapshot["ringing"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty());
+    fn set_alarm_ringing(&mut self, ringing: bool) {
+        // Keep detecting weak voiced speech in the gaps. A ringing alarm
+        // should only suppress automatic whisper hints and attenuation.
+        self.reply.config.whisper = self.cfg.reply.whisper && !ringing;
+        if self.alarm_ringing != ringing && self.announcement.is_none() {
+            if let Some(s) = &mut self.session {
+                let context = if ringing {
+                    timer::RINGING
+                } else {
+                    "The clock alarm sound has stopped. This alone does not confirm dismissal and requires no response."
+                };
+                s.append(context, Channel::Silent, None);
+            }
         }
-        self.update_chime();
+        self.alarm_ringing = ringing;
+    }
+
+    fn sync_clock_alarm(&mut self, snapshot: &Value) {
+        self.set_alarm_ringing(
+            snapshot["ringing"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+        );
+    }
+
+    fn sync_timer(&mut self) {
+        self.timer_ringing = self
+            .maind
+            .call("timer.list", Value::Null)
+            .ok()
+            .and_then(|v| v["ringing"]["id"].as_u64());
+    }
+
+    fn sync_geo(&mut self) {
+        if let Ok(v) = self.maind.call("geo.get", Value::Null) {
+            let s = |x: &Value| x.as_str().map(str::to_string);
+            let place = Place {
+                city: s(&v["geo"]["city"]),
+                country: s(&v["geo"]["country"]),
+                tz: s(&v["tz"]),
+            };
+            if let Some(tz) = place
+                .tz
+                .as_deref()
+                .filter(|tz| self.place.tz.as_deref() != Some(*tz))
+            {
+                set_tz(tz);
+            }
+            tools::clock::set_home_zone(s(&v["geo"]["timezone"]));
+            self.place = place;
+        }
+    }
+
+    fn settings(&self) -> Value {
+        json!({"assistant_voice":self.cfg.voice,"assistant_language":self.cfg.language,
+            "assistant_focus":self.cfg.focus_mode,"assistant_idle_ms":self.cfg.idle_close_ms})
+    }
+
+    fn set_settings(&mut self, p: &Value) -> ls_ipc::RpcResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Patch {
+            assistant_voice: Option<String>,
+            assistant_language: Option<String>,
+            assistant_focus: Option<String>,
+            assistant_idle_ms: Option<u32>,
+        }
+        let patch: Patch = ls_ipc::params(p)?;
+        let voice = patch
+            .assistant_voice
+            .unwrap_or_else(|| self.cfg.voice.clone());
+        let lang = patch
+            .assistant_language
+            .unwrap_or_else(|| self.cfg.language.clone());
+        let focus = patch
+            .assistant_focus
+            .unwrap_or_else(|| self.cfg.focus_mode.clone());
+        let idle = patch.assistant_idle_ms.unwrap_or(self.cfg.idle_close_ms);
+        if voice.is_empty()
+            || voice.len() > 32
+            || !voice.bytes().all(|b| b.is_ascii_alphanumeric())
+            || lang.trim().is_empty()
+            || lang.len() > 40
+            || lang.chars().any(char::is_control)
+            || !matches!(focus.as_str(), "duck" | "pause")
+            || !(1000..=60000).contains(&idle)
+        {
+            return Err(RpcError::bad_params("invalid assistant settings"));
+        }
+        ls_ipc::save_settings(
+            self.config_path.as_deref(),
+            &[
+                ("voice", json!(voice)),
+                ("language", json!(lang)),
+                ("focus_mode", json!(focus)),
+                ("idle_close_ms", json!(idle)),
+            ],
+        )?;
+        self.cfg.voice = voice;
+        self.cfg.language = lang;
+        self.cfg.focus_mode = focus;
+        self.cfg.idle_close_ms = idle;
+        self.factory
+            .configure(&self.cfg.voice, instructions(&self.cfg));
+        Ok(self.settings())
     }
 
     fn open_session(&mut self) {
@@ -756,6 +844,10 @@ impl Daemon {
 
     fn delegation(&mut self, id: String, text: String) {
         if !self.handled_ids.insert(id.clone()) {
+            return;
+        }
+        if self.assistant.readback_only() {
+            log::warn!("voice: ignored a delegation during result readback");
             return;
         }
         log::info!("delegation {id}: {text}");
@@ -890,9 +982,11 @@ impl Daemon {
     }
 
     fn tick(&mut self, now: Instant) {
-        if let Some((_, chime)) = &mut self.chime {
-            chime.tick(now);
-        } else if self.assistant.can_announce(self.dnd) && now >= self.next_announcement {
+        if !self.alarm_ringing
+            && self.timer_ringing.is_none()
+            && self.assistant.can_announce(self.dnd)
+            && now >= self.next_announcement
+        {
             if let Some(outcome) = self.mcp.take_notice() {
                 self.next_announcement = now + Duration::from_secs(15);
                 self.api
@@ -949,6 +1043,11 @@ impl Daemon {
                     }
                 }
                 SessionEvent::UserSpeaking => self.input(Input::UserSpeaking),
+                SessionEvent::InputProgress => {
+                    if self.announcement.is_none() {
+                        self.assistant.input_progress(now);
+                    }
+                }
                 SessionEvent::UserTurn(t) => {
                     if self.assistant.state == State::Listening && !self.assistant.user_speaking() {
                         // Some turns arrive without a preceding user turn.created.
@@ -1011,7 +1110,12 @@ impl Daemon {
                     // Use the original level for turn timing, even on quiet replies.
                     self.played(&pcm, rate, loud);
                     if self.announcement.is_none() {
-                        self.reply.process(&mut pcm, rate, level);
+                        self.reply.process(
+                            &mut pcm,
+                            rate,
+                            level,
+                            self.assistant.state == State::Speaking,
+                        );
                     }
                     if let Some(p) = &mut self.player {
                         if loud {
@@ -1019,7 +1123,7 @@ impl Daemon {
                         }
                         p.enqueue_reply(pcm, loud);
                     }
-                    if loud && self.assistant.state != State::Speaking {
+                    if loud {
                         self.input(Input::AnswerAudio);
                     }
                 }
@@ -1057,9 +1161,34 @@ impl Daemon {
         ) {
             match reason {
                 Timeout::Idle => log::info!("conversation idle, closing"),
-                Timeout::Answer => log::warn!("no answer in time ({:?})", self.assistant.state),
+                Timeout::RequestReadback => {
+                    log::warn!(
+                        "voice: completed delegation still silent, requesting readback once"
+                    );
+                    if let Some(s) = &mut self.session {
+                        s.append(
+                            "Speak only the result already supplied for the last completed delegation, in the user's language. Never delegate or repeat the action. If the result is unavailable, say you could not read it out.",
+                            Channel::Speak, None,
+                        );
+                    }
+                    return;
+                }
+                Timeout::ReadbackFailed => {
+                    log::warn!("voice: no audio after result readback");
+                    return self.turn_failed("result_not_spoken");
+                }
+                Timeout::Answer => {
+                    log::warn!("no answer in time ({:?})", self.assistant.state);
+                    if self.assistant.state == State::Thinking {
+                        return self.turn_failed("no_answer");
+                    }
+                }
                 Timeout::UserSilence | Timeout::UserTurnLimit => {
-                    log::warn!("unfinished user turn, closing ({reason:?})")
+                    log::warn!(
+                        "unfinished user turn, closing ({reason:?}) transcription_started={}",
+                        self.assistant.transcription_started()
+                    );
+                    return self.turn_failed("unfinished_user_turn");
                 }
             }
             self.input(Input::IdleTimeout);
@@ -1098,28 +1227,28 @@ fn load_earcons(spec: &str) -> Vec<(Vec<i16>, u32)> {
     load_earcon(spec).into_iter().collect()
 }
 
+fn two_notes(first: f32, second: f32) -> Vec<i16> {
+    let rate = 48_000.0;
+    let n = (rate * 0.22) as usize;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / rate;
+            let (f, t0) = if t < 0.09 {
+                (first, 0.0)
+            } else {
+                (second, 0.09)
+            };
+            let lt = t - t0;
+            let env = (lt / 0.004).min(1.0) * (-lt / 0.045).exp();
+            (0.25 * env * (2.0 * std::f32::consts::PI * f * t).sin() * 32767.0) as i16
+        })
+        .collect()
+}
+
 fn load_earcon(spec: &str) -> Option<(Vec<i16>, u32)> {
     match spec {
         "" => None,
-        "builtin" => {
-            let rate = 48_000.0;
-            let n = (rate * 0.22) as usize;
-            let pcm = (0..n)
-                .map(|i| {
-                    let t = i as f32 / rate;
-                    let (f, t0) = if t < 0.09 {
-                        (880.0, 0.0)
-                    } else {
-                        (1318.5, 0.09)
-                    };
-                    let lt = t - t0;
-                    // Fast attack, exponential decay per note.
-                    let env = (lt / 0.004).min(1.0) * (-lt / 0.045).exp();
-                    (0.25 * env * (2.0 * std::f32::consts::PI * f * t).sin() * 32767.0) as i16
-                })
-                .collect();
-            Some((pcm, 48_000))
-        }
+        "builtin" => Some((two_notes(880., 1318.5), 48_000)),
         path => match ls_hal::wav::read_file(path) {
             Ok(w) => {
                 let ch = w.spec.channels.max(1) as usize;
@@ -1177,7 +1306,7 @@ fn instructions(cfg: &Config) -> String {
          - Never mention delegation, the client, channels or context messages.",
         lang = cfg.language,
         style = if cfg.reply.enabled && cfg.reply.whisper {
-            "- When the user whispers, answer in a soft breathy whisper for that turn. Use a normal clear voice for quiet or distant voiced speech. Never describe the change.\n"
+            "- Speak clearly at normal volume, including short confirmations and replies to quiet or distant speech. Only whisper for a turn when the speaker explicitly signals a detected whisper or the user requests it. Resume normal speech on the next turn. Never describe the change.\n"
         } else { "" },
         timer = timer::VOICE,
         alarm = timer::ALARM_VOICE,
@@ -1240,35 +1369,6 @@ fn music_via_daemon(method: &str, params: &Value) -> Option<Result<Value, String
     None
 }
 
-/// SIGTERM/SIGINT (supervise.sh --stop, a deploy, Ctrl-C): close the speakers before exiting.
-/// A process that dies with a playback device open leaves the speaker dmix (shared with TIDAL)
-/// dead for whoever opens it next.
-fn handle_signals() {
-    // SAFETY: signal-mask calls on a local set, made before any other thread exists, so every
-    // thread inherits the mask and only `sigwait` below ever receives these signals.
-    let set = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        set
-    };
-    let spawned = std::thread::Builder::new()
-        .name("signals".into())
-        .spawn(move || {
-            let mut sig: libc::c_int = 0;
-            // SAFETY: waits on the signal set blocked above.
-            unsafe { libc::sigwait(&set, &mut sig) };
-            log::info!("signal {sig}: closing the speakers, exiting");
-            audio::shutdown_playback(Duration::from_secs(1));
-            std::process::exit(0);
-        });
-    if let Err(e) = spawned {
-        log::error!("signal thread: {e}");
-    }
-}
-
 /// Rear light commands need no event subscription. Reconnect for each request.
 fn ambient_call(method: &str, params: Value) -> Result<Value, String> {
     let client = ls_ipc::Client::connect(socket_path(services::AMBILIGHTD), |_| {}, || {})
@@ -1282,18 +1382,19 @@ fn main() {
     ls_ipc::init_logging("llmd");
     handle_signals();
     let args: Vec<String> = std::env::args().collect();
-    let cfg: Config = match args
+    let config_path = args
         .iter()
         .position(|a| a == "--config")
         .and_then(|i| args.get(i + 1))
-    {
+        .map(PathBuf::from);
+    let cfg: Config = match config_path.as_ref() {
         Some(p) => match std::fs::read_to_string(p)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
         {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("llmd: {p}: {e}");
+                eprintln!("llmd: {}: {e}", p.display());
                 std::process::exit(2);
             }
         },
@@ -1306,8 +1407,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // `llmd music <method> [params] [--config f]`: the music tools' calls by hand, through the
-    // same tidal-connect-ng controller llmd uses (`tcng_socket`, default /tmp/tisoc-controller).
+    // `llmd music <method> [params] [--config f]`: run the same music tools as a voice session.
     if args.get(1).map(String::as_str) == Some("music") {
         let Some(method) = args.get(2).filter(|m| !m.starts_with("--")) else {
             eprintln!("usage: llmd music <music.search|music.play|...|media.command|media.status> [json] [--config f]");
@@ -1399,6 +1499,7 @@ fn main() {
             "dnd.".into(),
             "timer.".into(),
             "alarm.changed".into(),
+            "geo.changed".into(),
         ],
         tx.clone(),
         Msg::Maind,
@@ -1529,6 +1630,7 @@ fn main() {
     let mut reply_config = cfg.reply.clone();
     reply_config.enabled &= mic_rate == 16_000;
     let mut d = Daemon {
+        config_path,
         reply: reply::Reply::new(reply_config),
         wake,
         speech_input: audio::SpeechInput::default(),
@@ -1552,7 +1654,6 @@ fn main() {
         earcon_player: None,
         timer_ringing: None,
         alarm_ringing: false,
-        chime: None,
         session: None,
         gen: 0,
         player: None,
@@ -1587,10 +1688,16 @@ fn main() {
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
                 let r = match req.method.as_str() {
                     "mcp.status" => Ok(d.mcp.status()),
+                    #[cfg(feature = "wake-samples")]
+                    "wake.samples.status" => Ok(d.wake.samples.status()),
                     "mcp.reload" => d.mcp.reload().map_err(RpcError::refused),
+                    "settings.get" => Ok(d.settings()),
+                    "settings.set" => d.set_settings(&req.params),
                     "assistant.status" => Ok(json!({
                         "state": d.assistant.state,
                         "user_speaking": d.assistant.user_speaking(),
+                        "transcription_started": d.assistant.transcription_started(),
+                        "readback_only": d.assistant.readback_only(),
                         "wake": *d.wake.status.lock().unwrap(),
                         "reply": d.reply.status,
                         "focus": d.focus_token.map(|(_, t)| t),
@@ -1657,20 +1764,11 @@ fn main() {
                 "assistant.cancel" => d.input(Input::Cancel),
                 "volume.changed" => d.volume(&e.data),
                 "mic.muted" => d.input(Input::MicMuted(e.data["muted"].as_bool().unwrap_or(false))),
-                "timer.finished" => {
-                    d.timer_ringing = e.data["id"].as_u64();
-                    d.update_chime();
-                }
-                "timer.dismissed" => {
-                    if d.timer_ringing == e.data["id"].as_u64() {
-                        d.timer_ringing = None;
-                        d.update_chime();
-                    }
-                }
+                "timer.finished" | "timer.dismissed" => d.sync_timer(),
+                "geo.changed" => d.sync_geo(),
                 "alarm.changed" => d.sync_clock_alarm(&e.data),
                 "dnd.changed" => {
                     d.dnd = e.data["on"] != false;
-                    d.update_chime();
                     if d.dnd && d.announcement.is_some() {
                         d.input(Input::Cancel);
                     }
@@ -1688,29 +1786,11 @@ fn main() {
                     .maind
                     .call("dnd.get", Value::Null)
                     .is_ok_and(|v| v["on"] == false);
-                d.timer_ringing = d
-                    .maind
-                    .call("timer.list", Value::Null)
-                    .ok()
-                    .and_then(|v| v["ringing"]["id"].as_u64());
-                d.sync_clock_alarm(&Value::Null);
-                if let Ok(v) = d.maind.call("geo.get", Value::Null) {
-                    let s = |x: &Value| x.as_str().map(str::to_string);
-                    let place = Place {
-                        city: s(&v["geo"]["city"]),
-                        country: s(&v["geo"]["country"]),
-                        tz: s(&v["tz"]),
-                    };
-                    if let Some(tz) = place
-                        .tz
-                        .as_deref()
-                        .filter(|tz| d.place.tz.as_deref() != Some(*tz))
-                    {
-                        set_tz(tz);
-                    }
-                    tools::clock::set_home_zone(s(&v["geo"]["timezone"]));
-                    d.place = place;
+                d.sync_timer();
+                if let Ok(snapshot) = d.maind.call("alarm.list", Value::Null) {
+                    d.sync_clock_alarm(&snapshot);
                 }
+                d.sync_geo();
                 // maind (re)started, or llmd did: show what the assistant is doing now.
                 let ring = match d.assistant.state {
                     State::Idle => "idle",
@@ -1718,7 +1798,10 @@ fn main() {
                     State::Thinking => "processing",
                     State::Speaking => "speaking",
                 };
-                let _ = d.maind.notify("ring.set_state", json!({ "state": ring }));
+                let _ = d.maind.notify(
+                    "ring.set_state",
+                    json!({ "state": ring, "conversation":d.announcement.is_none() }),
+                );
             }
             Ok(Msg::Mediad(LinkEvent::Disconnected)) => {
                 // The token died with its connection (numbers get reused after a restart). The
@@ -1742,8 +1825,7 @@ fn main() {
             Ok(Msg::Maind(LinkEvent::Disconnected)) => {
                 d.dnd = true;
                 d.timer_ringing = None;
-                d.alarm_ringing = false;
-                d.update_chime();
+                d.set_alarm_ringing(false);
                 if d.announcement.is_some() {
                     d.input(Input::Cancel);
                 }
@@ -1786,8 +1868,7 @@ mod persona_tests {
         assert_eq!(persona(&cfg), "");
         cfg.assistant_name = Some("Мойша".into());
         cfg.assistant_gender = Some("male".into());
-        let p = persona(&cfg);
-        assert!(p.contains("Your name is Мойша.") && p.contains("masculine"));
-        assert!(instructions(&cfg).contains("Мойша"));
+        let prompt = instructions(&cfg);
+        assert!(prompt.contains("Мойша") && prompt.contains("masculine"));
     }
 }

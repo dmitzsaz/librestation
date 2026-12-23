@@ -12,7 +12,32 @@ use std::time::{Duration, Instant};
 struct UserSpeech {
     started: Instant,
     last_active: Instant,
+    last_progress: Option<Instant>,
     loud_samples: usize,
+}
+
+impl UserSpeech {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last_active: now,
+            last_progress: None,
+            loud_samples: 0,
+        }
+    }
+
+    fn last_evidence(&self) -> Instant {
+        self.last_progress
+            .unwrap_or(self.started)
+            .max(self.last_active)
+    }
+}
+
+/// A tool already returned. The short spoken preamble may still be playing.
+#[derive(Default)]
+struct Delivery {
+    preamble: bool,
+    quiet_since: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +45,8 @@ pub enum Timeout {
     Idle,
     UserSilence,
     UserTurnLimit,
+    RequestReadback,
+    ReadbackFailed,
     Answer,
 }
 
@@ -77,6 +104,8 @@ pub struct Assistant {
     answer_done: bool,
     pending_delegations: u32,
     speech: Option<UserSpeech>,
+    delivery: Option<Delivery>,
+    readback_only: bool,
     waiting_since: Option<Instant>,
 }
 
@@ -84,6 +113,8 @@ impl Assistant {
     fn end(&mut self, error: bool) -> Vec<Cmd> {
         self.state = State::Idle;
         self.pending_delegations = 0;
+        self.delivery = None;
+        self.readback_only = false;
         self.speech = None;
         self.waiting_since = None;
         vec![
@@ -120,8 +151,30 @@ impl Assistant {
         self.speech.is_some()
     }
 
-    /// Observe the selected, gained network microphone. After two seconds of
-    /// quiet, send digital silence in place of low background noise to help
+    pub fn input_progress(&mut self, now: Instant) {
+        if self.state != State::Listening || self.pending_delegations != 0 {
+            return;
+        }
+        // The first fragment can precede turn.created. Only the time is useful.
+        let speech = self.speech.get_or_insert_with(|| UserSpeech::new(now));
+        if speech.last_progress.is_none() {
+            log::info!("voice: input transcription started");
+        }
+        speech.last_progress = Some(now);
+    }
+
+    pub fn transcription_started(&self) -> bool {
+        self.speech
+            .as_ref()
+            .is_some_and(|s| s.last_progress.is_some())
+    }
+
+    pub fn readback_only(&self) -> bool {
+        self.readback_only
+    }
+
+    /// Observe the selected, gained network microphone. After a short pause,
+    /// send digital silence in place of low background noise to help
     /// the remote VAD end the turn. Pass returning speech from its first block.
     pub fn quiet_mic(&mut self, now: Instant, pcm: &[i16], rate: u32) -> bool {
         let Some(speech) = &mut self.speech else {
@@ -136,7 +189,9 @@ impl Assistant {
             return false;
         }
         speech.loud_samples = 0;
-        now.duration_since(speech.last_active) >= Duration::from_secs(2)
+        // Give the remote endpointer more than one second of clean silence
+        // within our three-second limit. Recognition lag must not delay this.
+        now.duration_since(speech.last_active) >= Duration::from_millis(800)
     }
 
     pub fn timeout(
@@ -149,12 +204,28 @@ impl Assistant {
     ) -> Option<Timeout> {
         if playing || typed || self.pending_delegations != 0 {
             self.waiting_since = None;
+            if let Some(d) = &mut self.delivery {
+                d.quiet_since = None;
+            }
             return None;
+        }
+        if let Some(d) = &mut self.delivery {
+            let elapsed = now.duration_since(*d.quiet_since.get_or_insert(now));
+            if elapsed < Duration::from_secs(3) {
+                return None;
+            }
+            if self.readback_only {
+                return Some(Timeout::ReadbackFailed);
+            }
+            self.readback_only = true;
+            d.preamble = false;
+            d.quiet_since = Some(now);
+            return Some(Timeout::RequestReadback);
         }
         match self.state {
             State::Listening => {
                 if let Some(speech) = &self.speech {
-                    if now.duration_since(speech.last_active) >= Duration::from_secs(3) {
+                    if now.duration_since(speech.last_evidence()) >= Duration::from_secs(3) {
                         return Some(Timeout::UserSilence);
                     }
                     // Continuous noise can also hold the local energy detector open.
@@ -180,6 +251,13 @@ impl Assistant {
     pub fn input(&mut self, i: Input) -> Vec<Cmd> {
         use Input::*;
         use State::*;
+        if i == UserSpeaking
+            || (i == Activate && self.state != Thinking)
+            || (i == UserTurn && self.state == Listening)
+        {
+            self.delivery = None;
+            self.readback_only = false;
+        }
         match (self.state, i) {
             (_, MicMuted(m)) => {
                 self.mic_muted = m;
@@ -221,19 +299,20 @@ impl Assistant {
                 }
                 c.extend(self.go(Listening));
                 self.waiting_since = None;
-                self.speech.get_or_insert_with(|| {
-                    let now = Instant::now();
-                    UserSpeech {
-                        started: now,
-                        last_active: now,
-                        loud_samples: 0,
-                    }
-                });
+                self.speech
+                    .get_or_insert_with(|| UserSpeech::new(Instant::now()));
                 c
             }
             (Listening, UserTurn) => self.go(Thinking),
-            (_, AssistantSpeaking) | (_, AnswerAudio) => {
-                if self.state != Speaking {
+            (_, event @ (AssistantSpeaking | AnswerAudio)) => {
+                if event == AssistantSpeaking {
+                    if let Some(d) = &mut self.delivery {
+                        d.preamble = false;
+                    }
+                } else if self.delivery.as_ref().is_some_and(|d| !d.preamble) {
+                    self.delivery = None;
+                }
+                if self.state != Speaking || event == AssistantSpeaking {
                     self.answer_done = false;
                 }
                 self.go(Speaking)
@@ -244,21 +323,31 @@ impl Assistant {
             }
             (Speaking, PlaybackFinished) if self.answer_done => {
                 self.answer_done = false;
-                self.go(if self.pending_delegations > 0 {
+                if let Some(d) = &mut self.delivery {
+                    d.preamble = false;
+                }
+                self.go(if self.pending_delegations > 0 || self.delivery.is_some() {
                     Thinking
                 } else {
                     Listening
                 })
             }
             (_, DelegationStarted) => {
+                self.delivery = None;
                 self.pending_delegations += 1;
                 if self.state == Listening {
                     return self.go(Thinking);
                 }
                 vec![]
             }
-            (_, DelegationDone) => {
-                self.pending_delegations = self.pending_delegations.saturating_sub(1);
+            (_, DelegationDone) if self.pending_delegations != 0 => {
+                self.pending_delegations -= 1;
+                if self.pending_delegations == 0 && matches!(self.state, Speaking | Thinking) {
+                    self.delivery = Some(Delivery {
+                        preamble: self.state == Speaking,
+                        ..Delivery::default()
+                    });
+                }
                 vec![]
             }
             (Listening, IdleTimeout) if self.pending_delegations == 0 => self.end(false),
@@ -299,15 +388,16 @@ mod tests {
         let (mut a, t) = talking();
         let at = |ms| t + Duration::from_millis(ms);
         let background = [65; 512]; // -54 dBFS
-        assert!(!a.quiet_mic(at(1000), &background, 16000));
-        assert!(a.quiet_mic(at(2000), &background, 16000));
+        assert!(!a.quiet_mic(at(799), &background, 16000));
+        assert!(a.quiet_mic(at(800), &background, 16000));
         // A click and a repeated start do not keep the session alive.
         assert!(!a.quiet_mic(at(2500), &[1024; 512], 16000));
         a.input(UserSpeaking);
         assert!(a.quiet_mic(at(2600), &background, 16000));
         assert_eq!(timeout(&mut a, at(2999)), None);
         assert_eq!(timeout(&mut a, at(3000)), Some(Timeout::UserSilence));
-        let c = a.input(IdleTimeout);
+        let c = a.input(Closed(true));
+        assert!(c.contains(&Cmd::Ring("error")));
         assert!(c.contains(&Cmd::ReleaseFocus) && c.contains(&Cmd::CloseSession));
         assert!(!a.user_speaking());
         assert!(a.input(Activate).contains(&Cmd::OpenSession));
@@ -315,6 +405,121 @@ mod tests {
         assert!(!a.quiet_mic(at(4000), &background, 16000));
         assert_eq!(timeout(&mut a, at(4000)), None);
         assert_eq!(timeout(&mut a, at(7000)), Some(Timeout::Idle));
+    }
+
+    #[test]
+    fn third_request_after_two_tools_gets_time_for_recognition() {
+        let (mut a, t) = talking();
+        for _ in 0..2 {
+            a.input(DelegationStarted);
+            a.input(UserTurn);
+            a.input(AssistantSpeaking);
+            a.input(AssistantTurn);
+            a.input(PlaybackFinished);
+            a.input(DelegationDone);
+            a.input(AssistantSpeaking);
+            a.input(AnswerAudio);
+            a.input(AssistantTurn);
+            a.input(PlaybackFinished);
+            assert_eq!(a.state, State::Listening);
+            assert!(!a.transcription_started());
+            a.input(UserSpeaking);
+        }
+        a.input_progress(t + Duration::from_millis(2600));
+        assert!(a.transcription_started());
+        assert_eq!(timeout(&mut a, t + Duration::from_secs(3)), None);
+        assert!(a.quiet_mic(t + Duration::from_secs(3), &[32; 512], 16000));
+        // The real completion can now arrive after the old silent cutoff.
+        assert_eq!(a.input(UserTurn), vec![Cmd::Ring("processing")]);
+        assert!(!a.transcription_started());
+        a.input_progress(t + Duration::from_secs(4));
+        assert!(!a.user_speaking());
+        assert_eq!(a.input(DelegationStarted), vec![]);
+        assert_eq!(a.delegations(), 1);
+    }
+
+    #[test]
+    fn progress_before_created_is_bounded_and_never_delegates() {
+        let mut a = Assistant::default();
+        let t = Instant::now();
+        a.input(Activate);
+        a.input(Ready);
+        a.input_progress(t);
+        a.input(UserSpeaking);
+        a.input_progress(t + Duration::from_secs(1));
+        assert_eq!(timeout(&mut a, t + Duration::from_millis(3999)), None);
+        assert_eq!(
+            timeout(&mut a, t + Duration::from_secs(4)),
+            Some(Timeout::UserSilence)
+        );
+        assert_eq!(a.state, State::Listening);
+        assert_eq!(a.delegations(), 0);
+        a.input_progress(t + Duration::from_secs(60));
+        assert_eq!(
+            timeout(&mut a, t + Duration::from_secs(60)),
+            Some(Timeout::UserTurnLimit)
+        );
+    }
+
+    #[test]
+    fn silent_completed_result_gets_one_readback_without_another_action() {
+        let (mut a, t) = talking();
+        a.input(DelegationStarted);
+        assert_eq!(timeout(&mut a, t + Duration::from_secs(20)), None);
+        a.input(DelegationDone);
+        let at = |s: u64| t + Duration::from_secs(20 + s);
+        assert_eq!(timeout(&mut a, at(0)), None);
+        // Control events without real audio do not satisfy the watchdog.
+        a.input(AssistantSpeaking);
+        a.input(AssistantTurn);
+        a.input(PlaybackFinished);
+        assert_eq!(a.state, State::Thinking);
+        assert_eq!(timeout(&mut a, at(3)), Some(Timeout::RequestReadback));
+        assert!(a.readback_only());
+        assert_eq!(a.delegations(), 0);
+        assert_eq!(timeout(&mut a, at(5)), None);
+        assert_eq!(timeout(&mut a, at(6)), Some(Timeout::ReadbackFailed));
+        a.input(Closed(true));
+        assert!(!a.readback_only());
+    }
+
+    #[test]
+    fn new_speech_cancels_a_pending_readback() {
+        let (mut a, t) = talking();
+        a.input(DelegationStarted);
+        a.input(DelegationDone);
+        assert_eq!(timeout(&mut a, t), None);
+        a.input(UserSpeaking);
+        a.input_progress(t + Duration::from_secs(2));
+        assert_eq!(timeout(&mut a, t + Duration::from_secs(3)), None);
+        assert!(!a.readback_only());
+        assert!(a.user_speaking());
+    }
+
+    #[test]
+    fn preamble_is_not_the_result_and_barge_in_cancels_the_reminder() {
+        let (mut a, t) = talking();
+        a.input(DelegationStarted);
+        a.input(AssistantSpeaking);
+        a.input(DelegationDone);
+        a.input(AnswerAudio);
+        a.input(AssistantTurn);
+        let at = |s| t + Duration::from_secs(s);
+        assert_eq!(
+            a.timeout(at(6), true, false, Duration::ZERO, Duration::ZERO),
+            None
+        );
+        a.input(PlaybackFinished);
+        assert_eq!(a.state, State::Thinking);
+        assert_eq!(timeout(&mut a, at(7)), None);
+        assert_eq!(timeout(&mut a, at(10)), Some(Timeout::RequestReadback));
+        a.input(AssistantSpeaking);
+        a.input(AnswerAudio);
+        assert_eq!(timeout(&mut a, at(14)), None);
+        assert!(a.readback_only());
+        a.input(UserSpeaking);
+        assert!(!a.readback_only());
+        assert_eq!(a.state, State::Listening);
     }
 
     #[test]

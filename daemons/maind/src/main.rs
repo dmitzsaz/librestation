@@ -8,6 +8,7 @@
 
 mod alarm;
 mod brightness;
+mod chime;
 mod config;
 mod display;
 mod dnd;
@@ -22,6 +23,7 @@ mod tzdb;
 mod voice;
 mod volume;
 
+use chime::{Chime, ChimeSource};
 use config::Config;
 use display::Compositor;
 use gestures::{Combo, Gesture, Gestures};
@@ -31,6 +33,7 @@ use ls_hal::frame::{RingFrame, ScreenFrame};
 use ls_hal::input::{self as hin, DevKind, RawEvent};
 use ls_hal::light::{IioLight, LightSensor, SimLight};
 use ls_hal::mixer::{AmixerCli, Mixer, ReadOnlyMixer, SimMixer, MASTER};
+use ls_hal::playback::Sink;
 use ls_hal::sink::{self, FrameSink};
 use ls_hal::{gfx, HwMode};
 use ls_ipc::{
@@ -68,6 +71,8 @@ struct Sim {
 
 struct Maind {
     cfg: Config,
+    config_path: Option<PathBuf>,
+    last_dnd: Option<(bool, Option<bool>, bool)>,
     api: Server,
     volume: volume::Volume,
     compositor: Compositor,
@@ -94,6 +99,8 @@ struct Maind {
     volume_saver: ls_ipc::Saver,
     /// Connection that set a non-idle assistant ring state.
     assistant_owner: Option<u64>,
+    conversation_since: Option<Instant>,
+    chime: Option<Chime>,
     timers_saver: ls_ipc::Saver,
     /// Startup volume restore failed: retry at this time.
     volume_restore_at: Option<Instant>,
@@ -110,8 +117,6 @@ struct Maind {
     dnd: dnd::Dnd,
     timers: timer::Timers,
     alarms: alarm::Alarms,
-    /// The timer that ran out and is ringing, and since when.
-    ringing: Option<(timer::Timer, Instant)>,
     /// Touch-ring volume remainder in 1/1000.
     ring_acc: i32,
 }
@@ -124,31 +129,6 @@ struct SavedVolume {
 
 extern "C" {
     fn tzset();
-}
-
-/// Black frames on every LED framebuffer. The rear light belongs to `ambilightd`: it is left
-/// alone while `ambilightd` answers on its socket (it keeps its own state).
-fn blank_leds() {
-    let ambilightd_up =
-        std::os::unix::net::UnixStream::connect(socket_path(services::AMBILIGHTD)).is_ok();
-    for (name, len) in [
-        (sink::FB_NAME_SCREEN, 756),
-        (sink::FB_NAME_RING, 108),
-        (sink::FB_NAME_AMBIENT, 72),
-    ] {
-        if name == sink::FB_NAME_AMBIENT && ambilightd_up {
-            log::info!("blank: rear light left to ambilightd");
-            continue;
-        }
-        let Some(path) = sink::find_fb(name) else {
-            log::warn!("blank: no framebuffer {name:?}");
-            continue;
-        };
-        match sink::FbSink::new(&path, len).write(&vec![0u8; len]) {
-            Ok(()) => log::info!("blank: {name} ({})", path.display()),
-            Err(e) => log::warn!("blank {}: {e}", path.display()),
-        }
-    }
 }
 
 /// `out = 255 · (in / 255)^gamma`, keeping 0 → 0, 255 → 255, and any lit pixel lit.
@@ -309,10 +289,7 @@ impl Maind {
                 self.dismiss_timer("button");
                 Ok(())
             }
-            Some(("timer", "cancel")) => {
-                self.cancel_timers(None);
-                Ok(())
-            }
+            Some(("timer", "cancel")) => self.cancel_timers(None).map(|_| ()),
             Some(("volume", "up")) => {
                 self.step_volume(now, 1);
                 Ok(())
@@ -372,9 +349,67 @@ impl Maind {
         }
     }
 
+    fn settings(&self) -> Value {
+        json!({"time_format":self.cfg.display.time_format,"dnd_schedule":self.cfg.dnd.schedule})
+    }
+
+    fn set_settings(&mut self, now: Instant, p: &Value) -> RpcResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Patch {
+            time_format: Option<config::TimeFormat>,
+            dnd_schedule: Option<Vec<config::DndWindow>>,
+        }
+        let patch: Patch = params(p)?;
+        let format = patch.time_format.unwrap_or(self.cfg.display.time_format);
+        let schedule = patch
+            .dnd_schedule
+            .as_ref()
+            .unwrap_or(&self.cfg.dnd.schedule);
+        let valid = |time: &str| {
+            time.len() == 5
+                && time.as_bytes()[2] == b':'
+                && time
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| i == 2 || b.is_ascii_digit())
+                && dnd::parse_hhmm(time).is_some()
+        };
+        if patch.dnd_schedule.is_some()
+            && (schedule.len() > 8
+                || schedule
+                    .iter()
+                    .any(|w| !valid(&w.from) || !valid(&w.to) || w.from == w.to))
+        {
+            return Err(RpcError::bad_params("invalid DND schedule"));
+        }
+        if *schedule == self.cfg.dnd.schedule && format == self.cfg.display.time_format {
+            return Ok(self.settings());
+        }
+        ls_ipc::save_settings(
+            self.config_path.as_deref(),
+            &[
+                ("display.time_format", json!(format)),
+                ("dnd.schedule", json!(schedule)),
+            ],
+        )?;
+        self.cfg.display.time_format = format;
+        if *schedule != self.cfg.dnd.schedule {
+            let old = self.dnd.on();
+            self.dnd = dnd::Dnd::new(schedule);
+            self.cfg.dnd.schedule = schedule.clone();
+            self.dnd.update(self.local_minute());
+            self.last_dnd = None;
+            self.dnd_changed(now, (old != self.dnd.on()).then_some(self.dnd.on()), false);
+        }
+        Ok(self.settings())
+    }
+
     fn handle(&mut self, client: u64, method: &str, p: &Value) -> RpcResult {
         let now = Instant::now();
         match method {
+            "settings.get" => Ok(self.settings()),
+            "settings.set" => self.set_settings(now, p),
             "volume.get" => Ok(json!(self.volume.state())),
             "volume.set" => {
                 #[derive(Deserialize)]
@@ -448,7 +483,7 @@ impl Maind {
                     _ => return Err(RpcError::bad_params("art or pixels required")),
                 };
                 self.compositor
-                    .show(p.lease, client, frame)
+                    .show(now, p.lease, client, frame)
                     .map_err(RpcError::refused)?;
                 Ok(Value::Null)
             }
@@ -473,17 +508,29 @@ impl Maind {
                 let p: P = params(p)?;
                 Ok(json!({ "released": self.compositor.release(p.lease, client) }))
             }
+            "display.frame" => Ok(self.frame()),
             "display.get" => Ok(json!({
                 "owner": self.compositor.owner(),
                 "ascii": self.last_screen.as_ref().map(|f| f.to_ascii()),
+                "px": self.last_screen.as_ref().map(|f| f.px.to_vec()),
             })),
             "ring.set_state" => {
                 #[derive(Deserialize)]
                 struct P {
                     state: AssistantState,
+                    #[serde(default = "yes")]
+                    conversation: bool,
                 }
                 let p: P = params(p)?;
                 self.ring.set_assistant(now, p.state);
+                if matches!(p.state, AssistantState::Idle | AssistantState::Error)
+                    || !p.conversation
+                {
+                    self.conversation_since = None;
+                } else if self.assistant_owner != Some(client) || self.conversation_since.is_none()
+                {
+                    self.conversation_since = Some(now);
+                }
                 // The state belongs to the connection that set it (the latest one wins) and is
                 // cleared when it disconnects, so a crashed assistant cannot leave the ring busy.
                 self.assistant_owner = (p.state != AssistantState::Idle).then_some(client);
@@ -559,21 +606,18 @@ impl Maind {
                 if !(1.0..=86_400.0).contains(&secs) {
                     return Err(RpcError::bad_params("timer length must be 1 s … 24 h"));
                 }
-                let t = self
-                    .timers
-                    .start(timer::now_ms(), (secs * 1000.0) as u64, p.label);
-                self.timers_saver.mark(Instant::now(), Duration::ZERO);
+                let mut next = self.timers.clone();
+                let t = next.start(timer::now_ms(), (secs * 1000.) as u64, p.label);
+                next.save(self.cfg.timer.state_file.as_deref())
+                    .map_err(|e| RpcError::refused(format!("could not save timer: {e}")))?;
+                self.timers = next;
                 log::info!("timer {} started: {} s {:?}", t.id, secs, t.label);
                 self.emit("timer.started", json!(t));
                 Ok(json!(t))
             }
             "timer.cancel" => {
-                #[derive(Deserialize)]
-                struct P {
-                    id: Option<u64>,
-                }
-                let p: P = params(p)?;
-                Ok(json!({ "cancelled": self.cancel_timers(p.id) }))
+                let id = timer::cancel_id(p)?;
+                Ok(json!({ "cancelled": self.cancel_timers(id)? }))
             }
             "timer.list" => {
                 let n = timer::now_ms();
@@ -583,7 +627,9 @@ impl Maind {
                     .iter()
                     .map(|t| json!({ "id": t.id, "label": t.label, "duration_ms": t.duration_ms, "remaining_ms": t.deadline_ms.saturating_sub(n) }))
                     .collect();
-                Ok(json!({ "timers": list, "ringing": self.ringing.as_ref().map(|(t, _)| t) }))
+                Ok(
+                    json!({ "timers": list, "ringing": self.timers.ringing.first(),"ringing_ids":self.timers.ringing.iter().map(|t|t.id).collect::<Vec<_>>() }),
+                )
             }
             "timer.dismiss" => Ok(json!({ "dismissed": self.dismiss_timer("api") })),
             "alarm.list" => Ok(self.alarms.snapshot(Timestamp::now())),
@@ -669,6 +715,11 @@ impl Maind {
         }
     }
 
+    fn frame(&self) -> Value {
+        json!({"screen":self.last_screen.as_ref().map(|s|s.px.as_slice()),
+            "ring":self.last_ring.as_ref().map(|r|r.px.as_slice())})
+    }
+
     fn render(&mut self, now: Instant) {
         let (h, m, s) = local_hms(self.cfg.display.utc_offset_minutes);
         let colon = !self.cfg.display.blink_colon || s % 2 == 0;
@@ -739,6 +790,7 @@ impl Maind {
             out.px.iter_mut().for_each(|p| *p = lut[*p as usize]);
             sink::write_frame(sink.as_mut(), &out.encode())
         });
+        let changed = self.last_screen.as_ref() != Some(&screen);
         self.last_screen = Some(screen);
         let owner = self.compositor.owner();
         if self.last_owner.as_ref() != Some(&owner) {
@@ -750,7 +802,10 @@ impl Maind {
         self.ring_out.deliver(&ring, now, "ring", || {
             sink::write_frame(sink.as_mut(), &ring.encode(order))
         });
-        self.last_ring = Some(ring);
+        if changed || self.last_ring.as_ref() != Some(&ring) {
+            self.last_ring = Some(ring);
+            self.api.emit_with("display.frame", || self.frame());
+        }
     }
 
     fn local_minute(&self) -> u32 {
@@ -771,6 +826,11 @@ impl Maind {
     /// `ambilightd`).
     /// `manual` changes get a short ring flash as confirmation; scheduled ones stay silent.
     fn dnd_changed(&mut self, now: Instant, change: Option<bool>, manual: bool) {
+        let snapshot = (self.dnd.on(), self.dnd.manual(), self.dnd.last_scheduled());
+        if self.last_dnd != Some(snapshot) {
+            self.last_dnd = Some(snapshot);
+            self.emit("dnd.changed", self.dnd_state());
+        }
         let Some(on) = change else { return };
         log::info!(
             "do not disturb {} ({})",
@@ -791,59 +851,77 @@ impl Maind {
         if let Err(e) = self.ambilightd.notify("ambient.dnd", json!({ "on": on })) {
             log::debug!("ambilightd dnd: {e}");
         }
-        self.emit("dnd.changed", self.dnd_state());
     }
 
-    fn cancel_timers(&mut self, id: Option<u64>) -> Vec<timer::Timer> {
-        let mut gone = self.timers.cancel(id);
-        if self
-            .ringing
-            .as_ref()
-            .is_some_and(|(t, _)| id.is_none_or(|i| i == t.id))
-        {
-            self.dismiss_timer("cancel");
-        }
-        self.timers_saver.mark(Instant::now(), Duration::ZERO);
+    fn cancel_timers(&mut self, id: Option<u64>) -> Result<Vec<timer::Timer>, RpcError> {
+        let mut next = self.timers.clone();
+        let mut gone = next.cancel(id);
+        let mut dismissed = Vec::new();
+        next.ringing.retain(|t| {
+            if id.is_none_or(|i| t.id == i) {
+                dismissed.push(t.clone());
+                false
+            } else {
+                true
+            }
+        });
+        next.save(self.cfg.timer.state_file.as_deref())
+            .map_err(|e| RpcError::refused(format!("could not cancel timers: {e}")))?;
+        self.timers = next;
         for t in &gone {
             self.emit("timer.cancelled", json!(t));
         }
+        for t in &dismissed {
+            self.timer_dismissed(t, "cancel");
+        }
+        gone.extend(dismissed);
         gone.sort_by_key(|t| t.id);
-        gone
+        Ok(gone)
+    }
+
+    fn timer_dismissed(&self, t: &timer::Timer, reason: &str) {
+        self.emit(
+            "timer.dismissed",
+            json!({"id":t.id,"label":t.label,"reason":reason}),
+        );
     }
 
     fn dismiss_timer(&mut self, reason: &str) -> bool {
-        let Some((t, _)) = self.ringing.take() else {
+        if self.timers.ringing.is_empty() {
             return false;
-        };
-        log::info!("timer {} dismissed ({reason})", t.id);
-        self.emit(
-            "timer.dismissed",
-            json!({ "id": t.id, "label": t.label, "reason": reason }),
-        );
+        }
+        let dismissed = std::mem::take(&mut self.timers.ringing);
+        self.timers_saver.mark(Instant::now(), Duration::ZERO);
+        self.persist_timers(Instant::now());
+        for t in dismissed {
+            self.timer_dismissed(&t, reason);
+        }
         true
     }
 
     fn update_timers(&mut self, now: Instant) {
-        let due = self.timers.due(timer::now_ms());
-        if !due.is_empty() {
-            self.timers_saver.mark(Instant::now(), Duration::ZERO);
+        let (due, expired) = self.timers.tick(
+            timer::now_ms(),
+            now,
+            Duration::from_secs(self.cfg.timer.ring_seconds),
+        );
+        if due.is_empty() && expired.is_empty() {
+            return;
         }
+        self.timers_saver.mark(now, Duration::ZERO);
+        self.persist_timers(now);
         for t in due {
-            log::info!("timer {} finished {:?}", t.id, t.label);
             self.emit("timer.finished", json!(t));
-            self.ringing = Some((t, now));
         }
-        if self.ringing.as_ref().is_some_and(|(_, since)| {
-            now.duration_since(*since) >= Duration::from_secs(self.cfg.timer.ring_seconds)
-        }) {
-            self.dismiss_timer("timeout");
+        for t in expired {
+            self.timer_dismissed(&t, "timeout");
         }
     }
 
     fn ringing_since(&self) -> Option<Instant> {
         self.alarms
             .ringing_since()
-            .or_else(|| self.ringing.as_ref().map(|(_, since)| *since))
+            .or_else(|| self.timers.ringing_since())
     }
 
     fn alarm_changed(&self, wall: Timestamp) {
@@ -866,6 +944,39 @@ impl Maind {
         {
             self.alarms.persist(now);
             self.alarm_changed(wall);
+        }
+    }
+
+    fn update_chime(&mut self, now: Instant) {
+        let source = if self.cfg.alarm.chime && self.alarms.ringing_since().is_some() {
+            Some(ChimeSource::Alarm)
+        } else if self.cfg.timer.chime && !self.dnd.on() && !self.timers.ringing.is_empty() {
+            Some(ChimeSource::Timer)
+        } else {
+            None
+        };
+        if self.chime.as_ref().map(|c| c.source) != source {
+            self.chime = None;
+            if let Some(source) = source {
+                let hw = &self.cfg.hardware;
+                let sink = match hw.playback.split_once(':') {
+                    Some(("alsa", name)) if hw.mode == HwMode::Device && hw.outputs.audio => {
+                        Sink::Alsa(name.into())
+                    }
+                    Some(("files", dir)) => Sink::Files(dir.into()),
+                    _ => Sink::Null,
+                };
+                match Chime::new(sink, source) {
+                    Ok(c) => self.chime = Some(c),
+                    Err(e) => log::error!("chime: {e}"),
+                }
+            }
+        }
+        if let Some(c) = &mut self.chime {
+            let talking = self.conversation_since.is_some_and(|start| {
+                now.saturating_duration_since(start) < Duration::from_secs(15)
+            });
+            c.tick(now, talking, Some(self.volume.state().level));
         }
     }
 
@@ -909,10 +1020,14 @@ impl Maind {
                     ls_ipc::write_atomic(&path, body.as_bytes())
                 });
         }
-        let (timers, path) = (&self.timers, self.cfg.timer.state_file.clone());
-        self.timers_saver
-            .poll(now, "timer state", || timers.save(path.as_deref()));
+        self.persist_timers(now);
         self.alarms.persist(now);
+    }
+
+    fn persist_timers(&mut self, now: Instant) {
+        let (timers, path) = (&self.timers, self.cfg.timer.state_file.as_deref());
+        self.timers_saver
+            .poll(now, "timer state", || timers.save(path));
     }
 
     fn set_tz(&mut self, zone: &str, source: &'static str) {
@@ -1008,14 +1123,17 @@ fn main() {
         println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
         return;
     }
-    if let Err(e) = run(cfg) {
+    if let Err(e) = run(cfg, cfg_path.map(PathBuf::from)) {
         log::error!("{e}");
         std::process::exit(1);
     }
 }
 
-fn run(cfg: Config) -> Result<(), String> {
+fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
     let device = cfg.hardware.mode == HwMode::Device;
+    if device && cfg.hardware.outputs.audio {
+        ls_hal::playback::handle_signals();
+    }
     let pol = cfg.hardware.outputs;
 
     log::info!("mode {:?}, outputs {:?}", cfg.hardware.mode, pol);
@@ -1033,14 +1151,14 @@ fn run(cfg: Config) -> Result<(), String> {
     // Outputs.
     let fb =
         |name: &str, fallback: &str| sink::find_fb(name).unwrap_or_else(|| PathBuf::from(fallback));
-    let screen = sink::select(
+    let mut screen = sink::select(
         device && pol.screen,
         &fb(sink::FB_NAME_SCREEN, "/dev/fb1"),
         756,
         "screen",
         mirror("screen.bin"),
     );
-    let ring_sink = sink::select(
+    let mut ring_sink = sink::select(
         device && pol.ring,
         &fb(sink::FB_NAME_RING, "/dev/fb2"),
         108,
@@ -1070,7 +1188,11 @@ fn run(cfg: Config) -> Result<(), String> {
         }
     }
     if device && cfg.hardware.blank_on_start {
-        blank_leds();
+        for (out, len) in [(screen.as_mut(), 756), (ring_sink.as_mut(), 108)] {
+            if let Err(e) = out.write(&vec![0; len]) {
+                log::warn!("blank: {e}");
+            }
+        }
     }
 
     // Mixer and sensors.
@@ -1121,28 +1243,12 @@ fn run(cfg: Config) -> Result<(), String> {
             })
             .collect(),
     );
-    let mut mic_muted = false;
+    // A real microphone stays silent until the reader reports a valid switch state.
+    let mic_muted = device;
     if device {
-        for (name, kind) in [
-            ("aw933xx", DevKind::Panel),
-            ("mute", DevKind::MuteSwitch),
-            ("input_btrcu", DevKind::Remote),
-        ] {
-            match hin::find_device(name) {
-                Some(path) => match hin::spawn_reader(path.clone(), kind, tx.clone(), Msg::Input) {
-                    Ok(_) => {
-                        log::info!("input {name}: {}", path.display());
-                        if kind == DevKind::MuteSwitch {
-                            if let Ok(f) = std::fs::File::open(&path) {
-                                mic_muted = hin::switch_state(&f)
-                                    .map(|s| s & (1 << hin::SW_MUTE_DEVICE) != 0)
-                                    .unwrap_or(false);
-                            }
-                        }
-                    }
-                    Err(e) => log::error!("input {name}: {e}"),
-                },
-                None => log::warn!("input device {name} not found"),
+        for name in ["aw933xx", "mute", "input_btrcu"] {
+            if let Err(e) = hin::spawn_reader(name, tx.clone(), Msg::Input) {
+                log::error!("input {name}: {e}");
             }
         }
     }
@@ -1190,6 +1296,8 @@ fn run(cfg: Config) -> Result<(), String> {
 
     let now = Instant::now();
     let mut d = Maind {
+        config_path,
+        last_dnd: None,
         volume: volume::Volume::new(mixer, cfg.volume.curve.clone(), cfg.volume.max_level),
         compositor: Compositor::new(Duration::from_millis(cfg.display.max_lease_ms)),
         ring: Ring::new(now),
@@ -1221,6 +1329,8 @@ fn run(cfg: Config) -> Result<(), String> {
         speaker_level,
         volume_saver: Default::default(),
         assistant_owner: None,
+        conversation_since: None,
+        chime: None,
         timers_saver: Default::default(),
         volume_restore_at: None,
         geo: None,
@@ -1239,7 +1349,6 @@ fn run(cfg: Config) -> Result<(), String> {
             cfg.alarm.state_file.clone(),
             alarm::zone(cfg.display.utc_offset_minutes, None),
         ),
-        ringing: None,
         ring_acc: 0,
         api,
         cfg,
@@ -1262,6 +1371,7 @@ fn run(cfg: Config) -> Result<(), String> {
         }
         d.geo = Some(g);
     }
+    d.update_timers(Instant::now());
     d.update_alarms(Instant::now());
     if d.cfg.geo.enabled {
         for p in d.cfg.geo.providers.iter().filter(|p| !geo::known(p)) {
@@ -1293,6 +1403,7 @@ fn run(cfg: Config) -> Result<(), String> {
                 if d.assistant_owner == Some(c) {
                     log::info!("assistant client {c} gone: ring back to idle");
                     d.assistant_owner = None;
+                    d.conversation_since = None;
                     d.ring.set_assistant(Instant::now(), AssistantState::Idle);
                     d.emit("ring.state", json!({ "state": AssistantState::Idle }));
                 }
@@ -1347,6 +1458,7 @@ fn run(cfg: Config) -> Result<(), String> {
         let minute = d.local_minute();
         let change = d.dnd.update(minute);
         d.dnd_changed(now, change, false);
+        d.update_chime(now);
         d.render(now);
     }
 }

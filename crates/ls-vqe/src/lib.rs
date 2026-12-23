@@ -43,18 +43,6 @@ impl OutputKind {
             OutputKind::OmniGain => 9,
         }
     }
-    pub fn from_type_id(t: i32) -> Option<Self> {
-        Some(match t {
-            2 => OutputKind::RawMainMic,
-            3 => OutputKind::RawAuxMic,
-            5 => OutputKind::RawFeedback,
-            6 => OutputKind::Omni,
-            7 => OutputKind::Beamforming,
-            8 => OutputKind::NoiseReduced,
-            9 => OutputKind::OmniGain,
-            _ => return None,
-        })
-    }
 }
 
 /// Static parameters of an engine instance.
