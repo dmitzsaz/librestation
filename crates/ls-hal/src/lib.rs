@@ -30,7 +30,7 @@ pub struct OutputPolicy {
     pub screen: bool,
     /// `/dev/fb2`, the 36-LED ring.
     pub ring: bool,
-    /// `/dev/fb0`, the rear ambilight.
+    /// Rear ambilight (RGB framebuffer and, on Orion, paired white LEDs).
     pub ambient: bool,
     /// `/sys/class/backlight/fb*/brightness`.
     pub backlight: bool,

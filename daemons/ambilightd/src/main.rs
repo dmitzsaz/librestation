@@ -1,4 +1,4 @@
-//! `ambilightd` — rear decorative light of Orion (`/dev/fb0`, 12 zones).
+//! `ambilightd` — rear light of Orion (RGB framebuffer and two white LEDs per zone).
 //!
 //! API (`ambilightd.sock`): `ambient.get`, `ambient.set {on?, color?: [r,g,b,w], brightness?: 0..1,
 //! effect?: static|breathe|rainbow|candle, transition_ms?}`, `ambient.toggle`,
@@ -9,6 +9,7 @@
 //! Usage: `ambilightd [--config ambilightd.json]`.
 
 mod effects;
+mod white;
 
 use effects::{Effect, Renderer, State};
 use ls_hal::frame::{AmbientFormat, AmbientFrame, ColorOrder};
@@ -17,7 +18,8 @@ use ls_hal::{HwMode, OutputPolicy};
 use ls_ipc::{params, services, socket_path, RpcError, RpcResult, Server, ServerMsg};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -114,6 +116,7 @@ struct Daemon {
     renderer: Renderer,
     sink: Box<dyn FrameSink>,
     hardware: bool,
+    white: Option<white::WhiteLeds>,
     last: Option<Vec<u8>>,
     out: ls_hal::sink::Delivery<Vec<u8>>,
     saver: ls_ipc::Saver,
@@ -125,9 +128,10 @@ impl Daemon {
     fn status(&self) -> Value {
         let mut state = json!(self.renderer.target());
         state["dnd"] = json!(self.dark);
+        state["native_white"] = json!(self.white.is_some());
         state["output"] = json!(if !self.hardware {
             "sim"
-        } else if self.out.shown().is_none() {
+        } else if self.out.shown().is_none() || self.white.as_ref().is_some_and(|w| !w.ready()) {
             "error"
         } else {
             "device"
@@ -184,6 +188,7 @@ impl Daemon {
                 if p.on != self.dark {
                     log::info!("do not disturb {}", if p.on { "on" } else { "off" });
                     self.dark = p.on;
+                    self.render(Instant::now());
                     self.api.emit("ambient.changed", self.status());
                 }
                 Ok(json!({ "dark": self.dark }))
@@ -194,25 +199,36 @@ impl Daemon {
     }
 
     fn render(&mut self, now: Instant) {
-        let frame = if self.dark {
+        let mut frame = if self.dark {
             AmbientFrame::default()
         } else {
             self.renderer.frame(now)
         };
-        let bytes = match frame.encode(self.cfg.format, self.cfg.order) {
+        // The IPC preview remains 72 bytes of RGB, including the contribution from W.
+        let preview = match frame.encode(self.cfg.format, self.cfg.order) {
             Some(b) => b,
             // Unknown format: keep the logic running, show the frame in the simulator form.
             None => frame.encode(AmbientFormat::AbRgb8, self.cfg.order).unwrap(),
         };
-        let sink = &mut self.sink;
-        self.out.deliver(&bytes, now, "ambient", || {
-            ls_hal::sink::write_frame(sink.as_mut(), &bytes)
+        let rgb = self.white.as_mut().and_then(|white| {
+            white.take_white(&mut frame, now);
+            frame.encode(self.cfg.format, self.cfg.order)
         });
-        if self.last.as_ref() != Some(&bytes) {
-            self.last = Some(bytes);
+        let bytes = rgb.as_ref().unwrap_or(&preview);
+        let sink = &mut self.sink;
+        self.out.deliver(bytes, now, "ambient", || {
+            ls_hal::sink::write_frame(sink.as_mut(), bytes)
+        });
+        if self.last.as_ref() != Some(&preview) {
+            self.last = Some(preview);
             self.api.emit_with("ambient.frame", || json!(self.last));
         }
     }
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
 }
 
 fn main() {
@@ -267,12 +283,19 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Let the main loop turn off the LEDs on a supervised stop or upgrade.
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+    }
+    let white = white::WhiteLeds::detect(hw, cfg.format, Path::new("/sys/class/leds"));
     let now = Instant::now();
     let frame_period = Duration::from_millis(1000 / cfg.fps.clamp(1, 60) as u64);
     let mut d = Daemon {
         renderer: Renderer::new(now, initial),
         sink,
         hardware: hw,
+        white,
         last: None,
         out: Default::default(),
         saver: Default::default(),
@@ -282,7 +305,7 @@ fn main() {
     };
     d.render(now);
     log::info!("ambilightd ready on {}", d.api.path().display());
-    loop {
+    while !STOP.load(Ordering::Relaxed) {
         let timeout = if !d.dark && d.renderer.animating(Instant::now()) {
             frame_period
         } else {
@@ -298,6 +321,10 @@ fn main() {
         }
         d.render(Instant::now());
         d.persist(Instant::now());
+    }
+    if hw {
+        d.dark = true;
+        d.render(Instant::now());
     }
 }
 
