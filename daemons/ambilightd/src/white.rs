@@ -1,6 +1,6 @@
 //! Orion's white outputs are independent of ledfb. Never change a trigger or
 //! take over a partial set of LEDs. On other hardware keep folding W into RGB.
-use ls_hal::frame::{AmbientFormat, AmbientFrame, AMBIENT_ZONES};
+use ls_hal::frame::{AmbientFormat, AMBIENT_ZONES};
 use ls_hal::sink::Delivery;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -47,13 +47,6 @@ impl Led {
     }
 }
 
-// Gamma 2, as for RGB. A zone has two 8-bit outputs, with a combined max of 510.
-fn pair(w: u8) -> [u8; 2] {
-    let c = u32::from(w);
-    let sum = (510 * c * c / (255 * 255)).max(u32::from(w != 0));
-    [sum.div_ceil(2) as u8, (sum / 2) as u8]
-}
-
 pub struct WhiteLeds(Vec<Led>);
 
 impl WhiteLeds {
@@ -87,15 +80,10 @@ impl WhiteLeds {
         self.0.iter().all(|led| led.delivery.shown().is_some())
     }
 
-    /// Consume W after effects, transitions and DND. Independent deliveries let
-    /// working LEDs go dark even if a different LED is waiting for a retry.
-    pub fn take_white(&mut self, frame: &mut AmbientFrame, now: Instant) {
-        let (zones, _) = self.0.as_chunks_mut::<2>();
-        for (leds, pixel) in zones.iter_mut().zip(&mut frame.px) {
-            let levels = pair(std::mem::take(&mut pixel[3]));
-            for (led, level) in leds.iter_mut().zip(levels) {
-                led.set(level, now);
-            }
+    /// Independent deliveries let working LEDs go dark during another LED's retry.
+    pub fn write(&mut self, pairs: [[u8; 2]; AMBIENT_ZONES], now: Instant) {
+        for (led, level) in self.0.iter_mut().zip(pairs.into_iter().flatten()) {
+            led.set(level, now);
         }
     }
 }
@@ -163,19 +151,6 @@ mod tests {
     }
 
     #[test]
-    fn gamma_and_balanced_pair_cover_the_range() {
-        assert_eq!(pair(0), [0, 0]);
-        assert_eq!(pair(1), [1, 0]);
-        assert_eq!(pair(128), [64, 64]);
-        assert_eq!(pair(255), [255, 255]);
-        for w in 1..=255 {
-            let [a, b] = pair(w);
-            assert!(a.abs_diff(b) <= 1);
-            assert!(pair(w - 1) <= pair(w));
-        }
-    }
-
-    #[test]
     fn probe_is_all_or_nothing_and_never_writes() {
         let f = Fixture::new("probe");
         assert!(WhiteLeds::detect(false, AmbientFormat::Rgb9le, &f.0).is_none());
@@ -199,23 +174,22 @@ mod tests {
         let f = Fixture::new("retry");
         let mut white = f.detect().unwrap();
         let now = Instant::now();
-        let mut frame = AmbientFrame::default();
-        frame.px[11] = [1, 2, 3, 255];
-        white.take_white(&mut frame, now);
-        assert_eq!(frame.px[11], [1, 2, 3, 0]);
+        let mut pairs = [[0; 2]; AMBIENT_ZONES];
+        pairs[11] = [255; 2];
+        white.write(pairs, now);
         assert_eq!(f.read(21), 0);
         assert_eq!(f.read(22), 255);
         assert_eq!(f.read(23), 255);
         // A read-only descriptor simulates a failed sysfs write.
         white.0[22].file = Some(File::open(f.led(22).join("brightness")).unwrap());
-        frame.px[11][3] = 255;
-        white.take_white(&mut frame, now);
+        white.write(pairs, now);
         assert!(white.ready());
-        white.take_white(&mut frame, now);
+        pairs[11] = [0; 2];
+        white.write(pairs, now);
         assert!(!white.ready());
         assert_eq!(f.read(22), 255);
         assert_eq!(f.read(23), 0);
-        white.take_white(&mut frame, now + Duration::from_secs(1));
+        white.write(pairs, now + Duration::from_secs(1));
         assert!(white.ready());
         f.assert_all(0);
     }
@@ -255,10 +229,20 @@ mod tests {
             d.handle("ambient.frame", &json!({})).unwrap(),
             json!(preview)
         );
+        // An RGB-only client should still see its original color and preview.
+        let warm = json!({"color":[255,128,64,0], "transition_ms":0});
+        d.handle("ambient.set", &warm).unwrap();
+        f.assert_all(16);
+        assert_eq!(sink.last(), [0, 0, 96, 0, 223, 1].repeat(12));
+        assert_eq!(d.status()["color"], warm["color"]);
+        assert_eq!(
+            d.last.as_deref().unwrap(),
+            [32, 0, 128, 0, 255, 1].repeat(12)
+        );
         d.handle("ambient.dnd", &json!({"on":true})).unwrap();
         f.assert_all(0);
         d.handle("ambient.dnd", &json!({"on":false})).unwrap();
-        f.assert_all(255);
+        f.assert_all(16);
         d.handle(
             "ambient.set",
             &json!({"color":[255,0,0,255], "brightness":0.5, "transition_ms":0}),

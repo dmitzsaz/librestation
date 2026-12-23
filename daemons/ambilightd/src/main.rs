@@ -199,7 +199,7 @@ impl Daemon {
     }
 
     fn render(&mut self, now: Instant) {
-        let mut frame = if self.dark {
+        let frame = if self.dark {
             AmbientFrame::default()
         } else {
             self.renderer.frame(now)
@@ -210,9 +210,10 @@ impl Daemon {
             // Unknown format: keep the logic running, show the frame in the simulator form.
             None => frame.encode(AmbientFormat::AbRgb8, self.cfg.order).unwrap(),
         };
-        let rgb = self.white.as_mut().and_then(|white| {
-            white.take_white(&mut frame, now);
-            frame.encode(self.cfg.format, self.cfg.order)
+        let rgb = self.white.as_mut().map(|white| {
+            let (rgb, pairs) = frame.encode_orion_rgbw(self.cfg.order);
+            white.write(pairs, now);
+            rgb
         });
         let bytes = rgb.as_ref().unwrap_or(&preview);
         let sink = &mut self.sink;

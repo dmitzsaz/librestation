@@ -73,6 +73,16 @@ load keeps the previous selection. To restore the local models, select `custom`.
 Switching TIDAL Connect off stops its receiver and sets the local marker
 `/data/librestation/var/tidal-off`.
 
+### Rear light
+
+Send `[r,g,b,0]` to `PUT /api/v1/ambient` for a normal color. When
+`ambient.native_white` is true, the station moves the common part of the three
+linear RGB levels to the white LEDs after brightness, effects and transitions.
+Saturated colors with a zero channel stay on RGB. A nonzero fourth component
+requests additional white and takes priority over automatic mixing.
+The reported color remains the requested value. The frame preview and devices
+without native white continue to combine white into RGB.
+
 ## Configuration
 
 To expose the API on a trusted LAN, edit `/data/librestation/etc/httpd.json`
