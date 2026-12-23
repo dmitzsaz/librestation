@@ -216,25 +216,23 @@ impl TokenSource {
     }
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-    }
-    let tmp = path.with_extension("tmp");
-    let r = (|| {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    r.map_err(|e| format!("{}: {e}", path.display()))
+/// Keep credentials private even during concurrent login and token rotation.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let save = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        // A fresh 0600 sibling, removed on every failure before the rename.
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        std::fs::File::open(dir)?.sync_all()
+    };
+    save().map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Device-code sign-in (`llmd login`): prints a URL and a code, waits up to 15 minutes.
@@ -337,6 +335,24 @@ pub fn device_login(agent: &ureq::Agent, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_writes_never_reuse_a_predictable_sibling() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let other = dir.path().join("other");
+        std::fs::write(&other, "unchanged").unwrap();
+        symlink(&other, path.with_extension("tmp")).unwrap();
+        write_private(&path, b"old").unwrap();
+        write_private(&path, b"rotated").unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read(&path).unwrap(), b"rotated");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn reads_jwt_claims() {

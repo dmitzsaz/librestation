@@ -147,6 +147,10 @@ impl Assistant {
         self.pending_delegations
     }
 
+    fn awaiting_result(&self) -> bool {
+        self.pending_delegations != 0 || self.delivery.is_some()
+    }
+
     pub fn user_speaking(&self) -> bool {
         self.speech.is_some()
     }
@@ -198,11 +202,10 @@ impl Assistant {
         &mut self,
         now: Instant,
         playing: bool,
-        typed: bool,
         idle: Duration,
         answer: Duration,
     ) -> Option<Timeout> {
-        if playing || typed || self.pending_delegations != 0 {
+        if self.state == State::Connecting || playing || self.pending_delegations != 0 {
             self.waiting_since = None;
             if let Some(d) = &mut self.delivery {
                 d.quiet_since = None;
@@ -244,8 +247,8 @@ impl Assistant {
         }
     }
 
-    pub fn can_announce(&self, dnd: bool) -> bool {
-        self.state == State::Idle && !self.mic_muted && !dnd
+    pub fn can_announce(&self, blocked: bool) -> bool {
+        self.state == State::Idle && !self.mic_muted && !blocked
     }
 
     pub fn input(&mut self, i: Input) -> Vec<Cmd> {
@@ -286,6 +289,28 @@ impl Assistant {
                 vec![]
             }
             (_, Activate) => vec![],
+            // assistant.say can reach the thinker before the voice session is ready.
+            (_, DelegationStarted) => {
+                self.delivery = None;
+                self.pending_delegations += 1;
+                if self.state == Listening {
+                    return self.go(Thinking);
+                }
+                vec![]
+            }
+            (_, DelegationDone) if self.pending_delegations != 0 => {
+                self.pending_delegations -= 1;
+                if self.pending_delegations == 0
+                    && matches!(self.state, Connecting | Speaking | Thinking)
+                {
+                    self.delivery = Some(Delivery {
+                        preamble: self.state == Speaking,
+                        ..Delivery::default()
+                    });
+                }
+                vec![]
+            }
+            (Connecting, Ready) if self.awaiting_result() => self.go(Thinking),
             (Connecting, Ready) => {
                 self.state = Listening;
                 vec![]
@@ -326,29 +351,11 @@ impl Assistant {
                 if let Some(d) = &mut self.delivery {
                     d.preamble = false;
                 }
-                self.go(if self.pending_delegations > 0 || self.delivery.is_some() {
+                self.go(if self.awaiting_result() {
                     Thinking
                 } else {
                     Listening
                 })
-            }
-            (_, DelegationStarted) => {
-                self.delivery = None;
-                self.pending_delegations += 1;
-                if self.state == Listening {
-                    return self.go(Thinking);
-                }
-                vec![]
-            }
-            (_, DelegationDone) if self.pending_delegations != 0 => {
-                self.pending_delegations -= 1;
-                if self.pending_delegations == 0 && matches!(self.state, Speaking | Thinking) {
-                    self.delivery = Some(Delivery {
-                        preamble: self.state == Speaking,
-                        ..Delivery::default()
-                    });
-                }
-                vec![]
             }
             (Listening, IdleTimeout) if self.pending_delegations == 0 => self.end(false),
             (Thinking | Speaking, IdleTimeout) if self.pending_delegations == 0 => {
@@ -374,13 +381,33 @@ mod tests {
     }
 
     fn timeout(a: &mut Assistant, now: Instant) -> Option<Timeout> {
-        a.timeout(
-            now,
-            false,
-            false,
-            Duration::from_secs(3),
-            Duration::from_secs(20),
-        )
+        a.timeout(now, false, Duration::from_secs(3), Duration::from_secs(20))
+    }
+
+    #[test]
+    fn typed_delegation_can_start_and_finish_before_ready() {
+        for early_reply in [false, true] {
+            let mut a = Assistant::default();
+            let start = Instant::now();
+            let at = |s| start + Duration::from_secs(s);
+            a.input(Activate);
+            a.input(DelegationStarted);
+            if early_reply {
+                a.input(DelegationDone);
+            }
+            assert_eq!(timeout(&mut a, at(0)), None);
+            assert_eq!(timeout(&mut a, at(4)), None);
+            a.input(Ready);
+            assert_eq!(a.state, State::Thinking);
+            assert_eq!(timeout(&mut a, at(4)), None);
+            if !early_reply {
+                assert_eq!(timeout(&mut a, at(8)), None);
+                a.input(DelegationDone);
+                assert_eq!(timeout(&mut a, at(8)), None);
+            }
+            assert_eq!(a.delegations(), 0);
+            assert_eq!(timeout(&mut a, at(11)), Some(Timeout::RequestReadback));
+        }
     }
 
     #[test]
@@ -505,10 +532,7 @@ mod tests {
         a.input(AnswerAudio);
         a.input(AssistantTurn);
         let at = |s| t + Duration::from_secs(s);
-        assert_eq!(
-            a.timeout(at(6), true, false, Duration::ZERO, Duration::ZERO),
-            None
-        );
+        assert_eq!(a.timeout(at(6), true, Duration::ZERO, Duration::ZERO), None);
         a.input(PlaybackFinished);
         assert_eq!(a.state, State::Thinking);
         assert_eq!(timeout(&mut a, at(7)), None);
@@ -582,7 +606,7 @@ mod tests {
         assert_eq!(timeout(&mut a, t), None);
         let silent = t + Duration::from_secs(45);
         assert_eq!(
-            a.timeout(silent, true, false, Duration::ZERO, Duration::ZERO),
+            a.timeout(silent, true, Duration::ZERO, Duration::ZERO),
             None
         );
         assert_eq!(timeout(&mut a, silent), None);

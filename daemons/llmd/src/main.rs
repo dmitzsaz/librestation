@@ -3,9 +3,9 @@
 //!
 //! A conversation is one GPT-Live session (WebRTC, `gptlive.rs`): opened by the action button
 //! (`assistant.activate` from maind) or `lsctl llmd assistant.activate`, kept while the user and
-//! the assistant talk — the server detects turns — and closed after a pause. Requests the voice
-//! cannot do itself (timers, volume, music, web search) it "delegates"; a Codex model with
-//! tools answers them (`thinker.rs`) and the voice says the result.
+//! the assistant talk — the server detects turns — and closed after a pause. The voice
+//! delegates requests to the built-in Codex thinker or an optional paired backend.
+//! The live voice speaks the result.
 //!
 //! Inputs: clean voice from maind (`voice.sock`) or, for development, an ALSA microphone
 //! (`voice_source: "alsa:default"`); `assistant.*` / `mic.muted` events from maind. Outputs:
@@ -18,6 +18,7 @@
 mod assistant;
 mod audio;
 mod auth;
+mod delegation;
 // Opt-in audio recordings for tuning on a development machine: only with `--features
 // audio-debug`; debug.rs is local and not in git.
 #[cfg(feature = "audio-debug")]
@@ -60,7 +61,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use thinker::{Answer, Thinker, Turn};
+use thinker::{external, Answer, Thinker, Turn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -265,6 +266,20 @@ struct Place {
     tz: Option<String>,
 }
 
+enum Announcement {
+    Local(&'static str),
+    External(String),
+}
+
+impl Announcement {
+    fn text(&self) -> &str {
+        match self {
+            Self::Local(text) => text,
+            Self::External(text) => text,
+        }
+    }
+}
+
 struct Daemon {
     cfg: Config,
     config_path: Option<PathBuf>,
@@ -276,7 +291,9 @@ struct Daemon {
     factory: Box<dyn SessionFactory>,
     thinker: Option<Arc<Thinker>>,
     mcp: mcp::Registry,
-    announcement: Option<&'static str>,
+    external: Option<Box<dyn external::Backend>>,
+    reload_after_session: bool,
+    announcement: Option<Announcement>,
     last_error: Option<&'static str>,
     session_model: Option<String>,
     cancelled: Arc<AtomicBool>,
@@ -316,12 +333,8 @@ struct Daemon {
     suppress_answer: bool,
     /// Microphone sample rate (48 kHz from ALSA, 16 kHz from maind's voice socket).
     mic_rate: u32,
-    /// Delegations seen in this session (to notice a typed request that got none).
-    delegations_seen: u64,
     /// A replayed delegation must not create another timer or repeat another write.
     handled_ids: std::collections::HashSet<String>,
-    /// Typed request waiting to see whether the voice delegates it: (text, when, delegations seen).
-    typed: Option<(String, Instant, u64)>,
 }
 
 /// Received audio louder than this (RMS) counts as the assistant talking.
@@ -384,6 +397,63 @@ fn set_tz(tz: &str) {
 }
 
 impl Daemon {
+    fn new(
+        cfg: Config,
+        api: Server,
+        maind: Link,
+        mediad: Link,
+        tx: Sender<Msg>,
+        factory: Box<dyn SessionFactory>,
+        mic_rate: u32,
+    ) -> Self {
+        let mut reply_config = cfg.reply.clone();
+        reply_config.enabled &= mic_rate == 16_000;
+        Self {
+            config_path: None,
+            reply: reply::Reply::new(reply_config),
+            wake: wake::Monitor::default(),
+            speech_input: audio::SpeechInput::default(),
+            cfg,
+            api,
+            maind,
+            mediad,
+            tx,
+            assistant: Assistant::default(),
+            factory,
+            thinker: None,
+            external: None,
+            reload_after_session: false,
+            mcp: mcp::Registry::default(),
+            announcement: None,
+            last_error: None,
+            session_model: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            next_announcement: Instant::now(),
+            dnd: true,
+            debug: None,
+            earcon: Vec::new(),
+            earcon_player: None,
+            timer_ringing: None,
+            alarm_ringing: false,
+            session: None,
+            gen: 0,
+            player: None,
+            weather: weather::Weather::default(),
+            focus_token: None,
+            tcng: None,
+            preroll: VecDeque::new(),
+            history: VecDeque::new(),
+            place: Place::default(),
+            call_started: None,
+            finish_pending: false,
+            play_end: None,
+            loud_until: None,
+            suppress_answer: false,
+            mic_rate,
+            handled_ids: Default::default(),
+        }
+    }
+
     fn place_text(&self) -> String {
         let mut s = String::new();
         if let Some(c) = &self.place.city {
@@ -431,6 +501,9 @@ impl Daemon {
     }
 
     fn input(&mut self, i: Input) {
+        if i == Input::Activate {
+            self.new_turn();
+        }
         if i == Input::MicMuted(true) {
             self.clear_audio();
         }
@@ -472,6 +545,10 @@ impl Daemon {
                 {
                     t.answered();
                 }
+            }
+            if self.assistant.state == State::Idle && self.announcement.is_some() {
+                // User takeover consumes this notice. A disconnect or DND can retry it.
+                self.finish_announcement(i == Input::Cancel);
             }
             self.api
                 .emit("assistant.state", json!({ "state": self.assistant.state }));
@@ -546,8 +623,9 @@ impl Daemon {
                     s.close();
                 }
                 self.call_started = None;
-                self.announcement = None;
-                self.typed = None;
+                if self.external.is_some() {
+                    self.history.clear();
+                }
                 self.finish_pending = false;
             }
             Cmd::StopPlayback => {
@@ -599,9 +677,7 @@ impl Daemon {
 
     fn turn_failed(&mut self, code: &'static str) {
         let notify = self.announcement.is_none()
-            && !self.dnd
-            && !self.alarm_ringing
-            && self.timer_ringing.is_none()
+            && !self.announcements_blocked()
             && !self.earcon.is_empty()
             && self.reply.level() != Some(0);
         self.last_error = Some(code);
@@ -725,12 +801,16 @@ impl Daemon {
         let brief = if self.announcement.is_some() {
             "This is a one-way notification. Speak only the supplied announcement once. Never delegate, ask questions or take actions.".into()
         } else {
-            developer_brief(&format!(
+            let mut brief = developer_brief(&format!(
                 "{}{}\n{}",
                 persona(&self.cfg),
                 self.place_text(),
                 self.mcp.brief()
-            ))
+            ));
+            if let Some(backend) = &self.external {
+                brief.push_str(backend.voice());
+            }
+            brief
         };
         match self.factory.open(&brief) {
             Ok(mut s) => {
@@ -835,7 +915,6 @@ impl Daemon {
         if text.is_empty() {
             return;
         }
-        log::info!("{} {text}", if user { "you>" } else { "gpt>" });
         self.history.push_back(Turn { user, text });
         while self.history.len() > 12 {
             self.history.pop_front();
@@ -850,61 +929,11 @@ impl Daemon {
             log::warn!("voice: ignored a delegation during result readback");
             return;
         }
-        log::info!("delegation {id}: {text}");
-        self.delegations_seen += 1;
         if text.trim().eq_ignore_ascii_case("conversation finished") {
             self.finish_pending = true;
             return;
         }
         self.think(Some(id), text);
-    }
-
-    /// Answers a request with the thinking model in the background (`id`: the delegation).
-    fn think(&mut self, id: Option<String>, text: String) {
-        self.weather.request(&text);
-        self.input(Input::DelegationStarted);
-        let (tx, gen) = (self.tx.clone(), self.gen);
-        let Some(t) = self.thinker.clone() else {
-            let _ = tx.send(Msg::Thought {
-                gen,
-                id,
-                result: Ok(Answer::Speak(
-                    "No thinking backend is connected; say that you cannot do this right now."
-                        .into(),
-                )),
-            });
-            return;
-        };
-        let recent: Vec<Turn> = self.history.iter().cloned().collect();
-        let context = format!("{}{}", persona(&self.cfg), self.place_text());
-        let mcp = self.mcp.snapshot();
-        let cancelled = self.cancelled.clone();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            if cancelled.load(Ordering::Acquire) {
-                return;
-            }
-            let result = match id.as_ref().and_then(|_| timer::direct(&t.device, &text)) {
-                Some(reply) => Ok(Answer::Speak(reply)),
-                None => t.answer(&text, &recent, &context, &mcp, &cancelled),
-            };
-            if cancelled.load(Ordering::Acquire) {
-                return;
-            }
-            match &result {
-                Ok(
-                    Answer::Speak(a)
-                    | Answer::Forecast(a)
-                    | Answer::Home(a, _)
-                    | Answer::Directed(a, _),
-                ) => {
-                    log::info!("thought ({:.1}s): {a}", started.elapsed().as_secs_f32())
-                }
-                Ok(Answer::EndSession) => log::info!("end_session tool called"),
-                Err(e) => log::warn!("thinking failed: {e}"),
-            }
-            let _ = tx.send(Msg::Thought { gen, id, result });
-        });
     }
 
     fn on_thought(&mut self, gen: u64, id: Option<String>, result: Result<Answer, String>) {
@@ -939,69 +968,62 @@ impl Daemon {
         self.input(Input::DelegationDone);
     }
 
-    /// GPT-Live delegates spoken requests but not typed ones: it says "one moment" and does
-    /// nothing. When a typed request got no delegation, ask the thinking model directly.
-    fn typed_fallback(&mut self, now: Instant) {
-        let Some((text, at, seen)) = self.typed.clone() else {
-            return;
-        };
-        if self.delegations_seen != seen {
-            self.typed = None;
-            return;
-        }
-        if now.duration_since(at) < Duration::from_secs(6) || self.voice_out_recent(now) {
-            return;
-        }
-        self.typed = None;
-        let last = self
-            .history
-            .iter()
-            .rev()
-            .find(|t| !t.user)
-            .map(|t| t.text.to_lowercase())
-            .unwrap_or_default();
-        let deferred = [
-            "минут",
-            "секунд",
-            "посмотр",
-            "гляну",
-            "уточн",
-            "провер",
-            "узна",
-            "moment",
-            "let me",
-            "check",
-        ]
-        .iter()
-        .any(|p| last.contains(p));
-        // No real answer either ("Hmm.", "one moment"): think it through directly.
-        if deferred || last.chars().count() < 25 {
-            log::info!("typed request not delegated, asking the thinking model directly");
-            self.think(None, text);
+    fn finish_announcement(&mut self, handled: bool) {
+        if let Some(Announcement::External(_)) = self.announcement.take() {
+            if let Some(backend) = &mut self.external {
+                backend.finish_notice(handled);
+            }
+            if !handled {
+                self.next_announcement = Instant::now() + Duration::from_secs(60);
+            }
         }
     }
 
-    fn tick(&mut self, now: Instant) {
-        if !self.alarm_ringing
-            && self.timer_ringing.is_none()
-            && self.assistant.can_announce(self.dnd)
-            && now >= self.next_announcement
+    fn announcements_blocked(&self) -> bool {
+        self.dnd || self.alarm_ringing || self.timer_ringing.is_some()
+    }
+
+    fn announce(&mut self, now: Instant) {
+        if !self.assistant.can_announce(self.announcements_blocked())
+            || now < self.next_announcement
         {
-            if let Some(outcome) = self.mcp.take_notice() {
-                self.next_announcement = now + Duration::from_secs(15);
-                self.api
-                    .emit("assistant.mcp_completion", json!({"outcome":outcome}));
-                // No text from an event is interpreted as a prompt.
-                self.announcement = Some(match outcome {
-                    ls_mcp::Outcome::Completed => "Задача в T3 Code выполнена.",
-                    ls_mcp::Outcome::Failed => "Задача в T3 Code завершилась с ошибкой.",
-                    ls_mcp::Outcome::Interrupted => "Выполнение задачи в T3 Code прервано.",
-                    ls_mcp::Outcome::Cancelled => "Задача в T3 Code отменена.",
-                });
-                self.input(Input::Activate);
-            }
+            return;
+        }
+        let notice = self
+            .external
+            .as_mut()
+            .filter(|_| self.reply.level() != Some(0))
+            .and_then(|b| b.take_notice());
+        let announcement = if let Some(text) = notice {
+            Announcement::External(text)
+        } else if let Some(outcome) = self.mcp.take_notice() {
+            self.api
+                .emit("assistant.mcp_completion", json!({"outcome":outcome}));
+            Announcement::Local(match outcome {
+                ls_mcp::Outcome::Completed => "Задача в T3 Code выполнена.",
+                ls_mcp::Outcome::Failed => "Задача в T3 Code завершилась с ошибкой.",
+                ls_mcp::Outcome::Interrupted => "Выполнение задачи в T3 Code прервано.",
+                ls_mcp::Outcome::Cancelled => "Задача в T3 Code отменена.",
+            })
+        } else {
+            return;
+        };
+        self.next_announcement = now + Duration::from_secs(15);
+        self.announcement = Some(announcement);
+        self.input(Input::Activate);
+    }
+
+    fn tick(&mut self, now: Instant) {
+        // Stop before polling Ready or playing queued audio. Unlike a user
+        // cancellation, an interruption by a chime or DND leaves the notice pending.
+        if self.announcement.is_some() && self.announcements_blocked() {
+            self.input(Input::Closed(false));
         }
         let events = self.session.as_mut().map(|s| s.poll()).unwrap_or_default();
+        // Voice controls take precedence over queued tools and audio.
+        if self.announcement.is_none() && events.contains(&SessionEvent::EndSession) {
+            return self.input(Input::Finished);
+        }
         // A filter event can share a batch with a delegation, audio or a socket
         // close. Discard the whole batch and stop further tools for that turn.
         if events.contains(&SessionEvent::ContentFiltered) {
@@ -1010,36 +1032,60 @@ impl Daemon {
             self.api
                 .emit("assistant.error", json!({"code":"content_filter"}));
             let notify = self.announcement.is_none();
+            self.finish_announcement(true);
             self.input(Input::Closed(true));
-            if notify && self.assistant.can_announce(self.dnd) {
+            if notify && self.assistant.can_announce(self.announcements_blocked()) {
                 // One status message in a clean, microphone-free session. No
                 // transcript, buffered speech or previous reply is resubmitted.
-                self.announcement =
-                    Some("Голосовой сервис остановил ответ из-за фильтра содержимого.");
+                self.announcement = Some(Announcement::Local(
+                    "Голосовой сервис остановил ответ из-за фильтра содержимого.",
+                ));
                 self.input(Input::Activate);
             }
             return;
         }
-        for e in events {
+        // A transcript can precede turn.created, or arrive without it. Revoke
+        // the previous request's right to end the call before polling tools.
+        let last_input = events.iter().rposition(|e| {
+            matches!(
+                e,
+                SessionEvent::UserSpeaking
+                    | SessionEvent::InputProgress
+                    | SessionEvent::UserTurn(_)
+            )
+        });
+        if last_input.is_some() {
+            self.new_turn();
+        }
+        let active = self.session.is_some();
+        self.poll_thinker(now);
+        if active && self.session.is_none() {
+            return;
+        }
+        self.announce(now);
+        for (index, e) in events.into_iter().enumerate() {
             match e {
                 SessionEvent::ContentFiltered => unreachable!(),
                 SessionEvent::Model(model) => {
                     log::info!("gpt-live: server reports {model}");
                     self.session_model = Some(model);
                 }
-                SessionEvent::EndSession => {
-                    log::info!("end_session delegated by the voice");
-                    // Discard the rest of the batch, including any queued reply audio.
-                    return self.input(Input::Finished);
-                }
+                SessionEvent::EndSession => {} // One-way notices cannot end a conversation.
                 SessionEvent::Ready => {
                     log::info!("conversation started");
                     self.input(Input::Ready);
-                    if let Some(text) = self.announcement {
+                    if self.announcement.is_some() {
                         self.input(Input::UserTurn);
-                        if let Some(session) = self.session.as_mut() {
-                            session.append(text, Channel::Speak, None);
+                        if let (Some(session), Some(notice)) =
+                            (&mut self.session, &self.announcement)
+                        {
+                            session.append(notice.text(), Channel::Speak, None);
                         }
+                    } else if let (Some(session), Some(question)) = (
+                        &mut self.session,
+                        self.external.as_ref().and_then(|b| b.question_context()),
+                    ) {
+                        session.append(&question, Channel::Silent, None);
                     }
                 }
                 SessionEvent::UserSpeaking => self.input(Input::UserSpeaking),
@@ -1081,7 +1127,9 @@ impl Daemon {
                             p.trailing_quiet_ms()
                         );
                     }
-                    self.remember(false, t);
+                    if self.announcement.is_none() {
+                        self.remember(false, t);
+                    }
                     self.input(Input::AssistantTurn);
                     if self.announcement.is_some() {
                         self.finish_pending = true;
@@ -1128,7 +1176,13 @@ impl Daemon {
                     }
                 }
                 SessionEvent::Delegation { .. } if self.announcement.is_some() => {}
-                SessionEvent::Delegation { id, text } => self.delegation(id, text),
+                SessionEvent::Delegation { id, text } => {
+                    self.delegation(id, text);
+                    // This batch may itself contain a delegation followed by new speech.
+                    if last_input.is_some_and(|last| index < last) {
+                        self.new_turn();
+                    }
+                }
                 SessionEvent::Closed(why) => {
                     log::warn!("session closed: {why}");
                     return self.input(Input::Closed(true));
@@ -1150,12 +1204,18 @@ impl Daemon {
         {
             self.finish_pending = false;
             log::info!("conversation finished by the voice");
+            let spoken = self.loud_until.is_some()
+                && self
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.pending_speech_ms() == 0)
+                && self.reply.level() != Some(0);
+            self.finish_announcement(spoken);
             self.input(Input::Finished);
         }
         if let Some(reason) = self.assistant.timeout(
             now,
             playing,
-            self.typed.is_some(),
             Duration::from_millis(self.cfg.idle_close_ms as u64),
             Duration::from_millis(self.cfg.answer_timeout_ms as u64),
         ) {
@@ -1193,7 +1253,6 @@ impl Daemon {
             }
             self.input(Input::IdleTimeout);
         }
-        self.typed_fallback(now);
         if self.call_started.is_some_and(|t| {
             now.duration_since(t) > Duration::from_secs(self.cfg.max_call_s as u64)
         }) {
@@ -1318,7 +1377,7 @@ fn instructions(cfg: &Config) -> String {
 
 fn end_session_rule() -> String {
     format!(
-        "- You can end this voice session. When the user wants you to stop speaking, stop listening or end the conversation, immediately delegate exactly \"{}\" as the entire message. Stay silent, even if interrupted or addressed rudely. Do not acknowledge, refuse or wait. Keep the session open for requests to control media, timers or alarms, quoted commands and questions about this feature.\n",
+        "- Infer the intent of the current turn in any language before speaking or delegating a task. When the user wants you to stop speaking, stop listening or end this conversation, immediately delegate exactly \"{}\" as the entire message. Stay silent, even if interrupted or addressed rudely. Do not acknowledge, refuse or wait. Keep the session open for requests to control media, timers or alarms, quoted commands and questions about this feature.\n",
         session::END_SESSION
     )
 }
@@ -1331,7 +1390,7 @@ fn developer_brief(place: &str) -> String {
          {AMBIENT_RULE}\
          {home}\
          - Reminders: delegate.\n\
-         - Volume, music (play, pause, next, what is playing), do-not-disturb, lights: you do NOT do them yourself: delegate.\n\
+         - Delegate volume, music, do-not-disturb and lights. Distinguish immediate playback, queueing after the current track, appending to the queue and skipping. Preserve the requested count and order. When the user refers to a song just discussed, include its title and artist or ask for clarification.\n\
          - Weather, news, prices, schedules, anything that changes over time or that you are not sure of: you do NOT answer from memory: delegate.\n\
          - The time or date in other places, time differences, holidays and days off (yours or another country's or religion's): delegate, the client has exact clocks and calendars.\n\
          - When the user says goodbye or thanks and wants nothing else, say a short goodbye and delegate \"conversation finished\".\n\
@@ -1380,8 +1439,15 @@ fn ambient_call(method: &str, params: Value) -> Result<Value, String> {
 
 fn main() {
     ls_ipc::init_logging("llmd");
-    handle_signals();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| s == "thinker") {
+        if let Err(e) = external::cli(&args[2..]) {
+            eprintln!("llmd thinker: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    handle_signals();
     let config_path = args
         .iter()
         .position(|a| a == "--config")
@@ -1627,52 +1693,17 @@ fn main() {
             }
         };
 
-    let mut reply_config = cfg.reply.clone();
-    reply_config.enabled &= mic_rate == 16_000;
-    let mut d = Daemon {
-        config_path,
-        reply: reply::Reply::new(reply_config),
-        wake,
-        speech_input: audio::SpeechInput::default(),
-        cfg,
-        api,
-        maind,
-        mediad,
-        tx,
-        assistant: Assistant::default(),
-        factory,
-        thinker,
-        mcp: mcp::Registry::default(),
-        announcement: None,
-        last_error: None,
-        session_model: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        next_announcement: Instant::now(),
-        dnd: true,
-        debug,
-        earcon: Vec::new(),
-        earcon_player: None,
-        timer_ringing: None,
-        alarm_ringing: false,
-        session: None,
-        gen: 0,
-        player: None,
-        weather: weather::Weather::default(),
-        focus_token: None,
-        tcng: tcng.clone(),
-        preroll: VecDeque::new(),
-        history: VecDeque::new(),
-        place: Place::default(),
-        call_started: None,
-        finish_pending: false,
-        play_end: None,
-        loud_until: None,
-        suppress_answer: false,
-        mic_rate,
-        delegations_seen: 0,
-        handled_ids: Default::default(),
-        typed: None,
-    };
+    let mut d = Daemon::new(cfg, api, maind, mediad, tx, factory, mic_rate);
+    d.config_path = config_path;
+    d.wake = wake;
+    d.debug = debug;
+    d.tcng = tcng;
+    d.thinker = thinker;
+    if d.thinker.is_some() {
+        if let Err(e) = d.reload_thinker() {
+            log::warn!("external thinker disabled: {e}");
+        }
+    }
     if let Err(e) = d.mcp.reload() {
         log::warn!("MCP disabled: {e}");
     }
@@ -1687,6 +1718,8 @@ fn main() {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
                 let r = match req.method.as_str() {
+                    "thinker.status" => Ok(d.thinker_status()),
+                    "thinker.reload" => d.reload_thinker().map_err(RpcError::refused),
                     "mcp.status" => Ok(d.mcp.status()),
                     #[cfg(feature = "wake-samples")]
                     "wake.samples.status" => Ok(d.wake.samples.status()),
@@ -1695,6 +1728,8 @@ fn main() {
                     "settings.set" => d.set_settings(&req.params),
                     "assistant.status" => Ok(json!({
                         "state": d.assistant.state,
+                        "announcement": d.announcement.is_some(),
+                        "thinker": d.thinker_status(),
                         "user_speaking": d.assistant.user_speaking(),
                         "transcription_started": d.assistant.transcription_started(),
                         "readback_only": d.assistant.readback_only(),
@@ -1705,7 +1740,9 @@ fn main() {
                         "last_error": d.last_error,
                         "live_model": (d.cfg.session == "gpt-live").then_some(&d.cfg.live_model),
                         "session_model": d.session_model,
-                        "history": d.history.iter().map(|t| json!({ "user": t.user, "text": t.text })).collect::<Vec<_>>(),
+                        // This status also reaches HTTP clients. Keep paired conversations private.
+                        "history": d.history.iter().filter(|_| d.external.is_none())
+                            .map(|t| json!({ "user": t.user, "text": t.text })).collect::<Vec<_>>(),
                     })),
                     "assistant.activate" => {
                         d.input(Input::Activate);
@@ -1726,10 +1763,15 @@ fn main() {
                         }
                         (Some(t), Some(s)) => {
                             d.weather = weather::Weather::default();
-                            d.weather.request(t);
-                            s.append(&format!("The user typed: {t}"), Channel::Speak, None);
-                            d.typed = Some((t.to_string(), Instant::now(), d.delegations_seen));
-                            d.remember(true, t.to_string());
+                            // Exactly one request. The voice reads the result and keeps
+                            // the typed turn in context for subsequent spoken questions.
+                            if d.thinker.is_some() {
+                                s.append(&format!("The user typed: {t}"), Channel::Silent, None);
+                                d.think(None, t.to_owned());
+                            } else {
+                                s.append(t, Channel::Speak, None);
+                            }
+                            d.remember(true, t.to_owned());
                             Ok(Value::Null)
                         }
                         (None, _) => Err(RpcError::bad_params("text required")),
@@ -1767,12 +1809,7 @@ fn main() {
                 "timer.finished" | "timer.dismissed" => d.sync_timer(),
                 "geo.changed" => d.sync_geo(),
                 "alarm.changed" => d.sync_clock_alarm(&e.data),
-                "dnd.changed" => {
-                    d.dnd = e.data["on"] != false;
-                    if d.dnd && d.announcement.is_some() {
-                        d.input(Input::Cancel);
-                    }
-                }
+                "dnd.changed" => d.dnd = e.data["on"] != false,
                 _ => {}
             },
             Ok(Msg::Maind(LinkEvent::Connected)) => {
@@ -1826,9 +1863,6 @@ fn main() {
                 d.dnd = true;
                 d.timer_ringing = None;
                 d.set_alarm_ringing(false);
-                if d.announcement.is_some() {
-                    d.input(Input::Cancel);
-                }
             }
             Ok(Msg::Mediad(_)) => {}
             Ok(Msg::Voice(pcm)) => d.on_voice(pcm),

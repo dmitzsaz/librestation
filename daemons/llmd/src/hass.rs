@@ -67,7 +67,7 @@ pub struct Home {
 }
 
 impl Home {
-    pub fn call(&mut self, name: &str, args: &Value) -> Result<String, String> {
+    pub fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         let method = match name {
             "hass_list" => "hass.list",
             "hass_control" if self.targets_known(args) => {
@@ -84,7 +84,7 @@ impl Home {
         if name == "hass_list" {
             self.remember(&mut data);
         }
-        Ok(data.to_string())
+        Ok(data)
     }
 
     fn remember(&mut self, data: &mut Value) {

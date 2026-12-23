@@ -4,6 +4,8 @@
 //! (timers, volume, music, rear light, do-not-disturb). What it writes is
 //! handed back to the voice and spoken.
 
+pub mod external;
+
 use crate::auth::TokenSource;
 use crate::hass;
 use crate::search::Search;
@@ -78,7 +80,7 @@ fn spoken_answer(
 /// Most searches per `parallel_search` call.
 const MAX_SEARCHES: usize = 10;
 
-/// `parallel_search`: DuckDuckGo and X queries in one call, run concurrently.
+/// `parallel_search` combines DuckDuckGo and X queries in one call, run concurrently.
 fn parallel_search_tool(x_tweets: bool, x_users: bool) -> Value {
     let mut sources = vec!["duckduckgo"];
     if x_tweets {
@@ -106,16 +108,18 @@ fn parallel_search_tool(x_tweets: bool, x_users: bool) -> Value {
     })
 }
 
-fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
+const ALARM_TIME_PATTERN: &str = "^([01][0-9]|2[0-3]):[0-5][0-9]$";
+
+/// Capabilities for a live voice request. Research and MCP stay private.
+fn station_tools() -> Vec<Value> {
     let f = |name: &str, desc: &str, props: Value, required: &[&str]| {
         json!({ "type": "function", "name": name, "description": desc, "strict": false,
                 "parameters": { "type": "object", "properties": props, "required": required } })
     };
     vec![
-        parallel_search_tool(x_tweets, x_users),
         f(
             END_SESSION,
-            "Immediately end this voice conversation in silence when the user asks the assistant to stop talking, stop listening or disconnect. Keep music, timers and wake word detection running. Only use for a direct request to end this interaction.",
+            "Immediately end this voice conversation in silence if the current user asks the assistant to stop speaking or listening. Use as the first and only call. Never for quotes, other sessions, media, timers or alarms.",
             json!({}),
             &[],
         ),
@@ -148,7 +152,7 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
             "Create a local clock alarm with time, or update an existing alarm by id from alarm_list. Omit unchanged fields when updating. For a one-time alarm give a date if requested; otherwise a new alarm uses the next occurrence. For a repeating alarm specify weekdays. Use enabled to turn an existing alarm off or on. An empty label clears it.",
             json!({
                 "id": { "type": "integer", "minimum": 1 },
-                "time": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "description": "24-hour time HH:MM on this speaker, required when creating an alarm" },
+                "time": { "type": "string", "pattern": ALARM_TIME_PATTERN, "description": "24-hour time HH:MM on this speaker, required when creating an alarm" },
                 "date": { "type": "string", "description": "Specific date for a one-time alarm: today, tomorrow or YYYY-MM-DD in the speaker's time zone" },
                 "weekdays": { "type": "array", "items": { "type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }, "description": "All seven for daily, Monday through Friday for weekdays, empty to switch to a one-time alarm" },
                 "label": { "type": "string" },
@@ -188,7 +192,7 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
         ),
         f(
             "media",
-            "Control playback on the speaker. Auvren supports play, pause, stop, next and previous. For TIDAL, \
+            "Control playback on the speaker. Use next only for skipping the current track. Use music_enqueue to play a requested song next. Auvren supports play, pause, stop, next and previous. For TIDAL, \
              seek: position_ms (absolute) or delta_ms (+/- relative, e.g. -10000 = back 10 s); restart: current track from \
              the beginning (\"play it again\"); shuffle: on; repeat: mode off|all|one (\"repeat this song\" = one).",
             json!({
@@ -208,7 +212,7 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
              items, each with ref (pass it to music_play / music_list) and display (say that). \
              For an album by a known artist, include both artist and album in the query and request type album.",
             json!({
-                "provider": { "type": "string", "enum": ["tidal","auvren"], "description": "Only when the user names a service. Omit for automatic routing. Auvren searches tracks and albums." },
+                "provider": { "type": "string", "minLength": 1, "description": "Provider ID only when the user names a service. Omit for automatic routing." },
                 "query": { "type": "string", "minLength": 1, "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
                 "types": { "type": "array", "items": { "type": "string", "enum": ["track", "album", "artist", "playlist", "mix"] } },
@@ -230,7 +234,7 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
              disconnected). Returns context, now (the first track), length and up to 3 alternatives — confirm briefly \
              with the display strings, mention an alternative only if the hit looks doubtful.",
             json!({
-                "provider": { "type": "string", "enum": ["tidal","auvren"], "description": "Only when the user names a service. Omit for automatic routing. Auvren plays tracks and albums." },
+                "provider": { "type": "string", "minLength": 1, "description": "Provider ID only when the user names a service. Omit for automatic routing." },
                 "ref": { "type": "string" },
                 "query": { "type": "string", "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
@@ -262,7 +266,7 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
         ),
         f(
             "music_enqueue",
-            "Add music to the current queue, including TIDAL Connect from a phone. Use at next for the track \
+            "Add music without interrupting playback, including TIDAL Connect from a phone. Never replace a failed enqueue with play or skip. Use at next for the track \
              immediately after the current one and end to append. Give a ref or query+kind as in music_play. \
              For one song by an artist use kind artist and max 1. Returns the number added.",
             json!({
@@ -351,73 +355,66 @@ fn tools(x_tweets: bool, x_users: bool) -> Vec<Value> {
     ]
 }
 
-/// A request to queue a named song can also contain "включи" or "следующую".
-/// Keep the destructive play and skip actions out of reach for that turn.
-struct QueueRequest {
-    enqueue: bool,
-    next: bool,
-    single: bool,
-}
-
-impl QueueRequest {
-    fn parse(request: &str) -> Self {
-        let text = request
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let contains = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
-        let single = contains(&[
-            "любую песню",
-            "любой трек",
-            "одну песню",
-            "один трек",
-            "одну композицию",
-            "следующим треком",
-            "следующей песней",
-            "следующей композицией",
-        ]);
-        let next = contains(&[
-            "следующим треком",
-            "следующей песней",
-            "следующей композицией",
-            "после текущ",
-            "после этой песни",
-            "после этого трека",
-            "поставь следующим",
-            "поставь следующей",
-            "включи следующим",
-            "включи следующей",
-            "добавь следующим",
-            "добавь следующей",
-            "добавь следующими",
-            "в начало очереди",
-        ]) || (single && contains(&["следующую", "следующий"]));
-        let enqueue = next || contains(&["в очередь", "в конец очереди"]);
-        Self {
-            enqueue,
-            next,
-            single,
-        }
-    }
-
-    fn prepare(&self, name: &str, args: &mut Value) -> Result<(), String> {
-        if self.enqueue && (name == "music_play" || (name == "media" && args["cmd"] == "next")) {
-            return Err(
-                "Keep the current track playing. Use music_enqueue for this request.".into(),
-            );
-        }
-        if name == "music_enqueue" && args.is_object() {
-            if self.next {
-                args["at"] = json!("next");
+/// No dynamic service/method forwarding. Unknown names have no station handler.
+fn station_tool(device: &DeviceCall, name: &str, a: &Value) -> Option<Result<Value, String>> {
+    Some(match name {
+        "timer_start" => crate::timer::start(device, a),
+        "timer_list" => device("maind", "timer.list", Value::Null),
+        "timer_cancel" => crate::timer::cancel(device, a),
+        "timer_dismiss" => device("maind", "timer.dismiss", Value::Null),
+        "alarm_set" => device("maind", "alarm.set", a.clone()),
+        "alarm_list" => device("maind", "alarm.list", Value::Null),
+        "alarm_delete" => device("maind", "alarm.delete", a.clone()),
+        "alarm_dismiss" => device("maind", "alarm.dismiss", Value::Null),
+        "volume_get" => device("maind", "volume.get", Value::Null),
+        "volume_set" => device(
+            "maind",
+            "volume.set",
+            json!({ "level": a["level"].as_u64().unwrap_or(0).min(100) }),
+        ),
+        "media" => {
+            let mut p = json!({ "cmd": a["cmd"], "source": "assistant" });
+            for k in ["position_ms", "delta_ms", "on", "mode"] {
+                if !a[k].is_null() {
+                    p[k] = a[k].clone();
+                }
             }
-            if self.single {
-                args["max"] = json!(1);
-            }
+            device("mediad", "media.command", p)
         }
-        Ok(())
-    }
+        "music_search" | "music_play" | "music_list" | "music_enqueue" | "music_queue"
+        | "music_like" => {
+            let method = format!("music.{}", &name["music_".len()..]);
+            let mut p = match a {
+                Value::Object(m) => Value::Object(m.clone()),
+                _ => json!({}),
+            };
+            if name == "music_search" {
+                // Speech needs only a few hits; keep the tool output small.
+                if p["limit"].is_null() {
+                    p["limit"] = json!(5);
+                }
+            }
+            device("mediad", &method, p)
+        }
+        "music_now" => device("mediad", "media.status", Value::Null).map(|v| {
+            json!({ "source": v["source"], "app": v["app"], "context": v["context"],
+                    "item": v["item"], "queue": v["queue"], "active": v["active"],
+                    "state": v["players"].as_array().and_then(|ps| ps.iter()
+                        .find(|p| p["id"] == v["active"])).map(|p| p["state"].clone()) })
+        }),
+        "ring_music_get" => device("maind", "ring.music.get", Value::Null),
+        "ring_music_set" => device("maind", "ring.music", json!({"style":a["style"]})),
+        "ambient_get" => device(ls_ipc::services::AMBILIGHTD, "ambient.get", Value::Null),
+        "ambient_set" => device(ls_ipc::services::AMBILIGHTD, "ambient.set", a.clone()),
+        "ambient_toggle" => device(ls_ipc::services::AMBILIGHTD, "ambient.toggle", Value::Null),
+        "ambient_next_effect" => device(
+            ls_ipc::services::AMBILIGHTD,
+            "ambient.next_effect",
+            Value::Null,
+        ),
+        "dnd_set" => device("maind", "dnd.set", json!({ "on": a["on"] })),
+        _ => return None,
+    })
 }
 
 impl Thinker {
@@ -456,9 +453,10 @@ impl Thinker {
              - For a wake-up or an alarm at a local clock time use alarm_set once per requested alarm. Preserve requested dates, repeat days and labels. For today or tomorrow pass the relative date directly. For other relative dates or a request to wake up in a number of minutes, use local_now from alarm_list to calculate the date and time. Ask when the time or schedule is ambiguous. Use alarm_list to identify the right alarm before editing, toggling or deleting, and ask if several match. Use alarm_dismiss to stop a ringing alarm. Confirm the returned schedule and, if enabled, the next local time. Never retry a write with an uncertain result.\n\
              - Use ambient_* for the speaker's own rear strip (подсветка, задняя полоска, амбилайт). If dnd is true, the strip stays dark until do-not-disturb ends. Explain this and leave DND alone unless explicitly asked. If output is sim or error, report the hardware is unavailable.\n\
              - To add music to the queue use music_enqueue, including during phone playback. For a named artist or song \
-             requested next (включи следующую песню исполнителя, следующим треком, после этой) use at next. \
+             requested next use at next. For an addition to the end use at end. \
              For one song by an artist use kind artist and max 1. For a plain skip with no music requested use media next. \
              Keep the current music playing even if enqueue fails. Never fall back to music_play or retry an uncertain write.\n\
+             - For a request to play the song just discussed, resolve its title and artist from the recent conversation. If clear, use both in a track query without naming a provider unless the user chose one. If ambiguous, ask which song. Never substitute the current player item for the discussed track.\n\
              - To start music immediately use music_play (query or a ref from music_search/music_list); say what started using its display \
              string, in one short phrase. Continue with similar music (then: radio) only when the user asked for it. On an \
              error say plainly what happened (nothing found, TIDAL not signed in, no network).\n\
@@ -482,21 +480,17 @@ impl Thinker {
         ];
         let mut forecast = None;
         let mut searched = false;
-        let queue = QueueRequest::parse(request);
         for round in 0.. {
             if cancelled.load(Ordering::Acquire) {
                 return Err("conversation closed".into());
             }
-            let tools = if round < MAX_TOOL_ROUNDS {
-                tools(self.x.keys.tweets_ready(), self.x.keys.users_ready())
-            } else {
-                vec![]
-            };
-            let mut tools = tools;
-            if queue.enqueue {
-                tools.retain(|t| t["name"] != "music_play");
-            }
+            let mut tools = Vec::new();
             if round < MAX_TOOL_ROUNDS {
+                tools = station_tools();
+                tools.push(parallel_search_tool(
+                    self.x.keys.tweets_ready(),
+                    self.x.keys.users_ready(),
+                ));
                 tools.extend(self.research.definitions(&self.x));
                 if hass_enabled {
                     tools.extend(hass::definitions());
@@ -540,7 +534,7 @@ impl Thinker {
                             it["arguments"].as_str().unwrap_or("{}"),
                             it["call_id"].clone(),
                         );
-                        let mut args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                        let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
                         if display && name == directed::NAME {
                             return spoken_answer(
                                 args["speech"].as_str().unwrap_or_default(),
@@ -563,15 +557,14 @@ impl Thinker {
                             }
                             "hass_list" | "hass_control" if hass_enabled => home
                                 .get_or_insert_with(hass::Home::default)
-                                .call(name, &args),
+                                .call(name, &args)
+                                .map(|v| v.to_string()),
                             "parallel_search" => {
                                 let result = self.tool(name, &args);
                                 searched |= result.is_ok();
                                 result
                             }
-                            _ => queue
-                                .prepare(name, &mut args)
-                                .and_then(|_| self.tool(name, &args)),
+                            _ => self.tool(name, &args),
                         }
                         .unwrap_or_else(|e| format!("Error: {e}"));
                         // HTTP arguments and responses may contain authorization or private content.
@@ -590,67 +583,12 @@ impl Thinker {
     }
 
     fn tool(&self, name: &str, a: &Value) -> Result<String, String> {
-        let d = |svc: &str, m: &str, p: Value| (self.device)(svc, m, p).map(|v| v.to_string());
-        match name {
-            "parallel_search" => self.parallel_search(a),
-            "timer_start" => crate::timer::start(&self.device, a).map(|v| v.to_string()),
-            "timer_list" => d("maind", "timer.list", Value::Null),
-            "timer_cancel" => crate::timer::cancel(&self.device, a).map(|v| v.to_string()),
-            "timer_dismiss" => d("maind", "timer.dismiss", Value::Null),
-            "alarm_set" => d("maind", "alarm.set", a.clone()),
-            "alarm_list" => d("maind", "alarm.list", Value::Null),
-            "alarm_delete" => d("maind", "alarm.delete", a.clone()),
-            "alarm_dismiss" => d("maind", "alarm.dismiss", Value::Null),
-            "volume_get" => d("maind", "volume.get", Value::Null),
-            "volume_set" => d(
-                "maind",
-                "volume.set",
-                json!({ "level": a["level"].as_u64().unwrap_or(0).min(100) }),
-            ),
-            "media" => {
-                let mut p = json!({ "cmd": a["cmd"], "source": "assistant" });
-                for k in ["position_ms", "delta_ms", "on", "mode"] {
-                    if !a[k].is_null() {
-                        p[k] = a[k].clone();
-                    }
-                }
-                d("mediad", "media.command", p)
-            }
-            "music_search" | "music_play" | "music_list" | "music_enqueue" | "music_queue"
-            | "music_like" => {
-                let method = format!("music.{}", &name["music_".len()..]);
-                let mut p = match a {
-                    Value::Object(m) => Value::Object(m.clone()),
-                    _ => json!({}),
-                };
-                if name == "music_search" {
-                    // Speech needs only a few hits; keep the tool output small.
-                    if p["limit"].is_null() {
-                        p["limit"] = json!(5);
-                    }
-                }
-                d("mediad", &method, p)
-            }
-            "music_now" => d("mediad", "media.status", Value::Null).map(|s| {
-                let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
-                json!({ "source": v["source"], "app": v["app"], "context": v["context"],
-                        "item": v["item"], "queue": v["queue"], "active": v["active"],
-                        "state": v["players"].as_array().and_then(|ps| ps.iter()
-                            .find(|p| p["id"] == v["active"])).map(|p| p["state"].clone()) })
-                .to_string()
-            }),
-            "ring_music_get" => d("maind", "ring.music.get", Value::Null),
-            "ring_music_set" => d("maind", "ring.music", json!({"style":a["style"]})),
-            "ambient_get" => d(ls_ipc::services::AMBILIGHTD, "ambient.get", Value::Null),
-            "ambient_set" => d(ls_ipc::services::AMBILIGHTD, "ambient.set", a.clone()),
-            "ambient_toggle" => d(ls_ipc::services::AMBILIGHTD, "ambient.toggle", Value::Null),
-            "ambient_next_effect" => d(
-                ls_ipc::services::AMBILIGHTD,
-                "ambient.next_effect",
-                Value::Null,
-            ),
-            "dnd_set" => d("maind", "dnd.set", json!({ "on": a["on"] })),
-            other => self.research.call(other, a, &self.search, &self.x),
+        if name == "parallel_search" {
+            return self.parallel_search(a);
+        }
+        match station_tool(&self.device, name, a) {
+            Some(result) => result.map(|v| v.to_string()),
+            None => self.research.call(name, a, &self.search, &self.x),
         }
     }
 
@@ -844,34 +782,20 @@ mod tests {
     }
 
     #[test]
-    fn named_song_next_preserves_cast_and_limits_artist_expansion() {
-        let queue = QueueRequest::parse(
-            "Мойша, включи следующую песню и, допустим, любую песню Канье Уэста",
-        );
-        let mut args = json!({"query":"Kanye West", "kind":"artist"});
-        assert!(queue.prepare("music_play", &mut args).is_err());
-        assert!(queue.prepare("media", &mut json!({"cmd":"next"})).is_err());
-        queue.prepare("music_enqueue", &mut args).unwrap();
-        assert_eq!(
-            args,
-            json!({"query":"Kanye West","kind":"artist","at":"next","max":1})
-        );
-    }
-
-    #[test]
-    fn queue_additions_and_transport_are_distinct() {
-        let mut args = json!({"ref":"tidal:artist:25022","max":3});
-        let add = QueueRequest::parse("Добавь три трека Ye в очередь");
-        assert!(add.prepare("music_play", &mut args).is_err());
-        add.prepare("music_enqueue", &mut args).unwrap();
-        assert_eq!(args, json!({"ref":"tidal:artist:25022","max":3}));
-        let followup = QueueRequest::parse("Следующую именно. Следующим треком");
-        followup.prepare("music_enqueue", &mut args).unwrap();
-        assert_eq!(args["at"], "next");
-        let skip = QueueRequest::parse("Включи следующую песню");
-        skip.prepare("media", &mut json!({"cmd":"next"})).unwrap();
-        let play = QueueRequest::parse("Включи любую песню Канье Уэста");
-        play.prepare("music_play", &mut args).unwrap();
+    fn queue_parameters_reach_the_provider_unchanged() {
+        let device: DeviceCall = Arc::new(|service, method, params| {
+            assert_eq!((service, method), ("mediad", "music.enqueue"));
+            Ok(params)
+        });
+        for (at, count) in [("next", 1), ("end", 3)] {
+            let args = json!({"query":"Artist","kind":"artist","at":at,"max":count});
+            assert_eq!(
+                station_tool(&device, "music_enqueue", &args)
+                    .unwrap()
+                    .unwrap(),
+                args
+            );
+        }
     }
 
     #[test]
@@ -897,7 +821,7 @@ mod tests {
             model: String::new(),
             effort: String::new(),
         };
-        let definitions = tools(false, false);
+        let definitions = station_tools();
         let set = json!({"on":true, "brightness":0.4, "color":[0,0,255,0], "effect":"breathe", "transition_ms":800});
         for (name, method, params) in [
             ("alarm_list", "alarm.list", Value::Null),

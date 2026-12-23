@@ -4,7 +4,7 @@
 //! {rid, ...}` event to the provider's adapter, whose `provider.reply {rid, ...}` completes it.
 
 use ls_ipc::{RpcError, RpcResult};
-use ls_media::item_matches;
+use ls_media::{item_matches, matches_without_guest};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -1378,11 +1378,14 @@ fn first_hit(page: &Value) -> Option<&Value> {
 }
 
 fn matching_hit<'a>(page: &'a Value, query: &str) -> Option<&'a Value> {
-    std::iter::once(&page["top_hit"])
+    let mut candidates = std::iter::once(&page["top_hit"])
         .chain(page["tracks"]["items"].as_array().into_iter().flatten())
         .chain(page["albums"]["items"].as_array().into_iter().flatten())
-        .filter(|v| v["ref"].is_string() && v["available"] != false)
+        .filter(|v| v["ref"].is_string() && v["available"] != false);
+    candidates
+        .clone()
         .find(|v| item_matches(v, query))
+        .or_else(|| candidates.find(|v| matches_without_guest(v, query)))
 }
 
 /// Cheap parameter checks; the provider validates the rest.
@@ -1484,6 +1487,33 @@ mod tests {
     }
 
     #[test]
+    fn guest_credit_only_relaxes_track_titles_after_literal_matches() {
+        let mut page = json!({"top_hit":{"ref":"a","kind":"track","title":"Song [FT. Guest]","artists":[{"name":"Lead"}]}});
+        for query in ["Lead Song", "Song Lead", "Song", "Song ft Guest"] {
+            assert!(matching_hit(&page, query).is_some(), "{query}");
+        }
+        for query in ["Wrong Song", "Song feat Someone Else", "Guest Song"] {
+            assert!(matching_hit(&page, query).is_none(), "{query}");
+        }
+        for title in [
+            "Song (Live)",
+            "Song (Remix)",
+            "Song (feat. Guest) (Live)",
+            "Song (ft.)",
+        ] {
+            page["top_hit"]["title"] = json!(title);
+            assert!(matching_hit(&page, "Lead Song").is_none(), "{title}");
+        }
+        page["top_hit"]["title"] = json!("Song (featuring Guest)");
+        page["tracks"] = json!({"items":[{"kind":"track","ref":"literal","title":"Song"}]});
+        assert_eq!(matching_hit(&page, "Song").unwrap()["ref"], "literal");
+        page["tracks"]["items"][0]["available"] = json!(false);
+        assert_eq!(matching_hit(&page, "Song").unwrap()["ref"], "a");
+        page["top_hit"]["kind"] = json!("album");
+        assert!(matching_hit(&page, "Song").is_none());
+    }
+
+    #[test]
     fn exact_tidal_hit_wins_and_explicit_sources_do_not_fall_back() {
         let mut m = prioritized();
         let now = Instant::now();
@@ -1571,9 +1601,15 @@ mod tests {
 
     #[test]
     fn missing_song_resolves_before_playing_once_on_the_right_player() {
-        for page in [
-            json!({"tracks":{"items":[],"total":0}}),
-            json!({"top_hit":{"ref":"tidal:track:8","title":"Never Let Me Down"}}),
+        for (page, title) in [
+            (
+                json!({"tracks":{"items":[],"total":0}}),
+                "Never See Me Again",
+            ),
+            (
+                json!({"top_hit":{"ref":"tidal:track:8","title":"Never Let Me Down"}}),
+                "Never See Me Again (feat. Guest)",
+            ),
         ] {
             let mut m = prioritized();
             let now = Instant::now();
@@ -1587,7 +1623,7 @@ mod tests {
             assert_eq!(next[0].0, NAS);
             assert_eq!(next[0].2["method"], "search");
             assert_eq!(next[0].2["params"]["types"], json!(["track"]));
-            let hit = json!({"ref":"auvren:track:z","title":"Never See Me Again","kind":"track","artists":[{"name":"Artist"}]});
+            let hit = json!({"ref":"auvren:track:z","title":title,"kind":"track","artists":[{"name":"Artist"}]});
             let out = m.reply(NAS, 2, Some(json!({"top_hit":hit})), None, later);
             let play = sent(&out);
             assert_eq!(play[0].0, NAS);

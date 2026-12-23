@@ -65,6 +65,40 @@ pub fn latin_key(normalized: &str) -> String {
 }
 
 pub fn item_matches(v: &Value, query: &str) -> bool {
+    let title = v["title"]
+        .as_str()
+        .or_else(|| v["name"].as_str())
+        .unwrap_or("");
+    title_matches(v, title, query)
+}
+
+/// Some catalogs append the featured artist to a track's title. Only
+/// remove a final credit, preserving the version and the full lead artist.
+pub fn matches_without_guest(v: &Value, query: &str) -> bool {
+    if v["kind"] != "track" {
+        return false;
+    }
+    let title = v["title"].as_str().unwrap_or("").trim_end();
+    let Some((base, credit)) = title
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once('('))
+        .or_else(|| title.strip_suffix(']').and_then(|s| s.rsplit_once('[')))
+    else {
+        return false;
+    };
+    let Some((tag, guest)) = credit.trim().split_once(char::is_whitespace) else {
+        return false;
+    };
+    let tag = tag.strip_suffix('.').unwrap_or(tag);
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "feat" | "ft" | "featuring"
+    ) && !guest.trim().is_empty()
+        && !guest.contains(['(', ')', '[', ']'])
+        && title_matches(v, base, query)
+}
+
+fn title_matches(v: &Value, title: &str, query: &str) -> bool {
     let query = normalized(query);
     if query.is_empty() {
         return false;
@@ -72,12 +106,7 @@ pub fn item_matches(v: &Value, query: &str) -> bool {
     let latin = latin_key(&query);
     let matches =
         |s: &str| s == query || ((!s.is_ascii() || !query.is_ascii()) && latin_key(s) == latin);
-    let title = normalized(
-        v["title"]
-            .as_str()
-            .or_else(|| v["name"].as_str())
-            .unwrap_or(""),
-    );
+    let title = normalized(title);
     if title.is_empty() {
         return false;
     }

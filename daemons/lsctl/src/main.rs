@@ -8,6 +8,7 @@
 //! lsctl usb --help                          configure USB Host at boot on Orion
 //! lsctl show <art.txt> [seconds=5]           show 12×21 ASCII art (`#` on, `+` half) on the screen
 //! lsctl migrate <etc-dir>                   split legacy station settings during installation
+//! lsctl thinker --help                      select a paired agent or the built-in Thinker
 //! lsctl mcp --help                          manage the voice assistant's MCP servers
 //! ```
 //! `<service>` is `maind`, `mediad`, `ambilightd`, `llmd`, `hassd` or a socket path.
@@ -39,6 +40,16 @@ fn run() -> Result<(), String> {
             return migrate::run(std::path::Path::new(dir)).map_err(|e| format!("migrate: {e}"));
         }
     }
+    if args.first().is_some_and(|s| s == "thinker") {
+        // Keep the pairing prompt and token rotation in one implementation.
+        // Resolve the installed sibling explicitly, never a binary from PATH.
+        use std::os::unix::process::CommandExt;
+        let llmd = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("llmd");
+        let err = std::process::Command::new(&llmd).args(args).exec();
+        return Err(format!("{}: {err}", llmd.display()));
+    }
     if args.first().is_some_and(|s| s == "mcp") {
         return mcp::run(&args[1..]).map_err(|e| format!("mcp: {e}"));
     }
@@ -49,7 +60,7 @@ fn run() -> Result<(), String> {
         return usb::run(&args[1..]).map_err(|e| format!("usb: {e}"));
     }
     let (Some(service), Some(cmd)) = (args.first(), args.get(1)) else {
-        return Err("usage: lsctl <service> <method> [json] | lsctl <service> watch [topics] | lsctl voice <seconds> <out.raw> [history_ms] | lsctl show <art.txt> [seconds] | lsctl wifi --help | lsctl usb --help | lsctl mcp --help".into());
+        return Err("usage: lsctl <service> <method> [json] | lsctl <service> watch [topics] | lsctl voice <seconds> <out.raw> [history_ms] | lsctl show <art.txt> [seconds] | lsctl wifi --help | lsctl usb --help | lsctl mcp --help | lsctl thinker --help".into());
     };
     if service == "voice" {
         let secs: f64 = cmd.parse().map_err(|_| "seconds")?;

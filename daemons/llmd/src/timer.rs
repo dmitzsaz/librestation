@@ -44,53 +44,72 @@ pub fn cancel(device: &DeviceCall, args: &Value) -> Result<Value, String> {
 
 /// Only handle a dedicated delegation, never scan a transcript or tool output.
 /// Free-form delegations keep using the thinking model with the same device tools.
-pub fn direct(device: &DeviceCall, text: &str) -> Option<String> {
-    if text == "alarm_dismiss" {
-        return Some(match device("maind", "alarm.dismiss", Value::Null) {
-            Ok(v) if v["dismissed"] == true => "Сигнал будильника выключен.".into(),
-            Ok(_) => "Сейчас ни один будильник не звонит.".into(),
-            Err(e) => {
-                log::warn!("alarm dismiss: {e}");
-                "Не удалось подтвердить выключение сигнала будильника.".into()
-            }
-        });
+pub enum Direct {
+    AlarmDismiss,
+    TimerDismiss,
+    Start(Value),
+}
+
+impl Direct {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "alarm_dismiss" => Some(Self::AlarmDismiss),
+            "timer_dismiss" => Some(Self::TimerDismiss),
+            text => serde_json::from_str(text.strip_prefix("timer_start ")?)
+                .ok()
+                .map(Self::Start),
+        }
     }
-    let result = if text == "timer_dismiss" {
-        device("maind", "timer.dismiss", Value::Null).map(|v| {
-            if v["dismissed"] == true {
-                "Сигнал таймера выключен.".to_owned()
-            } else {
-                "Сейчас ни один таймер не звонит.".to_owned()
-            }
-        })
-    } else {
-        let args = text.strip_prefix("timer_start ")?;
-        let params = serde_json::from_str::<Value>(args).ok()?;
-        start(device, &params).and_then(|v| {
-            let seconds = v["duration_ms"].as_u64().ok_or("missing duration")? / 1000;
-            let mut duration = Vec::new();
-            for (value, unit) in [
-                (seconds / 3600, "ч"),
-                (seconds / 60 % 60, "мин"),
-                (seconds % 60, "с"),
-            ] {
-                if value > 0 {
-                    duration.push(format!("{value} {unit}"));
+
+    pub fn run(self, device: &DeviceCall) -> String {
+        let result = match self {
+            Self::AlarmDismiss => {
+                return match device("maind", "alarm.dismiss", Value::Null) {
+                    Ok(v) if v["dismissed"] == true => "Сигнал будильника выключен.".into(),
+                    Ok(_) => "Сейчас ни один будильник не звонит.".into(),
+                    Err(e) => {
+                        log::warn!("alarm dismiss: {e}");
+                        "Не удалось подтвердить выключение сигнала будильника.".into()
+                    }
                 }
             }
-            Ok(format!("Таймер на {} запущен.", duration.join(" ")))
+            Self::TimerDismiss => device("maind", "timer.dismiss", Value::Null).map(|v| {
+                if v["dismissed"] == true {
+                    "Сигнал таймера выключен.".to_owned()
+                } else {
+                    "Сейчас ни один таймер не звонит.".to_owned()
+                }
+            }),
+            Self::Start(params) => start(device, &params).and_then(|v| {
+                let seconds = v["duration_ms"].as_u64().ok_or("missing duration")? / 1000;
+                let mut duration = Vec::new();
+                for (value, unit) in [
+                    (seconds / 3600, "ч"),
+                    (seconds / 60 % 60, "мин"),
+                    (seconds % 60, "с"),
+                ] {
+                    if value > 0 {
+                        duration.push(format!("{value} {unit}"));
+                    }
+                }
+                Ok(format!("Таймер на {} запущен.", duration.join(" ")))
+            }),
+        };
+        result.unwrap_or_else(|e| {
+            log::warn!("timer request: {e}");
+            "Не удалось подтвердить команду таймера.".into()
         })
-    };
-    Some(result.unwrap_or_else(|e| {
-        log::warn!("timer request: {e}");
-        "Не удалось подтвердить команду таймера.".into()
-    }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn direct(device: &DeviceCall, text: &str) -> Option<String> {
+        Direct::parse(text).map(|cmd| cmd.run(device))
+    }
 
     #[test]
     fn only_dedicated_commands_skip_the_thinker() {
