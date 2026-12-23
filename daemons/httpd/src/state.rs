@@ -48,6 +48,12 @@ const PARTS: &[(&str, &str, &str, &[Change])] = &[
         &[("media.changed", true)],
     ),
     (
+        "mediad",
+        "room_correction",
+        "room.get",
+        &[("room.changed", true)],
+    ),
+    (
         "airplay",
         "airplay",
         "airplay.status",

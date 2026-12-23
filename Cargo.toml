@@ -47,3 +47,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Vectorize the room and LED filters on the voice capture thread.
+[profile.release.package.maind]
+opt-level = 3

@@ -21,6 +21,7 @@ daemon's code; HTTP 400 bad parameters, 409 refused, 502 music provider, 503 the
 | `/state` | GET | everything below that changes, in one object |
 | `/events` | WebSocket | the state, then changes |
 | `/volume` | PUT | `{"level"?: 0–100, "muted"?}` |
+| `/room-correction` | GET PUT | Read the adaptive music filter or set `{"enabled":true}` or `{"enabled":false}`. |
 | `/volume/step` | POST | `{"steps": ±n}` |
 | `/dnd` | PUT | `{"on": true, false, or null = schedule}` |
 | `/brightness` | PUT | `{"level": 0–255, or null = automatic}` |
@@ -44,6 +45,21 @@ daemon's code; HTTP 400 bad parameters, 409 refused, 502 music provider, 503 the
 
 `/events` sends `{"type":"state","state":{…}}`, then `{"type":"patch","key":"volume","value":{…}}`.
 The part of a daemon that is away is `null`.
+
+Both methods return the same object as the `room_correction` part of
+`/state` and `/events`. Only `enabled` persists. The `profile` names the
+speaker model. Each entry in `bands` gives the center `hz` and the current
+target `gain_db` for one filter, including while bypassed. `updates` counts
+changes to these targets since mediad started. `analyzer_available` means
+that a compatible capture service is connected. Muting the microphones
+pauses learning and keeps the last targets in memory.
+
+The state is null and the endpoint returns 409 when the music output is
+disabled, the profile is invalid, or neither an analyzer nor a learned curve
+is available. If the analyzer disconnects before the first update, a PUT
+can still turn off a saved enabled switch and returns null. A broken switch
+file defaults to off. Invalid PUT fields return 422. See
+[music output and room analysis](../../deploy/alsa/room/ROOM.md).
 
 `/frames` (WebSocket) shows what the LEDs do, up to 50 times a second: `{"t", "ring", "screen", "light"}`.
 The first message has everything, the next ones only what changed. `t` is the station's time in ms,

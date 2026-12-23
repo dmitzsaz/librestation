@@ -330,6 +330,8 @@ impl Default for BrightnessCfg {
 #[serde(default)]
 pub struct VoiceCfg {
     pub enabled: bool,
+    /// Allow local acoustic measurements while a music output requests them.
+    pub room_analysis: bool,
     pub wake_word: ls_ipc::voice::WakeWord,
     /// `alsa:<pcm>` (e.g. `alsa:default`), `file:<path.wav>` (looped, real-time paced) or `silence`.
     pub source: String,
@@ -348,6 +350,7 @@ impl Default for VoiceCfg {
     fn default() -> Self {
         VoiceCfg {
             enabled: false,
+            room_analysis: false,
             wake_word: Default::default(),
             source: "silence".into(),
             engine: EngineConfig::default(),

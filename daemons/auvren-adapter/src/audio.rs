@@ -133,7 +133,8 @@ impl MediaSource for Source {
 }
 
 struct Block {
-    samples: Vec<i16>,
+    // Symphonia aligns 24-bit input in the high bits of the full-scale i32.
+    samples: Vec<i32>,
     rate: u32,
     channels: u32,
 }
@@ -191,7 +192,7 @@ fn decode(
         if !(1..=8).contains(&channels) || !(8000..=384000).contains(&rate) {
             return Err("unsupported channel count or sample rate".into());
         }
-        let mut samples = vec![0i16; audio.samples_interleaved()];
+        let mut samples = vec![0i32; audio.samples_interleaved()];
         audio.copy_to_slice_interleaved(&mut samples);
         if out
             .send(Ok(Block {
@@ -219,13 +220,66 @@ pub(super) struct Start {
 
 const POLL: Duration = Duration::from_millis(20);
 
+enum Output {
+    Wide(Pcm<i32>),
+    Narrow(Pcm, Vec<i16>),
+}
+
+impl Output {
+    fn open(name: &str, block: &Block) -> Result<Self, String> {
+        alsa::clear_stale_dmix(1024);
+        match Pcm::open_playback_i32(name, block.channels, block.rate, 100_000) {
+            Ok(pcm) => Ok(Self::Wide(pcm)),
+            Err(wide) => {
+                // A fixed-format device without a plug may only accept S16_LE.
+                let pcm = Pcm::open(
+                    name,
+                    Direction::Playback,
+                    block.channels,
+                    block.rate,
+                    100_000,
+                )
+                .map_err(|narrow| format!("S32_LE: {wide}, S16_LE: {narrow}"))?;
+                log::warn!("Auvren using S16_LE on {name}: {wide}");
+                Ok(Self::Narrow(pcm, Vec::new()))
+            }
+        }
+    }
+
+    fn matches(&self, block: &Block) -> bool {
+        let format = match self {
+            Self::Wide(p) => (p.channels(), p.rate),
+            Self::Narrow(p, _) => (p.channels(), p.rate),
+        };
+        format == (block.channels, block.rate)
+    }
+
+    fn write(&mut self, samples: &[i32]) -> Result<usize, String> {
+        match self {
+            Self::Wide(pcm) => pcm.write(samples),
+            Self::Narrow(pcm, buf) => {
+                buf.clear();
+                buf.extend(samples.iter().map(|s| (s >> 16) as i16));
+                pcm.write(buf)
+            }
+        }
+    }
+
+    fn drain(&mut self) -> Result<(), String> {
+        match self {
+            Self::Wide(p) => p.drain(),
+            Self::Narrow(p, _) => p.drain(),
+        }
+    }
+}
+
 fn play(
     start: Start,
     blocks: Receiver<Packet>,
     pcm: Option<&str>,
     tx: &Sender<Msg>,
 ) -> Result<(), String> {
-    let mut output: Option<Pcm> = None;
+    let mut output: Option<Output> = None;
     let mut paused = false;
     let mut position = Duration::ZERO;
     let mut reported = None;
@@ -269,7 +323,7 @@ fn play(
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     if let Some(mut out) = output {
-                        out.drain();
+                        out.drain()?;
                     }
                     report(PlayState::Stopped, position);
                     return Ok(());
@@ -281,18 +335,11 @@ fn play(
         let count = (block.rate / 50) as usize * channels;
         let end = (offset + count).min(block.samples.len());
         let frames = if let Some(name) = pcm {
-            if output
-                .as_ref()
-                .is_none_or(|o| o.rate != block.rate || o.channels != block.channels)
-            {
-                alsa::clear_stale_dmix(1024);
-                output = Some(Pcm::open(
-                    name,
-                    Direction::Playback,
-                    block.channels,
-                    block.rate,
-                    100_000,
-                )?);
+            if output.as_ref().is_none_or(|o| !o.matches(block)) {
+                if let Some(mut out) = output.take() {
+                    out.drain()?;
+                }
+                output = Some(Output::open(name, block)?);
             }
             output
                 .as_mut()
@@ -367,6 +414,50 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn decode_preserves_signed_24_bit_wav_low_bytes() {
+        let values = [-8_388_608_i32, 8_388_607, -1, 1, 0x123456, -0x123456];
+        let mut wav = b"RIFF\x36\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+        wav.extend(48000_u32.to_le_bytes());
+        wav.extend((48000_u32 * 6).to_le_bytes());
+        wav.extend(b"\x06\0\x18\0data\x12\0\0\0");
+        for value in values {
+            wav.extend(&value.to_le_bytes()[..3]);
+        }
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let file = File {
+            url: format!("http://{}/song.wav", server.local_addr().unwrap()),
+            size: wav.len() as u64,
+        };
+        let worker = thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            for line in BufReader::new(&client).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                wav.len()
+            )
+            .unwrap();
+            client.write_all(&wav).unwrap();
+        });
+        let (tx, rx) = mpsc::sync_channel(4);
+        decode(
+            ureq::Agent::config_builder().proxy(None).build().into(),
+            file,
+            &tx,
+            |_, _| {},
+        )
+        .unwrap();
+        drop(tx);
+        let samples: Vec<_> = rx.into_iter().flat_map(|b| b.unwrap().samples).collect();
+        assert_eq!(samples, values.map(|s| s << 8));
+        worker.join().unwrap();
+    }
 
     #[test]
     fn seek_uses_the_file_etag_and_rejects_a_changed_version() {

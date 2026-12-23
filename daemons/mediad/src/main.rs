@@ -1,7 +1,7 @@
 //! `mediad` — media coordinator.
 //!
 //! Player adapters connect to `mediad.sock`, call
-//! `player.register {player, caps, provider?, duck?, handoff?, transient?}` and then `player.update {player, state, metadata?,
+//! `player.register {player, caps, provider?, duck?, shared_output?, handoff?, transient?}` and then `player.update {player, state, metadata?,
 //! position_ms?}`; commands reach them as the event `player.command {player, cmd}` on the same
 //! connection. Controllers use `media.command {cmd: play|pause|play_pause|stop|next|previous|
 //! seek|restart|shuffle|repeat, player?}`, `media.status`, and the assistant uses `focus.acquire {app, mode: duck|pause}` /
@@ -16,6 +16,7 @@
 mod coordinator;
 mod ducker;
 mod music;
+mod output;
 mod visual;
 
 use coordinator::{Coordinator, DuckControl, Effect, Extras, FocusMode, Metadata, PlayState};
@@ -42,6 +43,7 @@ struct Config {
     duck_fraction: f32,
     duck_ramp_ms: u64,
     music: MusicConfig,
+    music_output: Option<output::Config>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -61,6 +63,7 @@ impl Default for Config {
             duck_fraction: 0.5,
             duck_ramp_ms: 300,
             music: MusicConfig::default(),
+            music_output: None,
         }
     }
 }
@@ -78,6 +81,7 @@ struct Daemon {
     ducker: ducker::Ducker,
     maind: Link,
     volume: Option<Value>,
+    output: Option<output::Output>,
 }
 
 fn err(e: coordinator::Error) -> RpcError {
@@ -294,7 +298,7 @@ impl Daemon {
                     policy: coordinator::Policy,
                 }
                 let block = p.get("provider").filter(|b| !b.is_null());
-                let p: P = params(p)?;
+                let mut p: P = params(p)?;
                 if p.player.trim().is_empty() {
                     return Err(RpcError::bad_params("missing player"));
                 }
@@ -309,13 +313,14 @@ impl Daemon {
                 if let Some(provider) = block {
                     self.music.validate_registration(&p.player, provider)?;
                 }
-                if let Some(d) = &p.duck {
+                p.policy.shared_output &= self.output.is_some();
+                let duck = p.duck.filter(|_| !p.policy.shared_output);
+                if let Some(d) = &duck {
                     self.ducker.register(&d.control, d.max);
                 }
                 let fx = self
                     .coord
-                    .register(client, &p.player, p.caps, p.duck, p.policy)
-                    .map_err(err)?;
+                    .register(client, &p.player, p.caps, duck, p.policy);
                 self.run_effects(fx);
                 let out = self.music.register(client, &p.player, block);
                 self.run_music(out);
@@ -397,6 +402,11 @@ impl Daemon {
                     .send_to(client, "media.visual", self.visuals.snapshot());
                 Ok(Value::Null)
             }
+            "room.capture" | "room.get" | "room.set" | "room.sample" => self
+                .output
+                .as_mut()
+                .ok_or_else(|| RpcError::refused("music output is disabled"))?
+                .room(client, method, p, &self.api),
             "media.status" => Ok(self.coord.status()),
             "focus.acquire" => {
                 #[derive(Deserialize)]
@@ -469,7 +479,20 @@ fn main() {
         tx,
         Msg::Maind,
     );
+    let output = match (cfg.mode, cfg.outputs.audio, cfg.music_output) {
+        (HwMode::Device, true, Some(config)) => {
+            match output::Output::start(config, cfg.duck_ramp_ms) {
+                Ok(output) => Some(output),
+                Err(e) => {
+                    log::error!("music output unavailable: {e}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut d = Daemon {
+        output,
         api,
         coord: Coordinator::new(cfg.duck_fraction),
         visuals: visual::Visuals::default(),
@@ -499,6 +522,11 @@ fn main() {
                 }
             }
             Ok(Msg::Api(ServerMsg::Disconnected(c))) => {
+                if let Some(output) = &mut d.output {
+                    if output.disconnect(c) {
+                        d.api.emit("room.changed", output.status())
+                    }
+                }
                 let out = d.music.client_gone(c, Instant::now());
                 d.run_music(out);
                 let fx = d.coord.client_gone(c);
@@ -523,5 +551,8 @@ fn main() {
         let out = d.music.tick(Instant::now());
         d.run_music(out);
         d.ducker.tick(Instant::now());
+        if let Some(output) = &mut d.output {
+            output.sync(&d.coord, d.volume.as_ref(), &d.api);
+        }
     }
 }

@@ -15,6 +15,7 @@
 
 mod client;
 mod outbox;
+pub mod room;
 mod server;
 pub mod voice;
 

@@ -7,7 +7,7 @@
 //! the receiver's music commands, when the receiver has them (`getCapabilities`).
 //!
 //! Usage: `tidal-adapter [--socket /tmp/tisoc-controller] [--forward-app-volume]
-//!                       [--duck-control "LS Duck TIDAL Playback Volume"]`
+//!                       [--duck-control "LS Duck TIDAL Playback Volume"] [--shared-output]`
 
 mod bridge;
 mod receiver;
@@ -128,6 +128,7 @@ fn main() {
         args.iter().any(|a| a == "--forward-app-volume"),
         arg("--duck-control"),
     );
+    bridge.shared_output = args.iter().any(|a| a == "--shared-output");
 
     let (tx, rx) = mpsc::channel();
     let writer: Writer = Arc::new(Mutex::new(None));

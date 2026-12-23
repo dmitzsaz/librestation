@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "model": "orion",
+  "playback_hz": 48000,
+  "capture_hz": 96000,
+  "microphones": [0, 1, 2, 3, 4, 5],
+  "bass_references": [3, 4],
+  "analysis_hz": 8000,
+  "window_frames": 1024,
+  "center_bins": [14, 17, 22, 26, 30, 37, 42, 48, 54, 60, 69, 78],
+  "min_coherence": 0.70,
+  "max_cut_db": 3.0,
+  "q": 6.0
+}

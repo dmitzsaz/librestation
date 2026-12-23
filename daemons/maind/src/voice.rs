@@ -64,7 +64,13 @@ pub struct VoiceStatus {
     #[serde(skip)]
     pub analyze_music: bool,
     #[serde(skip)]
+    pub capture_rate: u32,
+    #[serde(skip)]
     pub spectrum: Option<(Instant, Levels)>,
+    #[serde(skip)]
+    pub room: Option<(u64, Arc<ls_ipc::room::Profile>)>,
+    #[serde(skip)]
+    pub observation: Option<ls_ipc::room::Observation>,
 }
 
 fn db(power: f32) -> f32 {
@@ -393,7 +399,10 @@ pub fn start(
         capture_gaps: 0,
         error: None,
         analyze_music: false,
+        capture_rate: 0,
         spectrum: None,
+        room: None,
+        observation: None,
     }));
     let st = status.clone();
     std::thread::Builder::new()
@@ -412,6 +421,8 @@ pub fn start(
                         hub.lock().unwrap().drop_clients();
                         let mut s = st.lock().unwrap();
                         s.running = false;
+                        s.observation = None;
+                        s.room = None;
                         s.error = Some(e);
                     }
                 }
@@ -453,6 +464,7 @@ fn run(
     {
         let mut s = status.lock().unwrap();
         s.running = true;
+        s.capture_rate = info.input_rate;
         s.error = None;
         s.rate = info.output_rate;
         s.engine = engine.name().to_string();
@@ -470,14 +482,17 @@ fn run(
     let mut err = None;
     let mut level_sent = None;
     let mut analyzer = None;
+    let mut room: Option<crate::room::Analyzer> = None;
     while !stop.load(Ordering::Relaxed) {
         let level = speaker_level.load(Ordering::Relaxed);
         if level_sent != Some(level) {
+            room = None;
             engine.set_speaker_volume(level);
             level_sent = Some(level);
         }
         let n = source.read(&mut buf, ch)?;
         if n == 0 {
+            room = None;
             status.lock().unwrap().capture_gaps += 1;
             framer = Framer::new(cfg.map.clone(), info.chunk)?;
             hub.lock().unwrap().drop_clients();
@@ -486,6 +501,32 @@ fn run(
         framer.push_s16(&buf[..n * ch], |m, s| {
             if err.is_some() {
                 return;
+            }
+            // Use the time-aligned input before echo cancellation. Never pass
+            // microphone samples to an IPC client or a second capture device.
+            let request = if cfg.room_analysis && level > 0 && !hub.lock().unwrap().muted {
+                status.lock().unwrap().room.clone()
+            } else {
+                None
+            };
+            if let Some((epoch, profile)) = request {
+                if room.as_ref().is_none_or(|a| a.epoch != epoch) {
+                    room = crate::room::Analyzer::new(
+                        epoch,
+                        profile,
+                        info.input_rate,
+                        info.mics,
+                        info.speakers,
+                    );
+                }
+                if let Some(report) = room
+                    .as_mut()
+                    .and_then(|a| a.push(m, s, info.mics, info.speakers))
+                {
+                    status.lock().unwrap().observation = Some(report);
+                }
+            } else {
+                room = None
             }
             if let Err(e) = engine.process(m, s) {
                 err = Some(e);

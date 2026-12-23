@@ -52,6 +52,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/frames", get(frames))
         .route("/volume", put(volume))
         .route(
+            "/room-correction",
+            get(|app: Ctx| rpc(app, "mediad", "room.get", Value::Null)).put(
+                |app: Ctx, In(b): In<ls_ipc::room::Switch>| {
+                    rpc(app, "mediad", "room.set", json!({"enabled":b.enabled}))
+                },
+            ),
+        )
+        .route(
             "/volume/step",
             post(|app: Ctx, b: In| rpc(app, "maind", "volume.step", b.0)),
         )

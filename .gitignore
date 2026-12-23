@@ -7,6 +7,14 @@ __pycache__/
 *.pyc
 # Vendor-derived files (Yandex Quasar configs) and local machine settings: never committed.
 /deploy/private/
+# Local audio builds, calibration files and measurement captures.
+/deploy/alsa/room/build/
+/deploy/alsa/room/*.so
+/deploy/alsa/room/probe-*
+/deploy/alsa/room/*.raw
+/deploy/alsa/room/*.cpio
+/deploy/alsa/room/orion-hz.csv
+/deploy/alsa/room/profile.inc
 # Personal wake-word weights. The shared model lives in deploy/wakeword/default/.
 /deploy/wakeword/*.json
 *.tflite

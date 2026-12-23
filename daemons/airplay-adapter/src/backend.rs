@@ -18,6 +18,7 @@ use zbus::blocking::{connection::Builder, fdo::DBusProxy, Connection};
 use zbus::zvariant::{OwnedValue, Value};
 
 const RUNTIME: &str = "/data/librestation/airplay";
+const MUSIC: &str = "/data/librestation/room";
 const COVERS: &str = "/run/librestation/airplay-covers";
 const BUS: &str = "unix:path=/run/dbus/tidal_bus";
 const SERVICE: &str = "org.gnome.ShairportSync.LibreStation";
@@ -34,12 +35,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Helper(Child);
 
 impl Helper {
-    fn spawn(program: &str, args: &[&str]) -> Result<Self> {
+    fn spawn(program: &str, args: &[&str], alsa: &Path) -> Result<Self> {
         let mut cmd = Process::new(Path::new(RUNTIME).join(program));
         cmd.args(args)
             .stdin(Stdio::null())
             .env("DBUS_SYSTEM_BUS_ADDRESS", BUS)
-            .env("ALSA_CONFIG_PATH", format!("{RUNTIME}/asound.conf"));
+            .env("ALSA_CONFIG_PATH", alsa);
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -263,17 +264,28 @@ fn run(
     if !dbus.name_has_owner("org.freedesktop.Avahi".try_into()?)? {
         return Err("waiting for Avahi".into());
     }
-    let mut clock = Helper::spawn("nqptp", &[])?;
+    // Keep the receiver's rate policy and its ALSA path paired. The stock
+    // receiver config includes TIDAL's softvol and must stay independent.
+    let music = Path::new(MUSIC);
+    let shared_output =
+        music.join("players.conf").is_file() && music.join("shairport-sync.conf").is_file();
+    let (alsa, receiver) = if shared_output {
+        (music.join("players.conf"), MUSIC)
+    } else {
+        (Path::new(RUNTIME).join("asound.conf"), RUNTIME)
+    };
+    let mut clock = Helper::spawn("nqptp", &[], &alsa)?;
     thread::sleep(Duration::from_millis(150));
     clock.check("nqptp")?;
     let mut sps = Helper::spawn(
         "shairport-sync",
         &[
             "-c",
-            &format!("{RUNTIME}/shairport-sync.conf"),
+            &format!("{receiver}/shairport-sync.conf"),
             "-a",
             &cfg.name,
         ],
+        &alsa,
     )?;
     let deadline = Instant::now() + Duration::from_secs(5);
     for service in [SERVICE, MPRIS] {
@@ -357,6 +369,7 @@ fn run(
         }
         let status = Status {
             ready: true,
+            shared_output,
             session: current,
             error: None,
         };
@@ -484,7 +497,7 @@ mod tests {
             Status {
                 ready: true,
                 session: session(props(state)),
-                error: None,
+                ..Status::default()
             }
             .accepts_volume()
         };

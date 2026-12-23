@@ -58,6 +58,7 @@ impl Default for Config {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Status {
     ready: bool,
+    shared_output: bool,
     error: Option<String>,
     session: Option<Session>,
 }
@@ -302,11 +303,10 @@ impl Adapter {
     }
 
     fn publish(&self, register: bool) {
-        let Some(s) = self
-            .receiver
-            .as_ref()
-            .and_then(|r| r.status.session.as_ref())
-        else {
+        let Some(receiver) = &self.receiver else {
+            return;
+        };
+        let Some(s) = &receiver.status.session else {
             return;
         };
         let Some(g) = self.media.generation() else {
@@ -323,6 +323,7 @@ impl Adapter {
                 "player.register",
                 json!({
                     "player":ID, "duck":duck, "transient":true, "handoff":"stop",
+                    "shared_output":receiver.status.shared_output,
                     "caps":["play","pause","stop","next","previous","repeat","shuffle"]
                 }),
             ) {

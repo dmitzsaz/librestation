@@ -130,6 +130,7 @@ pub struct Bridge {
     /// Forward the app's volume slider to the global volume (receiver started with `--volume off`).
     pub forward_app_volume: bool,
     pub duck_control: Option<String>,
+    pub shared_output: bool,
     /// Latest player state/position/metadata sent to mediad, replayed when mediad reconnects.
     player: serde_json::Map<String, Value>,
     /// Latest global volume from mediad (`media.volume`), sent to every new receiver connection.
@@ -192,6 +193,7 @@ impl Bridge {
             next_request: 1,
             forward_app_volume,
             duck_control,
+            shared_output: false,
             player: Default::default(),
             volume: None,
             caps: Caps::Down,
@@ -209,7 +211,8 @@ impl Bridge {
 
     /// Registration sent whenever mediad (re)connects or the provider's state changes.
     pub fn register(&self) -> Action {
-        let mut p = json!({ "player": PLAYER, "handoff":"pause", "caps": ["play", "pause", "stop", "next", "previous"] });
+        let mut p = json!({ "player": PLAYER, "handoff":"pause", "shared_output": self.shared_output,
+            "caps": ["play", "pause", "stop", "next", "previous"] });
         if let Some(c) = &self.duck_control {
             p["duck"] = json!({ "control": c, "max": 255 });
         }

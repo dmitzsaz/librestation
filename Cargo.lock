@@ -1911,6 +1911,7 @@ dependencies = [
 name = "mediad"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "log",
  "ls-hal",
  "ls-ipc",

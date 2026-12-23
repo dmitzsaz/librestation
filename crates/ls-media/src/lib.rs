@@ -6,9 +6,10 @@ use serde_json::Value;
 /// Parameterized player controls carried by `media.command`.
 pub const TRANSPORT: &[&str] = &["seek", "restart", "shuffle", "repeat"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayState {
+    #[default]
     Idle,
     Stopped,
     Paused,

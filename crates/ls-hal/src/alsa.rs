@@ -11,6 +11,7 @@
 
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
+use std::marker::PhantomData;
 use std::sync::OnceLock;
 
 type PcmPtr = *mut c_void;
@@ -33,6 +34,7 @@ type c_ulong_t = std::ffi::c_ulong;
 const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_STREAM_CAPTURE: c_int = 1;
 const SND_PCM_FORMAT_S16_LE: c_int = 2;
+const SND_PCM_FORMAT_S32_LE: c_int = 10;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 
 fn api() -> Result<&'static Api, String> {
@@ -75,16 +77,17 @@ pub enum Direction {
     Playback,
 }
 
-/// An open interleaved S16_LE PCM.
-pub struct Pcm {
+/// Interleaved PCM. The constructor fixes the ALSA format and sample type together.
+pub struct Pcm<T = i16> {
+    sample: PhantomData<T>,
     api: &'static Api,
     pcm: PcmPtr,
-    pub channels: u32,
+    channels: u32,
     pub rate: u32,
 }
 
 // SAFETY: a PCM handle is used from one thread at a time (methods take &mut self).
-unsafe impl Send for Pcm {}
+unsafe impl<T: Send> Send for Pcm<T> {}
 
 impl Pcm {
     pub fn open(
@@ -94,6 +97,62 @@ impl Pcm {
         rate: u32,
         latency_us: u32,
     ) -> Result<Pcm, String> {
+        Self::open_interleaved(name, dir, channels, rate, latency_us, SND_PCM_FORMAT_S16_LE)
+    }
+
+    /// Reads up to `buf.len() / channels` frames; recovers from overruns (returns 0 then).
+    pub fn read(&mut self, buf: &mut [i16]) -> Result<usize, String> {
+        let frames = (buf.len() / self.channels as usize) as c_ulong_t;
+        // SAFETY: buffer holds `frames * channels` samples.
+        let n = unsafe { (self.api.readi)(self.pcm, buf.as_mut_ptr().cast(), frames) };
+        if n < 0 {
+            // SAFETY: valid handle.
+            let r = unsafe { (self.api.recover)(self.pcm, n as c_int, 1) };
+            if r < 0 {
+                return Err(err(self.api, "snd_pcm_readi", n as c_int));
+            }
+            log::warn!("alsa capture overrun recovered");
+            return Ok(0);
+        }
+        Ok(n as usize)
+    }
+}
+
+impl Pcm<i32> {
+    /// Full-scale signed PCM. ALSA plug aligns the high 24 bits for an S24_LE slave.
+    pub fn open_playback_i32(
+        name: &str,
+        channels: u32,
+        rate: u32,
+        latency_us: u32,
+    ) -> Result<Self, String> {
+        Self::open_interleaved(
+            name,
+            Direction::Playback,
+            channels,
+            rate,
+            latency_us,
+            SND_PCM_FORMAT_S32_LE,
+        )
+    }
+}
+
+impl<T> Pcm<T> {
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    fn open_interleaved(
+        name: &str,
+        dir: Direction,
+        channels: u32,
+        rate: u32,
+        latency_us: u32,
+        format: c_int,
+    ) -> Result<Self, String> {
+        if channels == 0 {
+            return Err("ALSA needs at least one channel".into());
+        }
         let api = api()?;
         let cname = CString::new(name).map_err(|e| e.to_string())?;
         let mut pcm: PcmPtr = std::ptr::null_mut();
@@ -110,7 +169,7 @@ impl Pcm {
         let r = unsafe {
             (api.set_params)(
                 pcm,
-                SND_PCM_FORMAT_S16_LE,
+                format,
                 SND_PCM_ACCESS_RW_INTERLEAVED,
                 channels,
                 rate,
@@ -130,6 +189,7 @@ impl Pcm {
             ));
         }
         Ok(Pcm {
+            sample: PhantomData,
             api,
             pcm,
             channels,
@@ -137,24 +197,7 @@ impl Pcm {
         })
     }
 
-    /// Reads up to `buf.len() / channels` frames; recovers from overruns (returns 0 then).
-    pub fn read(&mut self, buf: &mut [i16]) -> Result<usize, String> {
-        let frames = (buf.len() / self.channels as usize) as c_ulong_t;
-        // SAFETY: buffer holds `frames * channels` samples.
-        let n = unsafe { (self.api.readi)(self.pcm, buf.as_mut_ptr().cast(), frames) };
-        if n < 0 {
-            // SAFETY: valid handle.
-            let r = unsafe { (self.api.recover)(self.pcm, n as c_int, 1) };
-            if r < 0 {
-                return Err(err(self.api, "snd_pcm_readi", n as c_int));
-            }
-            log::warn!("alsa capture overrun recovered");
-            return Ok(0);
-        }
-        Ok(n as usize)
-    }
-
-    pub fn write(&mut self, buf: &[i16]) -> Result<usize, String> {
+    pub fn write(&mut self, buf: &[T]) -> Result<usize, String> {
         let frames = (buf.len() / self.channels as usize) as c_ulong_t;
         // SAFETY: buffer holds `frames * channels` samples.
         let n = unsafe { (self.api.writei)(self.pcm, buf.as_ptr().cast(), frames) };
@@ -178,13 +221,17 @@ impl Pcm {
         (rc >= 0).then_some(frames.max(0) as u64)
     }
 
-    pub fn drain(&mut self) {
+    pub fn drain(&mut self) -> Result<(), String> {
         // SAFETY: valid handle.
-        unsafe { (self.api.drain)(self.pcm) };
+        let rc = unsafe { (self.api.drain)(self.pcm) };
+        if rc < 0 {
+            return Err(err(self.api, "snd_pcm_drain", rc));
+        }
+        Ok(())
     }
 }
 
-impl Drop for Pcm {
+impl<T> Drop for Pcm<T> {
     fn drop(&mut self) {
         // SAFETY: valid handle, closed once.
         unsafe { (self.api.close)(self.pcm) };

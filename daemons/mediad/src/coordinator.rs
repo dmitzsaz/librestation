@@ -15,6 +15,16 @@ pub struct DuckControl {
     pub max: i64,
 }
 
+impl DuckControl {
+    fn target(&self, fraction: f32) -> Effect {
+        Effect::Duck {
+            control: self.control.clone(),
+            max: self.max,
+            fraction,
+        }
+    }
+}
+
 fn full() -> i64 {
     255
 }
@@ -40,11 +50,13 @@ impl Handoff {
 #[serde(default)]
 pub struct Policy {
     pub handoff: Option<Handoff>,
+    /// PCM is routed through mediad, which handles ducking in software.
+    pub shared_output: bool,
     /// Playback ends with the IPC connection. Independent receivers can survive it.
     pub transient: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Player {
     pub id: String,
     /// IPC client of its adapter; 0 while the adapter is disconnected (the player is kept, so
@@ -52,7 +64,7 @@ pub struct Player {
     #[serde(skip)]
     pub client: u64,
     #[serde(skip)]
-    policy: Policy,
+    pub policy: Policy,
     pub caps: BTreeSet<String>,
     pub state: PlayState,
     pub metadata: Metadata,
@@ -91,7 +103,7 @@ pub struct Extras {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FocusMode {
-    /// Attenuate players at stream level, pause those without a duck control.
+    /// Attenuate at stream level, pause players with no attenuation path.
     Duck,
     /// Pause every playing player.
     Pause,
@@ -153,6 +165,57 @@ impl std::fmt::Display for Error {
 
 pub const COMMANDS: &[&str] = &["play", "pause", "stop", "next", "previous"];
 
+impl Player {
+    fn command(&self, cmd: &str) -> Result<Effect, Error> {
+        if self.client == 0 {
+            return Err(Error::BadState(format!(
+                "player {} is disconnected",
+                self.id
+            )));
+        }
+        let cmd = match cmd {
+            "play_pause" if self.state.is_playing() => "pause",
+            "play_pause" => "play",
+            other => other,
+        };
+        if !COMMANDS.contains(&cmd) || !self.caps.contains(cmd) {
+            return Err(Error::Unsupported(self.id.clone(), cmd.into()));
+        }
+        Ok(Effect::Command {
+            client: self.client,
+            player: self.id.clone(),
+            cmd: cmd.into(),
+        })
+    }
+
+    fn focus(&mut self, mode: Option<FocusMode>, fraction: f32, fx: &mut Vec<Effect>) {
+        match (mode, &self.duck) {
+            (None, _) => {
+                if let Some(d) = &self.duck {
+                    fx.push(d.target(1.));
+                }
+                // A disconnected receiver keeps its pending resume until registration.
+                if self.client != 0 && self.paused_by_focus {
+                    self.paused_by_focus = false;
+                    fx.extend(self.command("play"));
+                }
+            }
+            _ if !self.state.is_playing() => {}
+            (Some(FocusMode::Duck), _) if self.policy.shared_output => {}
+            (Some(FocusMode::Duck), Some(d)) => fx.push(d.target(fraction)),
+            _ => {
+                if let Ok(pause) = self.command("pause") {
+                    if let Some(d) = &self.duck {
+                        fx.push(d.target(1.));
+                    }
+                    self.paused_by_focus = true;
+                    fx.push(pause);
+                }
+            }
+        }
+    }
+}
+
 impl Coordinator {
     pub fn new(duck_fraction: f32) -> Self {
         Coordinator {
@@ -160,7 +223,7 @@ impl Coordinator {
             focus: BTreeMap::new(),
             next_token: 1,
             seq: 0,
-            duck_fraction,
+            duck_fraction: duck_fraction.clamp(0., 1.),
         }
     }
 
@@ -170,26 +233,12 @@ impl Coordinator {
 
     /// Playing player with the most recent start; otherwise the most recently played one.
     pub fn active(&self) -> Option<&Player> {
-        let live = || self.players.values().filter(|p| p.client != 0);
-        let playing = live()
-            .filter(|p| p.state.is_playing())
-            .max_by_key(|p| p.played_seq);
-        // Last resort, the only registered player: after a restart a paused receiver may not
-        // report its state on reconnect, but "play" still resumes it.
-        let only = || {
-            if live().count() == 1 {
-                live().next()
-            } else {
-                None
-            }
-        };
-        playing
-            .or_else(|| {
-                live()
-                    .filter(|p| p.played_seq > 0)
-                    .max_by_key(|p| p.played_seq)
-            })
-            .or_else(only)
+        let mut live = self.players.values().filter(|p| p.client != 0);
+        let best = live
+            .clone()
+            .max_by_key(|p| (p.state.is_playing(), p.played_seq))?;
+        // A sole receiver can be resumed before it reports its first state.
+        (best.played_seq > 0 || live.nth(1).is_none()).then_some(best)
     }
 
     pub fn status(&self) -> Value {
@@ -221,59 +270,29 @@ impl Coordinator {
         caps: BTreeSet<String>,
         duck: Option<DuckControl>,
         policy: Policy,
-    ) -> Result<Vec<Effect>, Error> {
-        if let Some(p) = self.players.get(id) {
-            if p.client != client {
-                // A restarted adapter takes over its player.
-                log::info!("player {id}: re-registered by a new client");
+    ) -> Vec<Effect> {
+        let mode = self.focus_mode();
+        let p = self.players.entry(id.into()).or_insert_with(|| Player {
+            id: id.into(),
+            ..Player::default()
+        });
+        let mut fx = Vec::new();
+        if p.duck != duck {
+            if let Some(old) = &p.duck {
+                fx.push(old.target(1.));
             }
         }
-        let prev = self.players.remove(id);
-        // A pause by an assistant focus that ended while the adapter was away: resume now.
-        let resume = prev.as_ref().is_some_and(|p| p.paused_by_focus)
-            && self.focus.is_empty()
-            && caps.contains("play");
-        let still_paused =
-            prev.as_ref().is_some_and(|p| p.paused_by_focus) && !self.focus.is_empty();
-        self.players.insert(
-            id.to_string(),
-            Player {
-                id: id.to_string(),
-                client,
-                caps,
-                policy,
-                state: prev.as_ref().map(|p| p.state).unwrap_or(PlayState::Idle),
-                metadata: prev
-                    .as_ref()
-                    .map(|p| p.metadata.clone())
-                    .unwrap_or_default(),
-                position_ms: None,
-                duck,
-                played_seq: prev.as_ref().map(|p| p.played_seq).unwrap_or(0),
-                paused_by_focus: still_paused,
-                source: prev.as_ref().map(|p| p.source.clone()).unwrap_or_default(),
-                app: prev.as_ref().map(|p| p.app.clone()).unwrap_or_default(),
-                context: prev.as_ref().map(|p| p.context.clone()).unwrap_or_default(),
-                item: prev.as_ref().map(|p| p.item.clone()).unwrap_or_default(),
-                queue: prev.as_ref().map(|p| p.queue.clone()).unwrap_or_default(),
-            },
-        );
-        let mut fx = Vec::new();
-        if resume {
-            fx.push(Effect::Command {
-                client,
-                player: id.to_string(),
-                cmd: "play".into(),
-            });
-        }
-        // Back while a focus is active and (still) playing — also when a pause sent before the
-        // adapter dropped never arrived: duck or pause it like the others (the pending resume
-        // is kept).
-        if self.focus_mode().is_some() && self.players[id].state.is_playing() {
-            fx.extend(self.apply_focus_to(id));
+        // Keep playback, metadata and pending focus across adapter restarts.
+        p.client = client;
+        p.caps = caps;
+        p.policy = policy;
+        p.duck = duck;
+        p.position_ms = None;
+        if mode.is_some() || p.paused_by_focus {
+            p.focus(mode, self.duck_fraction, &mut fx);
         }
         self.changed(&mut fx);
-        Ok(fx)
+        fx
     }
 
     /// A cast has ended. There is no queue to resume, even after a focus release.
@@ -281,11 +300,7 @@ impl Coordinator {
         self.owned(client, id)?;
         let mut fx = Vec::new();
         if let Some(d) = self.players.remove(id).and_then(|p| p.duck) {
-            fx.push(Effect::Duck {
-                control: d.control,
-                max: d.max,
-                fraction: 1.0,
-            });
+            fx.push(d.target(1.));
         }
         self.changed(&mut fx);
         Ok(fx)
@@ -302,11 +317,7 @@ impl Coordinator {
             changed = true;
             if p.policy.transient {
                 if let Some(d) = &p.duck {
-                    fx.push(Effect::Duck {
-                        control: d.control.clone(),
-                        max: d.max,
-                        fraction: 1.0,
-                    });
+                    fx.push(d.target(1.));
                 }
                 return false;
             }
@@ -346,6 +357,8 @@ impl Coordinator {
     ) -> Result<Vec<Effect>, Error> {
         self.seq += 1;
         let seq = self.seq;
+        let focus = self.focus_mode();
+        let fraction = self.duck_fraction;
         let p = self.owned(client, id)?;
         let starting = state.is_some_and(PlayState::is_playing) && !p.state.is_playing();
         let mut fx = Vec::new();
@@ -367,20 +380,19 @@ impl Coordinator {
         if position_ms.is_some() {
             p.position_ms = position_ms;
         }
-        let exclusive = p.policy.handoff.is_some();
-        if starting {
-            fx.extend(self.apply_focus_to(id));
-            if exclusive {
-                // A delayed position update must never take the speakers back.
-                let others: Vec<_> = self
-                    .players
-                    .values()
-                    .filter(|p| p.id != id && (p.state.is_playing() || p.paused_by_focus))
-                    .filter_map(|p| Some((p.id.clone(), p.policy.handoff?)))
-                    .collect();
-                for (other, handoff) in others {
-                    if let Ok(commands) = self.command(handoff.command(), Some(&other)) {
-                        fx.extend(commands);
+        if starting && focus.is_some() {
+            p.focus(focus, fraction, &mut fx);
+        }
+        // A delayed position update must never take the speakers back.
+        if starting && p.policy.handoff.is_some() {
+            for other in self.players.values_mut() {
+                if other.id == id || !(other.state.is_playing() || other.paused_by_focus) {
+                    continue;
+                }
+                if let Some(action) = other.policy.handoff {
+                    if let Ok(cmd) = other.command(action.command()) {
+                        other.paused_by_focus = false;
+                        fx.push(cmd);
                     }
                 }
             }
@@ -415,40 +427,16 @@ impl Coordinator {
                 .ok_or_else(|| Error::UnknownPlayer(id.into()))?,
             None => self.active().ok_or(Error::NoPlayer)?,
         };
-        if target.client == 0 {
-            return Err(Error::BadState(format!(
-                "player {} is disconnected",
-                target.id
-            )));
-        }
-        let cmd = match cmd {
-            "play_pause" => {
-                if target.state.is_playing() {
-                    "pause"
-                } else {
-                    "play"
-                }
-            }
-            c if COMMANDS.contains(&c) => c,
-            c => return Err(Error::Unsupported(target.id.clone(), c.into())),
-        };
-        if !target.caps.contains(cmd) {
-            return Err(Error::Unsupported(target.id.clone(), cmd.into()));
-        }
-        let fx = vec![Effect::Command {
-            client: target.client,
-            player: target.id.clone(),
-            cmd: cmd.into(),
-        }];
+        let effect = target.command(cmd)?;
         // A manual command overrides a pending focus resume.
         let id = target.id.clone();
         if let Some(p) = self.players.get_mut(&id) {
             p.paused_by_focus = false;
         }
-        Ok(fx)
+        Ok(vec![effect])
     }
 
-    fn focus_mode(&self) -> Option<FocusMode> {
+    pub fn focus_mode(&self) -> Option<FocusMode> {
         if self.focus.is_empty() {
             None
         } else if self.focus.values().any(|(_, m, _)| *m == FocusMode::Pause) {
@@ -465,7 +453,7 @@ impl Coordinator {
         self.focus.insert(token, (app.to_string(), mode, client));
         let mut fx = Vec::new();
         if before != self.focus_mode() {
-            fx.extend(self.apply_focus());
+            fx.extend(self.reconcile_focus());
         }
         self.changed(&mut fx);
         (token, fx)
@@ -484,74 +472,10 @@ impl Coordinator {
     }
 
     fn reconcile_focus(&mut self) -> Vec<Effect> {
-        if self.focus.is_empty() {
-            self.restore()
-        } else {
-            self.apply_focus()
-        }
-    }
-
-    fn apply_focus(&mut self) -> Vec<Effect> {
-        let ids: Vec<String> = self.players.keys().cloned().collect();
-        ids.iter().flat_map(|id| self.apply_focus_to(id)).collect()
-    }
-
-    /// Ducks or pauses one playing player according to the current focus.
-    fn apply_focus_to(&mut self, id: &str) -> Vec<Effect> {
         let mode = self.focus_mode();
         let mut fx = Vec::new();
-        if let Some(p) = self.players.get_mut(id) {
-            if !p.state.is_playing() {
-                return fx;
-            }
-            match (mode, &p.duck) {
-                (Some(FocusMode::Duck), Some(d)) => fx.push(Effect::Duck {
-                    control: d.control.clone(),
-                    max: d.max,
-                    fraction: self.duck_fraction,
-                }),
-                (Some(_), _) if p.caps.contains("pause") && p.client != 0 => {
-                    if let Some(d) = &p.duck {
-                        fx.push(Effect::Duck {
-                            control: d.control.clone(),
-                            max: d.max,
-                            fraction: 1.0,
-                        });
-                    }
-                    p.paused_by_focus = true;
-                    fx.push(Effect::Command {
-                        client: p.client,
-                        player: p.id.clone(),
-                        cmd: "pause".into(),
-                    });
-                }
-                _ => {}
-            }
-        }
-        fx
-    }
-
-    fn restore(&mut self) -> Vec<Effect> {
-        let mut fx = Vec::new();
-        for p in self.players.values_mut() {
-            if let Some(d) = &p.duck {
-                fx.push(Effect::Duck {
-                    control: d.control.clone(),
-                    max: d.max,
-                    fraction: 1.0,
-                });
-            }
-            // A disconnected player keeps its pending resume until it registers again.
-            if p.paused_by_focus && p.client != 0 {
-                p.paused_by_focus = false;
-                if p.caps.contains("play") {
-                    fx.push(Effect::Command {
-                        client: p.client,
-                        player: p.id.clone(),
-                        cmd: "play".into(),
-                    });
-                }
-            }
+        for player in self.players.values_mut() {
+            player.focus(mode, self.duck_fraction, &mut fx);
         }
         fx
     }
@@ -572,7 +496,7 @@ mod tests {
     fn shared() -> Policy {
         Policy {
             handoff: Some(Handoff::Pause),
-            transient: false,
+            ..Policy::default()
         }
     }
 
@@ -580,6 +504,7 @@ mod tests {
         Policy {
             handoff: Some(Handoff::Stop),
             transient: true,
+            ..Policy::default()
         }
     }
 
@@ -609,9 +534,8 @@ mod tests {
     #[test]
     fn active_player_and_play_pause() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), duck(), shared()).unwrap();
-        c.register(2, "radio", caps(), None, Policy::default())
-            .unwrap();
+        c.register(1, "tidal", caps(), duck(), shared());
+        c.register(2, "radio", caps(), None, Policy::default());
         assert_eq!(c.command("play_pause", None), Err(Error::NoPlayer)); // two, none ever played
         c.update(2, "radio", Some(PlayState::Playing), None, None)
             .unwrap();
@@ -639,8 +563,8 @@ mod tests {
     #[test]
     fn station_sources_pause_each_other_only_on_start() {
         let mut c = Coordinator::new(0.5);
-        c.register(1, "tidal", caps(), duck(), shared()).unwrap();
-        c.register(2, "auvren", caps(), None, shared()).unwrap();
+        c.register(1, "tidal", caps(), duck(), shared());
+        c.register(2, "auvren", caps(), None, shared());
         c.update(1, "tidal", Some(PlayState::Playing), None, None)
             .unwrap();
         let fx = c
@@ -669,8 +593,8 @@ mod tests {
     fn registered_policy_controls_handoff_and_focus() {
         let source = "library";
         let mut c = Coordinator::new(0.5);
-        c.register(1, source, caps(), None, shared()).unwrap();
-        c.register(2, "remote", caps(), duck(), cast()).unwrap();
+        c.register(1, source, caps(), None, shared());
+        c.register(2, "remote", caps(), duck(), cast());
         c.update(1, source, Some(PlayState::Playing), None, None)
             .unwrap();
         let fx = c
@@ -702,8 +626,8 @@ mod tests {
     #[test]
     fn disconnected_sender_cannot_resume_after_a_focus_pause() {
         let mut c = Coordinator::new(0.5);
-        c.register(1, "tidal", caps(), None, shared()).unwrap();
-        c.register(2, "airplay", caps(), None, cast()).unwrap();
+        c.register(1, "tidal", caps(), None, shared());
+        c.register(2, "airplay", caps(), None, cast());
         c.update(2, "airplay", Some(PlayState::Playing), None, None)
             .unwrap();
         let (token, _) = c.acquire_focus(9, "llmd", FocusMode::Pause);
@@ -715,9 +639,8 @@ mod tests {
     #[test]
     fn duck_focus_and_restore() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), duck(), shared()).unwrap();
-        c.register(2, "radio", caps(), None, Policy::default())
-            .unwrap();
+        c.register(1, "tidal", caps(), duck(), shared());
+        c.register(2, "radio", caps(), None, Policy::default());
         c.update(1, "tidal", Some(PlayState::Playing), None, None)
             .unwrap();
         c.update(2, "radio", Some(PlayState::Playing), None, None)
@@ -745,8 +668,7 @@ mod tests {
     #[test]
     fn manual_pause_during_focus_is_not_undone() {
         let mut c = Coordinator::new(0.25);
-        c.register(2, "radio", caps(), None, Policy::default())
-            .unwrap();
+        c.register(2, "radio", caps(), None, Policy::default());
         c.update(2, "radio", Some(PlayState::Playing), None, None)
             .unwrap();
         let (tok, _) = c.acquire_focus(9, "llmd", FocusMode::Pause);
@@ -760,7 +682,7 @@ mod tests {
     #[test]
     fn assistant_crash_releases_focus() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), duck(), shared()).unwrap();
+        c.register(1, "tidal", caps(), duck(), shared());
         c.update(1, "tidal", Some(PlayState::Playing), None, None)
             .unwrap();
         c.acquire_focus(9, "llmd", FocusMode::Duck);
@@ -776,9 +698,8 @@ mod tests {
     #[test]
     fn adapter_restart_keeps_duck_and_pending_resume() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), duck(), shared()).unwrap();
-        c.register(2, "radio", caps(), None, Policy::default())
-            .unwrap();
+        c.register(1, "tidal", caps(), duck(), shared());
+        c.register(2, "radio", caps(), None, Policy::default());
         c.update(1, "tidal", Some(PlayState::Playing), None, None)
             .unwrap();
         c.update(2, "radio", Some(PlayState::Playing), None, None)
@@ -800,10 +721,7 @@ mod tests {
         }));
         assert!(cmds(&fx).is_empty());
         assert_eq!(
-            cmds(
-                &c.register(3, "radio", caps(), None, Policy::default())
-                    .unwrap()
-            ),
+            cmds(&c.register(3, "radio", caps(), None, Policy::default())),
             vec![("radio".into(), "play".into())]
         );
     }
@@ -811,13 +729,13 @@ mod tests {
     #[test]
     fn player_returning_during_focus_is_paused() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), None, shared()).unwrap();
+        c.register(1, "tidal", caps(), None, shared());
         c.update(1, "tidal", Some(PlayState::Playing), None, None)
             .unwrap();
         c.client_gone(1);
         let (tok, _) = c.acquire_focus(9, "llmd", FocusMode::Pause);
         assert_eq!(
-            cmds(&c.register(2, "tidal", caps(), None, shared()).unwrap()),
+            cmds(&c.register(2, "tidal", caps(), None, shared())),
             vec![("tidal".into(), "pause".into())]
         );
         assert_eq!(
@@ -829,7 +747,7 @@ mod tests {
     #[test]
     fn sole_silent_player_takes_the_play_button() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), None, shared()).unwrap(); // no state report at all
+        c.register(1, "tidal", caps(), None, shared()); // no state report at all
         assert_eq!(
             cmds(&c.command("play_pause", None).unwrap()),
             vec![("tidal".into(), "play".into())]
@@ -839,14 +757,14 @@ mod tests {
     #[test]
     fn pause_lost_with_the_adapter_is_sent_again() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), None, shared()).unwrap();
+        c.register(1, "tidal", caps(), None, shared());
         c.update(1, "tidal", Some(PlayState::Playing), None, None)
             .unwrap();
         let (tok, fx) = c.acquire_focus(9, "llmd", FocusMode::Pause);
         assert_eq!(cmds(&fx), vec![("tidal".into(), "pause".into())]);
         c.client_gone(1); // pause never delivered, still playing
         assert_eq!(
-            cmds(&c.register(2, "tidal", caps(), None, shared()).unwrap()),
+            cmds(&c.register(2, "tidal", caps(), None, shared())),
             vec![("tidal".into(), "pause".into())]
         );
         assert_eq!(
@@ -858,7 +776,7 @@ mod tests {
     #[test]
     fn restored_paused_player_takes_the_play_button() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), None, shared()).unwrap();
+        c.register(1, "tidal", caps(), None, shared());
         c.update(1, "tidal", Some(PlayState::Paused), None, None)
             .unwrap();
         assert_eq!(
@@ -870,7 +788,7 @@ mod tests {
     #[test]
     fn extras_show_in_status_and_survive_reregistration() {
         let mut c = Coordinator::new(0.25);
-        c.register(1, "tidal", caps(), None, shared()).unwrap();
+        c.register(1, "tidal", caps(), None, shared());
         c.update_extras(
             1,
             "tidal",
@@ -887,7 +805,7 @@ mod tests {
         assert_eq!(s["source"], "local");
         assert_eq!(s["item"]["ref"], "tidal:track:1");
         assert_eq!(s["context"], Value::Null);
-        c.register(2, "tidal", caps(), None, shared()).unwrap();
+        c.register(2, "tidal", caps(), None, shared());
         assert_eq!(c.status()["item"]["ref"], "tidal:track:1");
         c.update_extras(
             2,
@@ -905,7 +823,7 @@ mod tests {
     #[test]
     fn player_starting_during_focus_is_ducked() {
         let mut c = Coordinator::new(0.3);
-        c.register(1, "tidal", caps(), duck(), shared()).unwrap();
+        c.register(1, "tidal", caps(), duck(), shared());
         c.acquire_focus(9, "llmd", FocusMode::Duck);
         let fx = c
             .update(1, "tidal", Some(PlayState::Playing), None, None)

@@ -336,7 +336,9 @@ impl Speaker {
     fn close(&mut self, drain: bool) {
         if let Some(mut p) = self.pcm.take() {
             if drain && !SHUTDOWN.load(Ordering::SeqCst) {
-                p.drain();
+                if let Err(e) = p.drain() {
+                    log::warn!("playback: {e}");
+                }
             }
             drop(p);
             OPEN.fetch_sub(1, Ordering::SeqCst);

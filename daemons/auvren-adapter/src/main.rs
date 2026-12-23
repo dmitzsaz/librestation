@@ -97,6 +97,7 @@ pub struct Provider {
     snapshot: Value,
     generation: Option<u64>,
     player: Sender<audio::Start>,
+    shared_output: bool,
     writer: thread::JoinHandle<()>,
     active: Option<Session>,
     next_id: u64,
@@ -131,6 +132,8 @@ impl Provider {
             .into();
         let pcm = (cfg.mode == HwMode::Device && cfg.outputs.audio)
             .then(|| cfg.pcm.unwrap_or_else(|| "default".into()));
+        let shared_output = matches!(pcm.as_deref(), Some("default" | "speakers"))
+            && std::env::args().any(|a| a == "--shared-output");
         let ip = cfg.artwork_ip.unwrap_or(Ipv4Addr::LOCALHOST.into());
         if ip.is_unspecified() || ip.is_multicast() {
             return Err("artwork_ip must name one local address".into());
@@ -173,6 +176,7 @@ impl Provider {
             snapshot: Value::Null,
             generation: None,
             player,
+            shared_output,
             writer,
             active: None,
             next_id: 0,
@@ -201,7 +205,7 @@ impl Provider {
         self.generation = self.media.generation();
         self.send("player.register",json!({
             "player":"auvren","caps":["play","pause","stop","next","previous"],
-            "handoff":"pause","transient":true,
+            "handoff":"pause","transient":true,"shared_output":self.shared_output,
             "provider":{"name":"auvren","kinds":["track","album"],"features":["search","get","list","play","queue"]}
         }));
         if !self.snapshot.is_null() {

@@ -16,6 +16,7 @@ mod geo;
 mod gestures;
 mod music;
 mod ring;
+mod room;
 mod screen_anim;
 mod settings;
 mod spectrum;
@@ -98,6 +99,7 @@ struct Maind {
     pending_settings: Option<settings::Pending>,
     voice_hub: Option<Arc<Mutex<voice::Hub>>>,
     voice_status: Option<Arc<Mutex<voice::VoiceStatus>>>,
+    room_capture: Option<(u32, bool, u64)>,
     speaker_level: Arc<AtomicI32>,
     /// Volume changed and not saved yet (saved ~2 s after the last change).
     volume_saver: ls_ipc::Saver,
@@ -1240,7 +1242,7 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
     let mediad = Link::spawn(
         "mediad",
         socket_path(services::MEDIAD),
-        vec!["media.visual".into()],
+        vec!["media.visual".into(), "media.room".into()],
         tx.clone(),
         Msg::Media,
     );
@@ -1285,6 +1287,7 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
         pending_settings: None,
         voice_hub,
         voice_status,
+        room_capture: None,
         speaker_level,
         volume_saver: Default::default(),
         assistant_owner: None,
@@ -1387,7 +1390,13 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
             Ok(Msg::Media(LinkEvent::Connected)) => {
                 let _ = d.mediad.notify("media.visual.sync", Value::Null);
             }
-            Ok(Msg::Media(LinkEvent::Disconnected)) => d.music.disconnected(),
+            Ok(Msg::Media(LinkEvent::Disconnected)) => {
+                d.music.disconnected();
+                d.room_capture = None;
+            }
+            Ok(Msg::Media(LinkEvent::Event(e))) if e.event == "media.room" => {
+                d.request_room(e.data);
+            }
             Ok(Msg::Media(LinkEvent::Event(e))) if e.event == "media.visual" => {
                 match serde_json::from_value(e.data) {
                     Ok(update) => d.music.update(Instant::now(), update),
@@ -1424,6 +1433,7 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
         let change = d.dnd.update(minute);
         d.dnd_changed(now, change, false);
         d.update_chime(now);
+        d.update_room();
         d.render(now);
     }
 }
