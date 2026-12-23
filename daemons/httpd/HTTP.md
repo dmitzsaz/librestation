@@ -1,0 +1,73 @@
+# ls-httpd
+
+The app connects to `127.0.0.1:8484` through an SSH tunnel over Bluetooth
+(`ls-bled`). This is the default binding. LAN access is opt-in.
+
+**There is no HTTP authentication or TLS.** Anyone with network access can read
+assistant history, control the station and change Wi-Fi settings. Wi-Fi credentials
+travel in clear text. Only enable LAN access on a trusted network. Checks on peer
+addresses and browser headers do not authenticate clients.
+
+## Requests
+
+JSON in and out under `/api/v1`. Errors: `{"error": {"code", "message", "data"?}}` with the
+daemon's code; HTTP 400 bad parameters, 409 refused, 502 music provider, 503 the daemon is away,
+504 it did not answer.
+
+| Path | Methods | |
+|---|---|---|
+| `/info` | GET | id, name, version, uptime, memory, disk, temperature, daemons |
+| `/name` | PUT | `{"name"}`: the Bluetooth name of the station, announced over mDNS too |
+| `/state` | GET | everything below that changes, in one object |
+| `/events` | WebSocket | the state, then changes |
+| `/volume` | PUT | `{"level"?: 0–100, "muted"?}` |
+| `/volume/step` | POST | `{"steps": ±n}` |
+| `/dnd` | PUT | `{"on": true, false, or null = schedule}` |
+| `/brightness` | PUT | `{"level": 0–255, or null = automatic}` |
+| `/ambient` | PUT | `{"on"?, "color"?: [r,g,b,w], "brightness"?: 0–1, "effect"?}` |
+| `/ring` | PUT | `{"style": "auto"…"off"}` |
+| `/media` | POST | `{"cmd": "play_pause"…, "player"?}` |
+| `/music/<method>` | POST | `music.<method>` on the coordinator |
+| `/timers`, `/timers/<id>` | GET POST, DELETE | `{"minutes"?, "seconds"?, "label"?}` |
+| `/alarms`, `/alarms/<id>` | GET POST, PATCH DELETE | `{"time", "date"?, "weekdays"?, "label"?, "enabled"?}` |
+| `/timers/dismiss`, `/alarms/dismiss` | POST | stop the ringing |
+| `/assistant` | GET | state, history, last error |
+| `/assistant/activate`, `/assistant/cancel` | POST | start or end a conversation |
+| `/tidal` | GET PATCH | the TIDAL Connect receiver: `{"enabled"?, "name"?}` |
+| `/wifi` | GET | link and saved networks |
+| `/wifi/scan` | POST | access points in range |
+| `/wifi/networks`, `/wifi/networks/<ssid>` | PUT, DELETE | `{"ssid", "password"? or "open": true, "connect"?}`; a saved network takes no password |
+| `/usb` | GET PUT | `{"host": bool}`, for the next boot |
+| `/mcp`, `/mcp/<name>` | GET, PUT | `{"enabled": bool}` |
+| `/settings` | GET PATCH | see below |
+
+`/events` sends `{"type":"state","state":{…}}`, then `{"type":"patch","key":"volume","value":{…}}`.
+The part of a daemon that is away is `null`.
+
+`/frames` (WebSocket) shows what the LEDs do, up to 50 times a second: `{"t", "ring", "screen", "light"}`.
+The first message has everything, the next ones only what changed. `t` is the station's time in ms,
+for playing the frames back evenly; the rest is base64, one byte a value: `ring` 36 RGB LEDs, linear;
+`screen` 21×12 levels and `light` 12 RGB zones of the rear light, both before their gamma (2.2 and 2).
+`/frames?every=100` sends the whole picture at most once in 100 ms, for slow links.
+
+`/settings` forwards updates to each owner. Clock format and DND schedules
+apply in `maind` without closing the voice stream. Voice and language changes
+apply to the next conversation. The AirPlay adapter can restart its receiver
+independently. The `airplay` part of `/state` distinguishes enabled, ready and
+the most recent startup error. Updates spanning multiple owners are sequential.
+
+Switching TIDAL Connect off stops its receiver and sets the local marker
+`/data/librestation/var/tidal-off`.
+
+## Configuration
+
+To expose the API on a trusted LAN, edit `/data/librestation/etc/httpd.json`
+and restart `ls-httpd`. For example
+
+```json
+{ "listen": "0.0.0.0:8484", "name": "LibreStation", "mdns": true }
+```
+
+With mDNS enabled the service advertises `_librestation._tcp` with TXT keys
+`id`, `name`, `api=1` and `v`. The configured name is a fallback until Bluetooth
+provides one. The installer preserves existing settings.

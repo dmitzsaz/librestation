@@ -12,6 +12,8 @@ tcng-direct = []
 # Local runs only: WAV recordings of the microphone, wake word input and what goes to GPT-Live
 # (`audio_debug_dir`). Needs src/debug.rs, kept out of git. Never enabled for the station build.
 audio-debug = []
+# Short, local Orion wake-word examples. Requires a separate expiring opt-in.
+wake-samples = []
 
 [dependencies]
 # Time zones for the world_time/holidays tools; the tz database is bundled (no zoneinfo on the station).

@@ -4,6 +4,7 @@
 //! {rid, ...}` event to the provider's adapter, whose `provider.reply {rid, ...}` completes it.
 
 use ls_ipc::{RpcError, RpcResult};
+use ls_media::item_matches;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -249,19 +250,28 @@ impl Music {
         p.chain(h).chain(w).min()
     }
 
+    pub fn validate_registration(&self, player: &str, block: &Value) -> Result<(), RpcError> {
+        let name = block["name"].as_str().unwrap_or(player);
+        if !block.is_object()
+            || name.trim().is_empty()
+            || block.get("name").is_some_and(|v| !v.is_string())
+        {
+            return Err(RpcError::bad_params("invalid provider"));
+        }
+        if self
+            .providers
+            .get(name)
+            .is_some_and(|p| p.player != player && p.client != 0)
+        {
+            return Err(RpcError::refused(
+                "provider already registered by another player",
+            ));
+        }
+        Ok(())
+    }
+
     /// `player.register` from `client`: `block` is its `provider` object, if any.
     pub fn register(&mut self, client: u64, player: &str, block: Option<&Value>) -> Vec<Out> {
-        let mut out = Vec::new();
-        // The adapter of this player was replaced: what it had in flight is lost.
-        let old: Vec<u64> = self
-            .providers
-            .values()
-            .filter(|p| p.player == player && p.client != client && p.client != 0)
-            .map(|p| p.client)
-            .collect();
-        for c in old {
-            out.extend(self.fail_provider_client(c));
-        }
         match block.filter(|b| b.is_object()) {
             Some(b) => {
                 let name = b["name"].as_str().unwrap_or(player).to_string();
@@ -278,10 +288,11 @@ impl Music {
                     .as_str()
                     .map(str::to_string)
                     .unwrap_or_else(|| if features.is_empty() { "down" } else { "ok" }.into());
-                // A provider going down fails its requests now rather than at their deadline.
-                if status != "ok" {
-                    out.extend(self.fail_provider_client(client));
-                }
+                // Fail only requests for the player that changed. Another player may
+                // share its IPC connection.
+                let out = self.fail_providers(|p| {
+                    p.player == player && (p.client != client || p.name != name || status != "ok")
+                });
                 self.providers
                     .retain(|_, p| p.player != player || p.name == name);
                 self.providers.insert(
@@ -295,18 +306,19 @@ impl Music {
                         status,
                     },
                 );
+                out
             }
             None => {
-                out.extend(self.fail_provider_client(client));
+                let out = self.fail_providers(|p| p.player == player);
                 self.providers.retain(|_, p| p.player != player);
+                out
             }
         }
-        out
     }
 
     /// A connection closed: its providers go away, its own requests are cancelled downstream.
     pub fn client_gone(&mut self, client: u64, now: Instant) -> Vec<Out> {
-        let mut out = self.fail_provider_client(client);
+        let mut out = self.fail_providers(|p| p.client == client);
         for p in self.providers.values_mut().filter(|p| p.client == client) {
             p.client = 0;
             p.status = "down".into();
@@ -345,12 +357,12 @@ impl Music {
         }
     }
 
-    /// Fails everything sent to (or waiting on) the adapter on `client`: it went away or changed.
-    fn fail_provider_client(&mut self, client: u64) -> Vec<Out> {
+    /// Fail pending and queued work when a provider disappears or changes owners.
+    fn fail_providers(&mut self, lost: impl Fn(&Provider) -> bool) -> Vec<Out> {
         let names: BTreeSet<String> = self
             .providers
             .values()
-            .filter(|p| p.client == client)
+            .filter(|p| lost(p))
             .map(|p| p.name.clone())
             .collect();
         if names.is_empty() {
@@ -404,9 +416,20 @@ impl Music {
         out
     }
 
+    fn default_name(&self) -> &str {
+        if !self.default_provider.is_empty() {
+            return &self.default_provider;
+        }
+        self.providers
+            .values()
+            .find(|p| p.client != 0 && p.status == "ok")
+            .map(|p| p.name.as_str())
+            .unwrap_or_default()
+    }
+
     pub fn providers(&self) -> Value {
         json!({
-            "default": self.default_provider,
+            "default": self.default_name(),
             "fallback_providers": self.fallback_providers,
             "providers": self.providers.values().map(|p| json!({
                 "name": p.name,
@@ -519,7 +542,7 @@ impl Music {
         if method == "like"
             && !p.contains_key("ref")
             && p.get("offset").and_then(Value::as_u64).unwrap_or(0) == 0
-            && self.check(&self.default_provider, "search").is_ok()
+            && self.check(self.default_name(), "search").is_ok()
         {
             p.insert("ref".into(), json!("current"));
         }
@@ -560,7 +583,7 @@ impl Music {
                     }
                 }
             } else if provider.is_none() {
-                // `tidal:album:1` → provider `tidal`, if there is one by that name.
+                // Resolve a qualified reference by its provider prefix.
                 let prefix = r.split(':').next().unwrap_or("");
                 if self.providers.contains_key(prefix) {
                     provider = Some(prefix.to_string());
@@ -577,7 +600,7 @@ impl Music {
         let catalog_query = provider.is_none()
             && !p.contains_key("ref")
             && p.get("offset").and_then(Value::as_u64).unwrap_or(0) == 0
-            && self.check(&self.default_provider, "search").is_ok()
+            && self.check(self.default_name(), "search").is_ok()
             && match method {
                 "search" => p
                     .get("types")
@@ -591,7 +614,7 @@ impl Music {
                 ),
                 _ => false,
             };
-        let provider = provider.unwrap_or_else(|| self.default_provider.clone());
+        let provider = provider.unwrap_or_else(|| self.default_name().to_owned());
         self.check(&provider, method)?;
         if rel.is_some() {
             self.check(&provider, "get")?;
@@ -787,7 +810,7 @@ impl Music {
         }]
     }
 
-    /// A play by query must look first. TIDAL can return a loosely related song
+    /// A play by query must look first. Providers can return a loosely related song
     /// even for a missing title, and its normal query play starts that song at once.
     #[allow(clippy::too_many_arguments)]
     fn lookup(
@@ -826,6 +849,36 @@ impl Music {
         )
     }
 
+    pub fn transport_params(cmd: &str, params: &Value) -> Result<Map<String, Value>, RpcError> {
+        let mut p = Map::new();
+        match cmd {
+            "seek" => {
+                let pos = params["position_ms"].as_u64();
+                let delta = params["delta_ms"].as_i64();
+                match (pos, delta) {
+                    (Some(v), None) => p.insert("position_ms".into(), json!(v)),
+                    (None, Some(v)) => p.insert("delta_ms".into(), json!(v)),
+                    _ => return Err(RpcError::bad_params("seek takes position_ms or delta_ms")),
+                };
+            }
+            "shuffle" => {
+                let on = params["on"]
+                    .as_bool()
+                    .ok_or_else(|| RpcError::bad_params("shuffle takes on: bool"))?;
+                p.insert("on".into(), json!(on));
+            }
+            "repeat" => {
+                let m = params["mode"].as_str().unwrap_or("");
+                if !["off", "all", "one"].contains(&m) {
+                    return Err(RpcError::bad_params("repeat mode: off|all|one"));
+                }
+                p.insert("mode".into(), json!(m));
+            }
+            _ => {}
+        }
+        Ok(p)
+    }
+
     /// `media.command` seek/restart/shuffle/repeat: to the active player's provider.
     pub fn transport(
         &mut self,
@@ -843,34 +896,7 @@ impl Music {
                 .map(|p| p.name.clone())
                 .ok_or_else(|| perr("not_supported", format!("player {player} cannot {cmd}")))?;
             self.check(&name, cmd)?;
-            let mut p = Map::new();
-            match cmd {
-                "seek" => {
-                    let pos = params["position_ms"].as_u64();
-                    let delta = params["delta_ms"].as_i64();
-                    match (pos, delta) {
-                        (Some(v), None) => p.insert("position_ms".into(), json!(v)),
-                        (None, Some(v)) => p.insert("delta_ms".into(), json!(v)),
-                        _ => {
-                            return Err(RpcError::bad_params("seek takes position_ms or delta_ms"))
-                        }
-                    };
-                }
-                "shuffle" => {
-                    let on = params["on"]
-                        .as_bool()
-                        .ok_or_else(|| RpcError::bad_params("shuffle takes on: bool"))?;
-                    p.insert("on".into(), json!(on));
-                }
-                "repeat" => {
-                    let m = params["mode"].as_str().unwrap_or("");
-                    if !["off", "all", "one"].contains(&m) {
-                        return Err(RpcError::bad_params("repeat mode: off|all|one"));
-                    }
-                    p.insert("mode".into(), json!(m));
-                }
-                _ => {}
-            }
+            let p = Self::transport_params(cmd, params)?;
             let (timeout, margin) = timeouts(cmd);
             Ok(self.send(
                 client,
@@ -1344,42 +1370,11 @@ impl Music {
     }
 }
 
-pub fn normalized(s: &str) -> String {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-        .replace('ё', "е")
-}
-
-/// The same default selection order as the TIDAL worker.
+/// Prefer the top hit, then the first available result by category.
 fn first_hit(page: &Value) -> Option<&Value> {
     std::iter::once(&page["top_hit"])
         .chain(["tracks", "albums", "artists", "playlists"].map(|k| &page[k]["items"][0]))
         .find(|v| v["ref"].is_string() && v["available"] != false)
-}
-
-/// A second comparison key for Russian voice queries against Latin tags.
-/// Keep the original spelling for display, provider requests and literal search.
-pub fn latin_key(normalized: &str) -> String {
-    const RU: &str = "абвгдежзийклмнопрстуфхцчшщъыьэюя";
-    const LATIN: [&str; 32] = [
-        "a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s",
-        "t", "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya",
-    ];
-    let mut key = String::new();
-    for c in normalized.chars() {
-        if let Some(i) = RU.chars().position(|v| v == c) {
-            key.push_str(LATIN[i]);
-        } else {
-            key.push(c);
-        }
-    }
-    key.replace('x', "ks")
-        .replace("ca", "ka")
-        .replace("co", "ko")
-        .replace("cu", "ku")
 }
 
 fn matching_hit<'a>(page: &'a Value, query: &str) -> Option<&'a Value> {
@@ -1388,34 +1383,6 @@ fn matching_hit<'a>(page: &'a Value, query: &str) -> Option<&'a Value> {
         .chain(page["albums"]["items"].as_array().into_iter().flatten())
         .filter(|v| v["ref"].is_string() && v["available"] != false)
         .find(|v| item_matches(v, query))
-}
-
-pub fn item_matches(v: &Value, query: &str) -> bool {
-    let query = normalized(query);
-    if query.is_empty() {
-        return false;
-    }
-    let latin = latin_key(&query);
-    let matches =
-        |s: &str| s == query || ((!s.is_ascii() || !query.is_ascii()) && latin_key(s) == latin);
-    let title = normalized(
-        v["title"]
-            .as_str()
-            .or_else(|| v["name"].as_str())
-            .unwrap_or(""),
-    );
-    if title.is_empty() {
-        return false;
-    }
-    if matches(&title) {
-        return true;
-    }
-    // Compare whole artist names. A word from a different performer's
-    // name plus a swapped title is not a match for the requested song.
-    v["artists"].as_array().into_iter().flatten().any(|a| {
-        let name = normalized(a["name"].as_str().unwrap_or(""));
-        matches(&format!("{name} {title}")) || matches(&format!("{title} {name}"))
-    })
 }
 
 /// Cheap parameter checks; the provider validates the rest.
@@ -2160,6 +2127,15 @@ mod tests {
             &Current::default(),
             t,
         );
+        // The same adapter may also serve an unrelated player. Removing that
+        // player must not fail the search for the first one.
+        assert!(m
+            .validate_registration("other", &json!({"name":"tidal"}))
+            .is_err());
+        assert!(m
+            .register(ADAPTER, "other", Some(&json!({"features":["search"]})))
+            .is_empty());
+        assert!(m.register(ADAPTER, "other", None).is_empty());
         let out = m.register(
             8,
             "tidal",

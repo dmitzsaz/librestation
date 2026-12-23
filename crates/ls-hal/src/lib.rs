@@ -16,6 +16,7 @@ pub mod input;
 pub mod ledclip;
 pub mod light;
 pub mod mixer;
+pub mod playback;
 pub mod sink;
 pub mod wav;
 

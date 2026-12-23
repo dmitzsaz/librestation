@@ -1,13 +1,13 @@
 {
   "hardware": {
     "mode": "device",
-    "outputs": { "screen": true, "ring": true, "backlight": true, "mixer": true },
+    "outputs": { "screen": true, "ring": true, "backlight": true, "mixer": true, "audio": true },
     "ring_order": "bgr",
     "blank_on_start": true
   },
   "display": {
     "animations_dir": "/system/vendor/quasar/ledpatterns/screen",
-    "time_format": "24h",
+    "time_format": "12h",
     "music_ring": "auto",
     "music_ring_state_file": "/data/librestation/var/maind-music-ring.json"
   },

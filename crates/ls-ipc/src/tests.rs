@@ -21,6 +21,8 @@ fn request_response_and_events() {
         for m in rx {
             if let ServerMsg::Request { client, req } = m {
                 if req.method == "echo" {
+                    // The implicit subscription overlaps the client’s explicit prefix.
+                    s.subscribe(client, "test.echoed");
                     s.reply(client, req.id, Ok(req.params.clone()));
                     s.emit("test.echoed", req.params);
                 } else {
@@ -43,6 +45,7 @@ fn request_response_and_events() {
         .call("nope", Value::Null, Duration::from_secs(2))
         .unwrap_err();
     assert_eq!(err.code, RpcError::NO_METHOD);
+    assert!(erx.try_recv().is_err());
     assert_eq!(
         c.call("ping", Value::Null, Duration::from_secs(2)).unwrap(),
         json!("pong")
@@ -57,10 +60,10 @@ fn unsubscribed_client_gets_no_events() {
     let (etx, erx) = mpsc::channel();
     let c = Client::connect(&path, move |e| etx.send(e).unwrap(), || {}).unwrap();
     // Wait until the server registered the client.
-    while !matches!(
+    assert!(matches!(
         rx.recv_timeout(Duration::from_secs(2)),
         Ok(ServerMsg::Connected(_))
-    ) {}
+    ));
     server.emit("x.y", json!(1));
     assert!(erx.recv_timeout(Duration::from_millis(200)).is_err());
     drop(c);
@@ -83,22 +86,17 @@ fn link_reconnects() {
             }
         }
     });
-    loop {
-        match lrx.recv_timeout(Duration::from_secs(10)).unwrap() {
-            LinkEvent::Connected => break,
-            _ => continue,
-        }
-    }
+    let next = || lrx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(next(), LinkEvent::Connected));
+    let first = link.generation().unwrap();
     assert_eq!(link.call("hello", Value::Null).unwrap(), json!("hello"));
-    // Subscribed on connect: events with the prefix arrive.
-    std::thread::sleep(Duration::from_millis(50));
+    link.reset(first);
+    assert!(matches!(next(), LinkEvent::Disconnected));
+    assert!(matches!(next(), LinkEvent::Connected));
+    assert_ne!(link.generation().unwrap(), first);
+    assert!(link.call_on(first, "hello", Value::Null).is_err());
     server.emit("a.b", json!(2));
-    loop {
-        if let LinkEvent::Event(e) = lrx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            assert_eq!(e.event, "a.b");
-            break;
-        }
-    }
+    assert!(matches!(next(), LinkEvent::Event(e) if e.event=="a.b" && e.data==2));
 }
 
 #[test]

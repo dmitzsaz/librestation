@@ -1,9 +1,9 @@
 use crate::outbox::Outbox;
-use crate::{remove_stale_socket, Event, Outgoing, Request, RpcError, RpcResult};
+use crate::{Event, Outgoing, Request, RpcError, RpcResult};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -26,7 +26,7 @@ pub enum ServerMsg {
 
 struct ClientSlot {
     out: Outbox,
-    topics: Vec<String>,
+    topics: std::collections::BTreeSet<String>,
 }
 
 /// Cheap, clonable handle to a listening socket and its connected clients.
@@ -37,6 +37,7 @@ pub struct Server {
 
 struct Inner {
     path: PathBuf,
+    _lock: std::fs::File,
     clients: Mutex<HashMap<ClientId, ClientSlot>>,
     next: AtomicU64,
 }
@@ -55,14 +56,11 @@ impl Server {
         wrap: fn(ServerMsg) -> T,
     ) -> std::io::Result<Server> {
         let path = path.as_ref().to_path_buf();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        remove_stale_socket(&path);
-        let listener = UnixListener::bind(&path)?;
+        let (listener, lock) = crate::listen(&path)?;
         let server = Server {
             inner: Arc::new(Inner {
                 path,
+                _lock: lock,
                 clients: Mutex::new(HashMap::new()),
                 next: AtomicU64::new(1),
             }),
@@ -99,7 +97,7 @@ impl Server {
             id,
             ClientSlot {
                 out,
-                topics: Vec::new(),
+                topics: Default::default(),
             },
         );
         if tx.send(wrap(ServerMsg::Connected(id))).is_err() {
@@ -162,11 +160,7 @@ impl Server {
                 let mut clients = self.inner.clients.lock().unwrap();
                 if let Some(slot) = clients.get_mut(&client) {
                     if req.method == "subscribe" {
-                        for t in topics {
-                            if !slot.topics.contains(&t) {
-                                slot.topics.push(t);
-                            }
-                        }
+                        slot.topics.extend(topics);
                     } else {
                         slot.topics.retain(|t| !topics.contains(t));
                     }
@@ -221,8 +215,21 @@ impl Server {
         self.write(client, &msg);
     }
 
+    /// Register an implicit subscription (for example, volume updates for a new player).
+    /// A client with an explicit subscription still receives each event just once.
+    pub fn subscribe(&self, client: ClientId, topic: &str) {
+        if let Some(slot) = self.inner.clients.lock().unwrap().get_mut(&client) {
+            slot.topics.insert(topic.to_owned());
+        }
+    }
+
     /// Sends an event to every client subscribed to a matching prefix.
     pub fn emit(&self, event: &str, data: Value) {
+        self.emit_with(event, || data);
+    }
+
+    /// Avoid building large payloads (e.g. live frames) without a subscriber.
+    pub fn emit_with(&self, event: &str, build: impl FnOnce() -> Value) {
         let targets: Vec<ClientId> = {
             let clients = self.inner.clients.lock().unwrap();
             clients
@@ -235,9 +242,12 @@ impl Server {
                 .map(|(id, _)| *id)
                 .collect()
         };
+        if targets.is_empty() {
+            return;
+        }
         let msg = Outgoing::Event(Event {
             event: event.to_string(),
-            data,
+            data: build(),
         });
         for c in targets {
             self.write(c, &msg);

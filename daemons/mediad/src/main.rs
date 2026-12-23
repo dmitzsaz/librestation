@@ -1,23 +1,18 @@
 //! `mediad` — media coordinator.
 //!
-//! Player adapters (e.g. `tidal-adapter`) connect to `mediad.sock`, call
-//! `player.register {player, caps, duck?}` and then `player.update {player, state, metadata?,
+//! Player adapters connect to `mediad.sock`, call
+//! `player.register {player, caps, duck?, handoff?, transient?}` and then `player.update {player, state, metadata?,
 //! position_ms?}`; commands reach them as the event `player.command {player, cmd}` on the same
 //! connection. Controllers use `media.command {cmd: play|pause|play_pause|stop|next|previous,
 //! player?}`, `media.status`, and the assistant uses `focus.acquire {app, mode: duck|pause}` /
 //! `focus.release {token}`. Global volume is owned by maind: `player.volume_request` is
 //! forwarded there. Events: `media.changed`, `media.volume`, `media.visual`.
 //!
-//! AirPlay is a built-in receiver. Its player exists only while a sender owns a session.
-//!
 //! Music (`music.search|get|list|play|enqueue|queue|like|cancel|providers`, docs/music-api.md)
 //! goes to a provider: an adapter that registered with a `provider` block. Those requests are
 //! answered later: mediad sends `provider.request {rid, method, params, deadline_ms}` to the
 //! adapter and answers the caller when `provider.reply {rid, result|error}` comes back.
 
-mod airplay;
-mod artwork;
-mod auvren;
 mod coordinator;
 mod ducker;
 mod music;
@@ -33,7 +28,6 @@ use music::{Current, Music, Out};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -44,30 +38,18 @@ struct Config {
     outputs: OutputPolicy,
     alsa_card: u32,
     /// Position of the duck control while the assistant speaks, as a fraction of its range.
-    /// softvol is linear in dB: with `min_dB -40` (deploy/alsa/tidal-duck.conf) 0.5 = -20 dB.
+    /// softvol is linear in dB: with `min_dB -40` 0.5 = -20 dB.
     duck_fraction: f32,
     duck_ramp_ms: u64,
-    airplay: airplay::Config,
     music: MusicConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct MusicConfig {
     /// Provider for `music.*` requests that name none.
     default_provider: String,
     fallback_providers: Vec<String>,
-    auvren: Option<auvren::Config>,
-}
-
-impl Default for MusicConfig {
-    fn default() -> Self {
-        MusicConfig {
-            default_provider: "tidal".into(),
-            fallback_providers: vec![],
-            auvren: None,
-        }
-    }
 }
 
 impl Default for Config {
@@ -78,7 +60,6 @@ impl Default for Config {
             alsa_card: 0,
             duck_fraction: 0.5,
             duck_ramp_ms: 300,
-            airplay: airplay::Config::default(),
             music: MusicConfig::default(),
         }
     }
@@ -87,9 +68,6 @@ impl Default for Config {
 enum Msg {
     Api(ServerMsg),
     Maind(LinkEvent),
-    Auvren(auvren::Event),
-    AirPlay(airplay::Status),
-    AirPlayVolume(u8),
 }
 
 struct Daemon {
@@ -97,10 +75,9 @@ struct Daemon {
     coord: Coordinator,
     visuals: visual::Visuals,
     music: Music,
-    auvren: Option<auvren::Provider>,
-    airplay: Option<airplay::Receiver>,
     ducker: ducker::Ducker,
     maind: Link,
+    volume: Option<Value>,
 }
 
 fn err(e: coordinator::Error) -> RpcError {
@@ -108,17 +85,16 @@ fn err(e: coordinator::Error) -> RpcError {
 }
 
 impl Daemon {
-    /// Mirrors the global volume to every player (e.g. the TIDAL app slider) and subscribers.
     fn mirror_volume(&mut self, v: Value) {
-        if let Some(a) = &mut self.airplay {
-            a.mirror_volume(&v);
-        }
-        for p in self.coord.players() {
-            if p.client != airplay::CLIENT {
-                self.api.send_to(p.client, "media.volume", v.clone());
-            }
-        }
+        self.volume = Some(v.clone());
         self.api.emit("media.volume", v);
+    }
+
+    fn sync_volume(&self, client: u64) {
+        self.api.subscribe(client, "media.volume");
+        if let Some(v) = &self.volume {
+            self.api.send_to(client, "media.volume", v.clone());
+        }
     }
 
     fn run_effects(&mut self, fx: Vec<Effect>) {
@@ -130,16 +106,6 @@ impl Daemon {
                     cmd,
                 } => {
                     log::info!("-> {player}: {cmd}");
-                    if client == auvren::CLIENT {
-                        self.auvren_command(cmd);
-                        continue;
-                    }
-                    if client == airplay::CLIENT {
-                        if let Err(e) = self.airplay_command(&cmd) {
-                            log::warn!("AirPlay {cmd}: {e}");
-                        }
-                        continue;
-                    }
                     self.api.send_to(
                         client,
                         "player.command",
@@ -177,11 +143,6 @@ impl Daemon {
     fn run_music(&mut self, out: Vec<Out>) {
         for o in out {
             match o {
-                Out::Send {
-                    client: auvren::CLIENT,
-                    event,
-                    data,
-                } => self.auvren_request(event, data),
                 Out::Send {
                     client,
                     event,
@@ -264,10 +225,17 @@ impl Daemon {
                     .as_str()
                     .map(str::to_string)
                     .or_else(|| self.coord.active().map(|a| a.id.clone()));
-                if player.as_deref() == Some(airplay::ID) && matches!(cmd, "repeat" | "shuffle") {
-                    if let Some(receiver) = &self.airplay {
-                        return Some(receiver.queue_mode(cmd, p));
-                    }
+                // Players without a catalog may implement parameterized commands directly.
+                if let Some(target) = self.coord.players().find(|t| {
+                    Some(&t.id) == player.as_ref() && t.client != 0 && t.caps.contains(cmd)
+                }) {
+                    return Some(music::Music::transport_params(cmd, p).map(|mut params| {
+                        params.insert("cmd".into(), json!(cmd));
+                        params.insert("player".into(), json!(target.id));
+                        self.api
+                            .send_to(target.client, "player.command", Value::Object(params));
+                        Value::Null
+                    }));
                 }
                 let (r, out) = self
                     .music
@@ -301,46 +269,54 @@ impl Daemon {
 
     fn handle_sync(&mut self, client: u64, method: &str, p: &Value) -> RpcResult {
         match method {
-            "airplay.status" => Ok(self.airplay_status()),
-            "airplay.volume" => self.airplay_volume(p),
+            "player.unregister" => {
+                let player = p["player"]
+                    .as_str()
+                    .ok_or_else(|| RpcError::bad_params("missing player"))?;
+                let fx = self.coord.end_session(client, player).map_err(err)?;
+                self.run_effects(fx);
+                if self.music.provider_of_player(player).is_some() {
+                    let out = self.music.register(client, player, None);
+                    self.run_music(out);
+                }
+                Ok(Value::Null)
+            }
             "player.register" => {
                 #[derive(Deserialize)]
                 struct P {
                     player: String,
                     caps: BTreeSet<String>,
                     duck: Option<DuckControl>,
+                    #[serde(flatten)]
+                    policy: coordinator::Policy,
                 }
-                let block = p.get("provider").cloned();
+                let block = p.get("provider").filter(|b| !b.is_null());
                 let p: P = params(p)?;
-                if self.airplay.is_some()
-                    && (p.player == airplay::ID
-                        || block.as_ref().is_some_and(|b| b["name"] == airplay::ID))
-                {
-                    return Err(RpcError::refused("airplay is a built-in player"));
+                if p.player.trim().is_empty() {
+                    return Err(RpcError::bad_params("missing player"));
                 }
-                if self.auvren.is_some()
-                    && client != auvren::CLIENT
-                    && (p.player == "auvren"
-                        || block.as_ref().is_some_and(|b| b["name"] == "auvren"))
+                if p.policy
+                    .handoff
+                    .is_some_and(|action| !p.caps.contains(action.command()))
                 {
-                    return Err(RpcError::refused("auvren is a built-in player"));
+                    return Err(RpcError::bad_params(
+                        "handoff requires a matching capability",
+                    ));
+                }
+                if let Some(provider) = block {
+                    self.music.validate_registration(&p.player, provider)?;
                 }
                 if let Some(d) = &p.duck {
                     self.ducker.register(&d.control, d.max);
                 }
                 let fx = self
                     .coord
-                    .register(client, &p.player, p.caps, p.duck)
+                    .register(client, &p.player, p.caps, p.duck, p.policy)
                     .map_err(err)?;
                 self.run_effects(fx);
-                let out = self.music.register(client, &p.player, block.as_ref());
+                let out = self.music.register(client, &p.player, block);
                 self.run_music(out);
-                // Tell the adapter the current global volume right away.
-                if client != auvren::CLIENT {
-                    if let Ok(v) = self.maind.call("volume.get", Value::Null) {
-                        self.api.send_to(client, "media.volume", v);
-                    }
-                }
+                self.sync_volume(client);
                 Ok(json!({ "player": p.player }))
             }
             "player.update" => {
@@ -369,6 +345,11 @@ impl Daemon {
                     .map_err(err)?;
                 self.run_effects(fx);
                 self.check_playing_for(client);
+                Ok(Value::Null)
+            }
+            "player.volume_request" if p.get("level").is_none() && p["muted"].is_boolean() => {
+                self.maind
+                    .notify("volume.mute", json!({"muted":p["muted"]}))?;
                 Ok(Value::Null)
             }
             "player.volume_request" => {
@@ -404,6 +385,10 @@ impl Daemon {
                 Ok(Value::Null)
             }
             // Same connection/order as future live events. No synchronous call back to maind.
+            "media.volume.sync" => {
+                self.sync_volume(client);
+                Ok(Value::Null)
+            }
             "media.visual.sync" => {
                 self.api
                     .send_to(client, "media.visual", self.visuals.snapshot());
@@ -441,12 +426,6 @@ fn duck() -> FocusMode {
     FocusMode::Duck
 }
 
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn stop(_: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
-}
-
 fn main() {
     ls_ipc::init_logging("mediad");
     let args: Vec<String> = std::env::args().collect();
@@ -473,20 +452,6 @@ fn main() {
         (HwMode::Sim, _) => Box::new(SimMixer::default()),
     };
     let (tx, rx) = mpsc::channel();
-    let output = cfg.mode == HwMode::Device && cfg.outputs.audio;
-    if output && (cfg.music.auvren.is_some() || cfg.airplay.enabled) {
-        // Close the shared speaker dmix and the receiver on a supervisor restart.
-        unsafe {
-            libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-        }
-    }
-    let auvren = cfg.music.auvren.map(|config| {
-        auvren::Provider::spawn(config, output, tx.clone()).unwrap_or_else(|e| {
-            log::error!("Auvren config: {e}");
-            std::process::exit(2);
-        })
-    });
     let api = match Server::bind(socket_path(services::MEDIAD), tx.clone(), Msg::Api) {
         Ok(s) => s,
         Err(e) => {
@@ -494,7 +459,6 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let airplay = airplay::Receiver::start(cfg.airplay, output, cfg.outputs.mixer, tx.clone());
     let maind = Link::spawn(
         "maind",
         socket_path(services::MAIND),
@@ -507,17 +471,13 @@ fn main() {
         coord: Coordinator::new(cfg.duck_fraction),
         visuals: visual::Visuals::default(),
         music: Music::new(&cfg.music.default_provider),
-        auvren,
-        airplay,
         ducker: ducker::Ducker::new(mixer, Duration::from_millis(cfg.duck_ramp_ms)),
         maind,
+        volume: None,
     };
     d.music.fallback_providers = cfg.music.fallback_providers;
-    if d.auvren.is_some() {
-        d.register_auvren();
-    }
     log::info!("mediad ready on {}", d.api.path().display());
-    while !STOP.load(Ordering::Relaxed) {
+    loop {
         let mut timeout = if d.ducker.busy() {
             Duration::from_millis(20)
         } else {
@@ -527,9 +487,6 @@ fn main() {
             timeout = timeout.min(t.saturating_duration_since(Instant::now()));
         }
         match rx.recv_timeout(timeout) {
-            Ok(Msg::Auvren(event)) => d.auvren_event(event),
-            Ok(Msg::AirPlay(status)) => d.airplay_event(status),
-            Ok(Msg::AirPlayVolume(level)) => d.airplay_volume_request(level),
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
                 if let Some(r) = d.handle(client, req.id, &req.method, &req.params) {
                     if let Err(e) = &r {
@@ -555,6 +512,7 @@ fn main() {
                     Err(e) => log::warn!("maind volume.get: {e}"),
                 }
             }
+            Ok(Msg::Maind(LinkEvent::Disconnected)) => d.volume = None,
             Ok(Msg::Maind(_)) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -562,11 +520,5 @@ fn main() {
         let out = d.music.tick(Instant::now());
         d.run_music(out);
         d.ducker.tick(Instant::now());
-    }
-    if let Some(a) = d.airplay {
-        a.shutdown();
-    }
-    if let Some(a) = d.auvren {
-        a.shutdown();
     }
 }

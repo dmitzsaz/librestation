@@ -121,7 +121,6 @@ pub fn params<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, RpcError> 
     serde_json::from_value(v).map_err(|e| RpcError::bad_params(e.to_string()))
 }
 
-/// Runtime directory with the daemon sockets: `$LS_RUN_DIR`, default `/run/librestation`.
 /// Replaces a small state file so that a crash or power loss leaves either the old or the
 /// new contents, never a truncated file: write a sibling, fsync it, rename, fsync the directory.
 pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()> {
@@ -130,7 +129,14 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()>
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let mut f = std::fs::File::create(&tmp)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
@@ -190,6 +196,32 @@ impl Saver {
     }
 }
 
+/// Update only fields approved by the owning service. Keep unknown fields and secrets.
+pub fn save_settings(path: Option<&std::path::Path>, fields: &[(&str, Value)]) -> RpcResult {
+    let Some(path) = path else {
+        return Err(RpcError::refused("no configuration file"));
+    };
+    let failed = |e: std::io::Error| RpcError::new(RpcError::INTERNAL, e.to_string());
+    let mut config: Value = serde_json::from_slice(&std::fs::read(path).map_err(failed)?)
+        .map_err(|_| RpcError::refused("invalid configuration"))?;
+    for (key, value) in fields {
+        let mut at = &mut config;
+        for part in key.split('.') {
+            if at.is_null() {
+                *at = serde_json::json!({});
+            }
+            at = at
+                .as_object_mut()
+                .ok_or_else(|| RpcError::refused("invalid configuration"))?
+                .entry(part)
+                .or_insert(Value::Null);
+        }
+        *at = value.clone();
+    }
+    write_atomic(path, format!("{config:#}\n").as_bytes()).map_err(failed)?;
+    Ok(Value::Null)
+}
+
 pub fn run_dir() -> PathBuf {
     std::env::var_os("LS_RUN_DIR")
         .map(PathBuf::from)
@@ -206,19 +238,55 @@ pub mod services {
     pub const MAIND: &str = "maind";
     /// Raw voice PCM stream published by maind (see `maind::voice`).
     pub const VOICE: &str = "voice";
+    pub const TIDAL: &str = "tidal";
+    pub const AIRPLAY: &str = "airplay";
     pub const MEDIAD: &str = "mediad";
     pub const AMBILIGHTD: &str = "ambilightd";
     pub const LLMD: &str = "llmd";
     pub const HASSD: &str = "hassd";
 }
 
-pub(crate) fn remove_stale_socket(path: &Path) {
+/// One lock per listening socket. Never unlink the lock file: it names the same inode
+/// across restarts, including the interval between removing and binding a stale socket.
+pub fn instance_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(name)?;
+    // SAFETY: the live descriptor is held until the owner drops the returned File.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+pub fn listen(path: &Path) -> std::io::Result<(std::os::unix::net::UnixListener, std::fs::File)> {
+    let lock = instance_lock(path)?;
+
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         use std::os::unix::fs::FileTypeExt;
         if meta.file_type().is_socket() {
-            let _ = std::fs::remove_file(path);
+            // Older versions do not take the lock.
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => return Err(std::io::ErrorKind::AddrInUse.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
+    Ok((std::os::unix::net::UnixListener::bind(path)?, lock))
 }
 
 #[cfg(test)]

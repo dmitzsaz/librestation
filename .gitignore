@@ -7,6 +7,15 @@ __pycache__/
 *.pyc
 # Vendor-derived files (Yandex Quasar configs) and local machine settings: never committed.
 /deploy/private/
+# Personal wake-word weights. The shared model lives in deploy/wakeword/default/.
+/deploy/wakeword/*.json
+*.tflite
+!/deploy/wakeword/default/moysha.tflite
+*.verify.json
+wake-samples/
+# The mobile client has a separate release and repository.
+/app/
+/deploy/config/auvren.json
 /deploy/config/hassd.json
 /deploy/config/mcp.json
 /tools/station.env

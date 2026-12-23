@@ -1,0 +1,46 @@
+--- a/common.h
++++ b/common.h
+@@ -12,6 +12,8 @@
+
+ #include "definitions.h"
+ #include "mdns/mdns.h"
++
++#define SPS_FEATURE_BUFFERED_AUDIO (UINT64_C(1) << 40)
+
+ // service type to be offered
+ typedef enum {
+--- a/shairport.c
++++ b/shairport.c
+@@ -2044,6 +2044,15 @@
+   }
+ #endif
+
++  // Both mDNS records and /info read this mask. Update it before encoding fex.
++  // Leave the decoder available to senders with cached capabilities.
++  if (config.cfg && config_lookup_string(config.cfg, "general.airplay_2_realtime_only", &str)) {
++    if (strcasecmp(str, "on") == 0)
++      config.airplay_features &= ~SPS_FEATURE_BUFFERED_AUDIO;
++    else if (strcasecmp(str, "off") != 0)
++      die("Invalid airplay_2_realtime_only value \"%s\". Expected \"on\" or \"off\".", str);
++  }
++
+   // now generate the fex field
+   uint8_t fexbytes[8];
+   uint64_t temp = config.airplay_features;
+--- a/rtsp.c
++++ b/rtsp.c
+@@ -1339,9 +1339,11 @@
+             bufferStreamFormats |= 0x08000000000L; // AAC-LC/48K/F24/5.1
+         }
+       }
+-      plist_dict_set_item(supported_formats_plist, "bufferStream",
+-                          plist_new_uint(bufferStreamFormats));
+-      debug(4, "bufferedStream formats: 0x%" PRIX64 ".", bufferStreamFormats);
++      if (config.airplay_features & SPS_FEATURE_BUFFERED_AUDIO) {
++        plist_dict_set_item(supported_formats_plist, "bufferStream",
++                            plist_new_uint(bufferStreamFormats));
++        debug(4, "bufferedStream formats: 0x%" PRIX64 ".", bufferStreamFormats);
++      }
+       plist_dict_set_item(response_plist, "supportedFormats", supported_formats_plist);
+     }
+   }

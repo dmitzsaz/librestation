@@ -2,7 +2,7 @@
 //! for track lookup and playback. Refresh on demand with the server's ETag.
 
 use super::{error, Answer, File, Queue};
-use crate::music::{latin_key, normalized};
+use ls_media::{latin_key, normalized};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -365,10 +365,10 @@ impl Catalog {
         let album = albums.first().map(|&i| self.album_item(i));
         let prefer_album = album
             .as_ref()
-            .is_some_and(|a| crate::music::item_matches(a, query))
+            .is_some_and(|a| ls_media::item_matches(a, query))
             && !track
                 .as_ref()
-                .is_some_and(|t| crate::music::item_matches(t, query));
+                .is_some_and(|t| ls_media::item_matches(t, query));
         let hit = if prefer_album { album } else { track.or(album) };
         if method == "search" {
             let (offset, limit) = pagination(p, 5, 50)?;

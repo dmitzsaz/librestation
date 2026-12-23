@@ -1,6 +1,5 @@
 //! Wake processing lives off the main loop, including while a session connects.
 use crate::{audio, debug, Msg, WakeCfg};
-use ls_ipc::voice::Block;
 use ls_wake::dual::{Detector, Scores};
 use serde::Serialize;
 use std::sync::{
@@ -9,21 +8,30 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "wake-samples")]
+mod samples;
+
 #[derive(Default, Serialize)]
 pub struct Status {
     dual: bool,
+    verifier: bool,
+    overlap_verifier: bool,
     dropped: u64,
     hits: u64,
     last_omni: f32,
     last_bnr: f32,
     last_playback: bool,
     last_paired_wake: bool,
+    last_word_logit: Option<f32>,
+    last_overlap_logit: Option<f32>,
 }
 
 #[derive(Default, Clone)]
 pub struct Monitor {
     pub status: Arc<Mutex<Status>>,
     pub speaking: Arc<AtomicBool>,
+    #[cfg(feature = "wake-samples")]
+    pub samples: samples::Monitor,
 }
 
 #[derive(Default)]
@@ -31,6 +39,9 @@ struct Peak {
     scores: Scores,
     playback: bool,
     speaking: bool,
+    word_logit: Option<f32>,
+    overlap_logit: Option<f32>,
+    low_contrast: bool,
 }
 
 pub fn start(
@@ -46,13 +57,19 @@ pub fn start(
             Ok(mut d) => {
                 d.set_playback_cutoff(w.playback_cutoff);
                 d.set_paired_cutoff(w.paired_cutoff);
+                d.set_quiet_paired_cutoff(w.quiet_paired_cutoff);
+                d.set_background_margin_db(w.background_margin_db);
                 log::info!(
-                    "wake word «{}» (cutoff {}, dual requested {}, music {:?}, paired {:?})",
+                    "wake word «{}» (cutoff {}, dual requested {}, music {:?}, paired {:?}, quiet {:?}, background {} dB, verifier {}, overlap {})",
                     d.word(),
                     d.cutoff(),
                     tap.dual,
                     w.playback_cutoff,
-                    w.paired_cutoff
+                    w.paired_cutoff,
+                    w.quiet_paired_cutoff,
+                    w.background_margin_db,
+                    d.has_verifier(),
+                    d.has_overlap_verifier()
                 );
                 dets.push((d, Peak::default()));
             }
@@ -62,7 +79,21 @@ pub fn start(
     if dets.is_empty() {
         return;
     }
-    let (wtx, wrx) = mpsc::sync_channel::<(u64, Block)>(250);
+    let verifier = dets.iter().any(|(d, _)| d.has_verifier());
+    let overlap_verifier = dets.iter().any(|(d, _)| d.has_overlap_verifier());
+    *monitor.status.lock().unwrap() = Status {
+        verifier,
+        overlap_verifier,
+        ..Default::default()
+    };
+    #[cfg(feature = "wake-samples")]
+    let mut recorder = if tap.dual && mic_rate == 16_000 && dets.len() == 1 {
+        tap.in_conversation = monitor.samples.busy.clone();
+        samples::Recorder::start(monitor.samples.clone(), dets[0].0.word())
+    } else {
+        None
+    };
+    let (wtx, wrx) = mpsc::sync_channel::<audio::WakeInput>(250);
     let dbg = tap.debug.clone();
     let worker = move || {
         let mut down = audio::Down3::default();
@@ -70,9 +101,14 @@ pub fn start(
         let mut fired = false;
         let mut lost = 0;
         let mut muted = false;
-        for (dropped, block) in wrx {
+        for input in wrx {
+            let (dropped, block) = (input.dropped, input.block);
             let gap = block.omni.is_empty();
             if gap || block.muted != muted || dropped != lost {
+                #[cfg(feature = "wake-samples")]
+                if let Some(r) = &mut recorder {
+                    r.reset();
+                }
                 for (d, peak) in &mut dets {
                     if let Err(e) = d.reset() {
                         log::error!("wake reset: {e}");
@@ -90,6 +126,8 @@ pub fn start(
                 muted = block.muted;
                 *monitor.status.lock().unwrap() = Status {
                     dropped,
+                    verifier,
+                    overlap_verifier,
                     ..Default::default()
                 };
                 if gap {
@@ -115,13 +153,32 @@ pub fn start(
             for (d, peak) in &mut dets {
                 match d.feed(&pcm16, &block.bnr, block.playback, speaking) {
                     Ok((score, hit)) => {
+                        #[cfg(feature = "wake-samples")]
+                        if let Some(r) = &mut recorder {
+                            r.feed(
+                                &pcm16,
+                                &block.bnr,
+                                speaking || input.in_conversation,
+                                samples::Decision {
+                                    score,
+                                    playback: block.playback,
+                                    accepted: hit.is_some(),
+                                    background: d.background_rejected(),
+                                },
+                            );
+                        }
                         // Keep the actual pair and playback mode at the peak.
                         let rank = |s: Scores| (s.omni.max(s.bnr), s.omni.min(s.bnr));
-                        if rank(score) > rank(peak.scores) {
+                        if (rank(score), d.verification(), d.overlap_logit())
+                            > (rank(peak.scores), peak.word_logit, peak.overlap_logit)
+                        {
                             *peak = Peak {
                                 scores: score,
                                 playback: block.playback,
                                 speaking,
+                                word_logit: d.verification(),
+                                overlap_logit: d.overlap_logit(),
+                                low_contrast: d.background_rejected(),
                             };
                         }
                         if let Some(hit) = hit {
@@ -132,13 +189,17 @@ pub fn start(
                             st.last_bnr = score.bnr;
                             st.last_playback = block.playback;
                             st.last_paired_wake = hit.probability <= d.cutoff();
+                            st.last_word_logit = d.verification();
+                            st.last_overlap_logit = d.overlap_logit();
                             drop(st);
                             log::info!(
-                                "wake accepted omni={:.3} bnr={:.3} playback={} speaking={}",
+                                "wake accepted omni={:.3} bnr={:.3} playback={} speaking={} word_logit={:.2?} overlap_logit={:.2?}",
                                 score.omni,
                                 score.bnr,
                                 block.playback,
-                                speaking
+                                speaking,
+                                d.verification(),
+                                d.overlap_logit()
                             );
                             if tx.send(Msg::Wake(hit)).is_err() {
                                 return;
@@ -151,14 +212,18 @@ pub fn start(
             if last_report.elapsed() >= Duration::from_secs(1) {
                 last_report = Instant::now();
                 for (d, peak) in &mut dets {
-                    if !fired && peak.scores.omni.max(peak.scores.bnr) >= 0.5 {
+                    let report_at = if d.has_verifier() { 0.1 } else { 0.5 };
+                    if !fired && peak.scores.omni.max(peak.scores.bnr) >= report_at {
                         log::info!(
-                            "wake word «{}» near miss omni={:.3} bnr={:.3} playback={} speaking={}",
+                            "wake word «{}» near miss omni={:.3} bnr={:.3} playback={} speaking={} word_logit={:.2?} overlap_logit={:.2?} low_contrast={}",
                             d.word(),
                             peak.scores.omni,
                             peak.scores.bnr,
                             peak.playback,
-                            peak.speaking
+                            peak.speaking,
+                            peak.word_logit,
+                            peak.overlap_logit,
+                            peak.low_contrast
                         );
                     }
                     *peak = Peak::default();

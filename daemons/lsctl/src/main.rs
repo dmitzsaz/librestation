@@ -7,11 +7,13 @@
 //! lsctl wifi --help                         manage the station's saved Wi-Fi networks
 //! lsctl usb --help                          configure USB Host at boot on Orion
 //! lsctl show <art.txt> [seconds=5]           show 12×21 ASCII art (`#` on, `+` half) on the screen
+//! lsctl migrate <etc-dir>                   split legacy station settings during installation
 //! lsctl mcp --help                          manage the voice assistant's MCP servers
 //! ```
 //! `<service>` is `maind`, `mediad`, `ambilightd`, `llmd`, `hassd` or a socket path.
 
 mod mcp;
+mod migrate;
 mod usb;
 mod wifi;
 
@@ -32,6 +34,11 @@ fn sock(s: &str) -> PathBuf {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, dir] = args.as_slice() {
+        if cmd == "migrate" {
+            return migrate::run(std::path::Path::new(dir)).map_err(|e| format!("migrate: {e}"));
+        }
+    }
     if args.first().is_some_and(|s| s == "mcp") {
         return mcp::run(&args[1..]).map_err(|e| format!("mcp: {e}"));
     }

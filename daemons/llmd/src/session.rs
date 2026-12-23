@@ -17,6 +17,8 @@ pub enum SessionEvent {
     Ready,
     /// The user started speaking (the server's turn detection).
     UserSpeaking,
+    /// Recognition progressed. Never forward a partial transcript as a request.
+    InputProgress,
     /// The user's turn ended, with its transcript (may be empty).
     UserTurn(String),
     /// The assistant started an answer.
@@ -62,6 +64,8 @@ pub trait LiveSession: Send {
 }
 
 pub trait SessionFactory: Send {
+    /// Applies to subsequent sessions, leaving the current conversation intact.
+    fn configure(&mut self, _voice: &str, _instructions: String) {}
     /// Starts a session; it connects in the background and reports [`SessionEvent::Ready`].
     /// `brief`: trusted facts and rules present from the first moment.
     fn open(&mut self, brief: &str) -> Result<Box<dyn LiveSession>, String>;

@@ -55,6 +55,7 @@ pub struct TimerCfg {
     pub state_file: Option<String>,
     /// The alarm stops by itself after this long if nobody dismisses it.
     pub ring_seconds: u64,
+    pub chime: bool,
 }
 
 impl Default for TimerCfg {
@@ -62,6 +63,7 @@ impl Default for TimerCfg {
         TimerCfg {
             state_file: None,
             ring_seconds: 60,
+            chime: true,
         }
     }
 }
@@ -71,6 +73,7 @@ impl Default for TimerCfg {
 pub struct AlarmCfg {
     pub state_file: Option<String>,
     pub ring_seconds: u64,
+    pub chime: bool,
 }
 
 impl Default for AlarmCfg {
@@ -78,6 +81,7 @@ impl Default for AlarmCfg {
         Self {
             state_file: None,
             ring_seconds: 120,
+            chime: true,
         }
     }
 }
@@ -131,9 +135,8 @@ pub struct Hardware {
     /// Mirror simulated frames into this directory (`screen.bin`, `ring.bin`) for viewers.
     pub sim_mirror_dir: Option<String>,
     pub alsa_card: u32,
-    /// At start (device mode) write black frames to the screen, the ring and — when
-    /// `ambilightd` is not running — the rear light, so nothing stays lit from the boot or a
-    /// previous owner; the services then draw their own state.
+    pub playback: String,
+    /// Clear the enabled screen and ring outputs at boot.
     pub blank_on_start: bool,
 }
 
@@ -145,6 +148,7 @@ impl Default for Hardware {
             ring_order: ColorOrder::Bgr,
             sim_mirror_dir: None,
             alsa_card: 0,
+            playback: "alsa:default".into(),
             blank_on_start: false,
         }
     }

@@ -5,6 +5,7 @@
 use ls_hal::frame::{ScreenFrame, SCREEN_H, SCREEN_W};
 use ls_hal::gfx;
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timer {
@@ -13,12 +14,16 @@ pub struct Timer {
     pub duration_ms: u64,
     /// Unix ms.
     pub deadline_ms: u64,
+    #[serde(skip)]
+    since: Option<Instant>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Timers {
     pub list: Vec<Timer>,
     next_id: u64,
+    #[serde(default)]
+    pub ringing: Vec<Timer>,
 }
 
 pub fn now_ms() -> u64 {
@@ -26,6 +31,24 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Only an explicitly empty object is the legacy cancel-all command.
+pub fn cancel_id(p: &serde_json::Value) -> Result<Option<u64>, ls_ipc::RpcError> {
+    let bad =
+        || ls_ipc::RpcError::bad_params("expected {id: positive integer} or {} for all timers");
+    let obj = p.as_object().ok_or_else(bad)?;
+    if obj.is_empty() {
+        return Ok(None);
+    }
+    if obj.len() != 1 {
+        return Err(bad());
+    }
+    p["id"]
+        .as_u64()
+        .filter(|i| *i > 0)
+        .map(Some)
+        .ok_or_else(bad)
 }
 
 impl Timers {
@@ -42,13 +65,15 @@ impl Timers {
                 return Timers::default();
             }
         };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
+        let mut timers: Self = serde_json::from_str(&text).unwrap_or_else(|e| {
             log::error!(
                 "timer state {p} is malformed ({e}); kept as {p}.bad, starting without timers"
             );
             let _ = std::fs::rename(p, format!("{p}.bad"));
             Timers::default()
-        })
+        });
+        timers.list.sort_by_key(|t| t.deadline_ms);
+        timers
     }
 
     pub fn save(&self, path: Option<&str>) -> std::io::Result<()> {
@@ -65,6 +90,7 @@ impl Timers {
             label,
             duration_ms,
             deadline_ms: now + duration_ms,
+            since: None,
         };
         self.list.push(t.clone());
         self.list.sort_by_key(|t| t.deadline_ms);
@@ -73,20 +99,56 @@ impl Timers {
 
     /// `None` cancels all; returns the cancelled timers.
     pub fn cancel(&mut self, id: Option<u64>) -> Vec<Timer> {
-        let (gone, keep) = std::mem::take(&mut self.list)
-            .into_iter()
-            .partition(|t| id.is_none_or(|i| t.id == i));
-        self.list = keep;
+        let mut gone = Vec::new();
+        self.list.retain(|t| {
+            if id.is_none_or(|i| t.id == i) {
+                gone.push(t.clone());
+                false
+            } else {
+                true
+            }
+        });
         gone
     }
 
     /// Removes and returns the timers that have run out.
     pub fn due(&mut self, now: u64) -> Vec<Timer> {
-        let (gone, keep) = std::mem::take(&mut self.list)
-            .into_iter()
-            .partition(|t| t.deadline_ms <= now);
-        self.list = keep;
-        gone
+        let n = self.list.partition_point(|t| t.deadline_ms <= now);
+        self.list.drain(..n).collect()
+    }
+
+    /// Restore a signal from its wall deadline once. Clock changes after that
+    /// must not silence an active signal or extend its lifetime.
+    pub fn tick(
+        &mut self,
+        wall: u64,
+        now: Instant,
+        ring_for: Duration,
+    ) -> (Vec<Timer>, Vec<Timer>) {
+        let due = self.due(wall);
+        self.ringing.extend(due.iter().cloned());
+        let mut expired = Vec::new();
+        self.ringing.retain_mut(|timer| {
+            if timer.since.is_none() {
+                timer.since = wall
+                    .checked_sub(timer.deadline_ms)
+                    .and_then(|ms| now.checked_sub(Duration::from_millis(ms)));
+            }
+            if timer
+                .since
+                .is_some_and(|start| now.duration_since(start) < ring_for)
+            {
+                true
+            } else {
+                expired.push(timer.clone());
+                false
+            }
+        });
+        (due, expired)
+    }
+
+    pub fn ringing_since(&self) -> Option<Instant> {
+        self.ringing.first()?.since
     }
 
     /// Keep the stock MM:SS digits when they fit. Longer timers show HH:MM,
@@ -131,6 +193,39 @@ mod tests {
         let back: Timers = serde_json::from_str(&json).unwrap();
         assert_eq!(back.list.len(), 1);
         assert_eq!(t.cancel(None).len(), 1);
+    }
+
+    #[test]
+    fn restored_ring_has_only_the_remaining_time_even_if_the_clock_changes() {
+        let mut timers = Timers::default();
+        timers.start(0, 1000, None);
+        let ring = Duration::from_secs(10);
+        let t = Instant::now();
+        timers.tick(1000, t, ring);
+        let mut restored: Timers =
+            serde_json::from_value(serde_json::to_value(timers).unwrap()).unwrap();
+        restored.tick(9000, t + Duration::from_secs(8), ring);
+        assert!(restored
+            .tick(0, t + Duration::from_secs(9), ring)
+            .1
+            .is_empty());
+        assert_eq!(restored.tick(0, t + ring, ring).1.len(), 1);
+    }
+
+    #[test]
+    fn malformed_parameters_never_cancel_all() {
+        use serde_json::json;
+        for p in [
+            json!({"timer_id":1}),
+            json!({"id":null}),
+            json!(null),
+            json!({"all":false}),
+            json!({"id":0}),
+        ] {
+            assert!(cancel_id(&p).is_err());
+        }
+        assert_eq!(cancel_id(&json!({})).unwrap(), None);
+        assert_eq!(cancel_id(&json!({"id":3})).unwrap(), Some(3));
     }
 
     #[test]

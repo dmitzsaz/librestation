@@ -1,6 +1,8 @@
 --- a/shairport.c
 +++ b/shairport.c
-@@ -622,3 +622,3 @@
+@@ -620,5 +620,5 @@
+   // for unexpected circumstances
+
 -  config.model = strdup("ShairportSync");
 +  config.model = strdup("AudioAccessory6,1"); // full-size HomePod (2nd gen) in the iOS picker
    // config.model = strdup("AirPort10,115");

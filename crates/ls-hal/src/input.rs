@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 pub const EV_SYN: u16 = 0x00;
-pub const SYN_REPORT: u16 = 0;
 pub const SYN_DROPPED: u16 = 3;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_ABS: u16 = 0x03;
@@ -33,7 +32,6 @@ pub const SW_MUTE_DEVICE: u16 = 0x0e;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_MT_SLOT: u16 = 0x2f;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
-pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 
 /// One raw input event plus the device it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,134 +100,92 @@ pub fn parse_event(buf: &[u8]) -> (u16, u16, i32) {
     (ty, code, value)
 }
 
-/// `struct input_absinfo`.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AbsInfo {
-    pub value: i32,
-    pub minimum: i32,
-    pub maximum: i32,
-    pub fuzz: i32,
-    pub flat: i32,
-    pub resolution: i32,
-}
-
-/// `EVIOCGABS(axis)` = `_IOR('E', 0x40 + axis, struct input_absinfo)` (Linux generic ioctl
-/// encoding as on arm64). Read-only query.
-pub fn abs_info(file: &File, axis: u16) -> std::io::Result<AbsInfo> {
-    let size = std::mem::size_of::<[i32; 6]>() as libc::c_ulong;
-    let req: libc::c_ulong =
-        (2 << 30) | (size << 16) | ((b'E' as libc::c_ulong) << 8) | (0x40 + axis as libc::c_ulong);
-    let mut v = [0i32; 6];
-    // SAFETY: EVIOCGABS writes exactly one input_absinfo (6 × i32) into `v`.
-    let r = unsafe { libc::ioctl(file.as_raw_fd(), req as _, v.as_mut_ptr()) };
-    if r < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(AbsInfo {
-        value: v[0],
-        minimum: v[1],
-        maximum: v[2],
-        fuzz: v[3],
-        flat: v[4],
-        resolution: v[5],
-    })
-}
-
-/// Opens a device read-only and forwards its events until EOF/error. `EV_SYN` is dropped
-/// except `SYN_DROPPED` (kernel queue overflow): it is forwarded so the consumer can reset its
-/// state, the rest of that packet is skipped, and the microphone switch state is re-read and
-/// sent as a synthetic `EV_SW` event.
-/// Never grabs the device, so the stock daemon keeps receiving the same events.
+/// Reopen by name after unplug or overflow. A new descriptor has no stale packets and
+/// EVIOCGSW on that same descriptor supplies the initial state before any live events.
 pub fn spawn_reader<T: Send + 'static>(
-    path: PathBuf,
-    dev: DevKind,
+    name: &'static str,
     tx: Sender<T>,
     wrap: fn(RawEvent) -> T,
-) -> std::io::Result<Option<AbsInfo>> {
-    let mut f = File::open(&path)?;
-    let abs = if dev == DevKind::Panel {
-        abs_info(&f, ABS_X).ok()
-    } else {
-        None
-    };
+) -> std::io::Result<()> {
+    let dev = DevKind::from_name(name);
     std::thread::Builder::new()
-        .name(format!("evdev-{}", path.display()))
+        .name(format!("evdev-{name}"))
         .spawn(move || {
-            let mut buf = vec![0u8; EVENT_SIZE * 64];
-            let mut dropping = false;
+            let send = |ty, code, value| {
+                tx.send(wrap(RawEvent {
+                    dev,
+                    ty,
+                    code,
+                    value,
+                }))
+                .is_ok()
+            };
+            let mut online = true;
             loop {
-                match f.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        for chunk in buf[..n].as_chunks::<EVENT_SIZE>().0 {
-                            let (ty, code, value) = parse_event(chunk);
-                            let mut out = vec![];
-                            match (ty, code) {
-                                (EV_SYN, SYN_DROPPED) => {
-                                    log::warn!(
-                                        "evdev {}: events dropped, resetting",
-                                        path.display()
-                                    );
-                                    dropping = true;
-                                    out.push(RawEvent {
-                                        dev,
-                                        ty,
-                                        code,
-                                        value,
-                                    });
-                                }
-                                (EV_SYN, SYN_REPORT) if dropping => {
-                                    dropping = false;
-                                    if dev == DevKind::MuteSwitch {
-                                        if let Ok(sw) = switch_state(&f) {
-                                            out.push(RawEvent {
-                                                dev,
-                                                ty: EV_SW,
-                                                code: SW_MUTE_DEVICE,
-                                                value: (sw >> SW_MUTE_DEVICE & 1) as i32,
-                                            });
-                                        }
-                                    }
-                                }
-                                (EV_SYN, _) => {}
-                                _ if dropping => {}
-                                _ => out.push(RawEvent {
-                                    dev,
-                                    ty,
-                                    code,
-                                    value,
-                                }),
-                            }
-                            for e in out {
-                                if tx.send(wrap(e)).is_err() {
-                                    return;
-                                }
+                let input = find_device(name)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+                    .and_then(File::open)
+                    .and_then(|mut file| {
+                        if dev == DevKind::MuteSwitch {
+                            let muted = (switch_state(&file)? >> SW_MUTE_DEVICE) & 1;
+                            if !send(EV_SW, SW_MUTE_DEVICE, muted as i32) {
+                                return Ok(());
                             }
                         }
+                        online = true;
+                        log::info!("input {name} connected");
+                        let mut buf = [0; EVENT_SIZE];
+                        loop {
+                            file.read_exact(&mut buf)?;
+                            let (ty, code, value) = parse_event(&buf);
+                            if ty == EV_SYN {
+                                if code == SYN_DROPPED {
+                                    return Err(std::io::Error::other("events dropped"));
+                                }
+                            } else if !send(ty, code, value) {
+                                return Ok(());
+                            }
+                        }
+                    });
+                let Err(e) = input else { return };
+                if online {
+                    if dev == DevKind::MuteSwitch && !send(EV_SW, SW_MUTE_DEVICE, 1) {
+                        return;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        log::error!("evdev {}: {e}", path.display());
-                        break;
+                    if !send(EV_SYN, SYN_DROPPED, 0) {
+                        return;
                     }
+                    log::warn!("input {name}: {e}, retrying");
+                    online = false;
                 }
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         })?;
-    Ok(abs)
+    Ok(())
 }
 
-/// Reads the current state of a switch (`EVIOCGSW`) — used for the microphone mute switch at
-/// start-up. Returns the bitmap of active switches.
-pub fn switch_state(file: &File) -> std::io::Result<u64> {
-    let size: libc::c_ulong = 8;
-    let req: libc::c_ulong = (2 << 30) | (size << 16) | ((b'E' as libc::c_ulong) << 8) | 0x1b;
-    let mut v = 0u64;
-    // SAFETY: EVIOCGSW(8) writes up to 8 bytes of switch bitmap into `v`.
-    let r = unsafe { libc::ioctl(file.as_raw_fd(), req as _, &mut v as *mut u64) };
-    if r < 0 {
-        return Err(std::io::Error::last_os_error());
+/// Do not interpret an unsupported switch bit as a confirmed open microphone.
+/// EVIOCGBIT verifies that this descriptor advertises SW_MUTE_DEVICE before
+/// EVIOCGSW reads its state. Both ioctls return the number of bytes copied.
+fn switch_state(file: &File) -> std::io::Result<u64> {
+    let bitmap = |code: u8| -> std::io::Result<u64> {
+        let req: libc::c_ulong =
+            (2 << 30) | (8 << 16) | ((b'E' as libc::c_ulong) << 8) | code as libc::c_ulong;
+        let mut bits = 0u64;
+        // SAFETY: the evdev query copies at most eight bitmap bytes to bits.
+        let n = unsafe { libc::ioctl(file.as_raw_fd(), req as _, &mut bits as *mut u64) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n <= i32::from(SW_MUTE_DEVICE / 8) {
+            return Err(std::io::Error::other("short switch bitmap"));
+        }
+        Ok(bits)
+    };
+    if bitmap(0x20 + EV_SW as u8)? & (1 << SW_MUTE_DEVICE) == 0 {
+        return Err(std::io::Error::other("mute switch unavailable"));
     }
-    Ok(v)
+    bitmap(0x1b)
 }
 
 #[cfg(test)]

@@ -23,8 +23,6 @@ fn glyph(c: char) -> Option<(u8, [u8; 7])> {
     })
 }
 
-pub const GLYPH_H: i32 = 7;
-
 /// Width in columns of `text` with one blank column between glyphs.
 pub fn text_width(text: &str) -> i32 {
     let ws: Vec<i32> = text

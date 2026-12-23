@@ -1,0 +1,6 @@
+{
+  "mode": "device",
+  "outputs": { "audio": true, "mixer": true },
+  "enabled": false,
+  "name": "LibreStation"
+}

@@ -1,13 +1,12 @@
-//! Fast, explicit GPT-Live delegations and the offline chime shared by timers and alarms.
+//! Fast, explicit GPT-Live delegations for timers and alarms.
 
-use crate::audio::{Player, Sink};
 use crate::thinker::DeviceCall;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
 
 pub const VOICE: &str = "- This speaker has local countdown timers. For an explicit request to start one timer, immediately delegate exactly timer_start followed by a JSON object with total integer seconds (1 to 86400) and optional label. Example for eight minutes: timer_start {\"seconds\":480,\"label\":\"пельмени\"}. Ask for missing duration. To silence a ringing timer delegate exactly timer_dismiss. For remaining time, cancellation or complex requests delegate the full request in words. Always wait for confirmation. Never simulate a timer or end the conversation to stop a timer.\n";
-pub const ALARM_VOICE: &str = "- This speaker also has alarms for local clock times. Delegate alarm requests in the user's words, preserving the time, date, repeat days and label. Ask for the time if missing. To silence an alarm ringing now, immediately delegate exactly alarm_dismiss. To cancel, disable or edit a scheduled alarm, delegate the full request. Wait for confirmation and keep the conversation open.\n";
+pub const ALARM_VOICE: &str = "- This speaker also has alarms for local clock times. To silence a ringing alarm, immediately delegate exactly alarm_dismiss without a preamble. Confirm briefly in a clear voice only after success. For scheduling, disabling or editing alarms delegate the user's words, preserving the time, date, repeat days and label. Ask for a missing time when scheduling. Wait for confirmation and keep the conversation open.\n";
+pub const RINGING: &str = "A clock alarm is ringing on this speaker right now. For a direct request to stop this sound (e.g. «выключи будильник» or «стоп» directed at the alarm), use alarm_dismiss immediately. Keep its schedule and the conversation open. Only use end_session to end the conversation. If the target is unclear, ask. Do nothing on this status update alone.";
 
 pub fn start(device: &DeviceCall, args: &Value) -> Result<Value, String> {
     #[derive(Deserialize)]
@@ -88,41 +87,6 @@ pub fn direct(device: &DeviceCall, text: &str) -> Option<String> {
     }))
 }
 
-pub struct Chime {
-    next: Instant,
-    player: Player,
-    pcm: Vec<i16>,
-}
-
-impl Chime {
-    pub fn new(sink: Sink) -> Result<Self, String> {
-        const RATE: u32 = 48_000;
-        let mut pcm = Vec::new();
-        // Three short notes with a soft attack and decay, distinct from the wake sound.
-        for hz in [880.0, 1174.66, 880.0] {
-            for i in 0..RATE / 5 {
-                let t = i as f32 / RATE as f32;
-                let envelope =
-                    (t / 0.006).min(1.0) * (-t / 0.055).exp() * ((0.2 - t) / 0.02).min(1.0);
-                pcm.push((7000.0 * envelope * (std::f32::consts::TAU * hz * t).sin()) as i16);
-            }
-        }
-        let player = Player::start(&sink, RATE)?;
-        Ok(Self {
-            next: Instant::now(),
-            player,
-            pcm,
-        })
-    }
-
-    pub fn tick(&mut self, now: Instant) {
-        if now >= self.next {
-            self.player.enqueue(self.pcm.clone());
-            self.next = now + Duration::from_secs(4);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +145,14 @@ mod tests {
             assert!(start(&device, &args).is_err());
         }
         let offline: DeviceCall = Arc::new(|_, _, _| Err("offline".into()));
+        assert!(direct(&offline, "alarm_dismiss")
+            .unwrap()
+            .starts_with("Не удалось"));
+        let inactive: DeviceCall = Arc::new(|_, _, _| Ok(json!({"dismissed":false})));
+        assert_eq!(
+            direct(&inactive, "alarm_dismiss").unwrap(),
+            "Сейчас ни один будильник не звонит."
+        );
         assert!(direct(&offline, r#"timer_start {"seconds":30}"#)
             .unwrap()
             .starts_with("Не удалось"));

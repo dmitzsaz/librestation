@@ -77,15 +77,21 @@ impl Compositor {
         id
     }
 
-    fn lease_mut(&mut self, id: u64, client: u64) -> Result<&mut Lease, String> {
+    fn lease_mut(&mut self, now: Instant, id: u64, client: u64) -> Result<&mut Lease, String> {
         self.leases
             .iter_mut()
-            .find(|l| l.id == id && l.client == client)
+            .find(|l| l.id == id && l.client == client && l.expires > now)
             .ok_or_else(|| format!("lease {id} is not held"))
     }
 
-    pub fn show(&mut self, id: u64, client: u64, frame: ScreenFrame) -> Result<(), String> {
-        self.lease_mut(id, client)?.frame = frame;
+    pub fn show(
+        &mut self,
+        now: Instant,
+        id: u64,
+        client: u64,
+        frame: ScreenFrame,
+    ) -> Result<(), String> {
+        self.lease_mut(now, id, client)?.frame = frame;
         Ok(())
     }
 
@@ -97,7 +103,7 @@ impl Compositor {
         ttl: Duration,
     ) -> Result<(), String> {
         let max = self.max_lease;
-        self.lease_mut(id, client)?.expires = now + ttl.min(max);
+        self.lease_mut(now, id, client)?.expires = now + ttl.min(max);
         Ok(())
     }
 
@@ -218,13 +224,16 @@ mod tests {
         assert_eq!(c.compose(t0, clock).get(0, 0), 1);
 
         let a = c.acquire(t0, 10, "a", 0, Duration::from_secs(5));
-        c.show(a, 10, lit(2)).unwrap();
+        c.show(t0, a, 10, lit(2)).unwrap();
         let b = c.acquire(t0, 11, "b", 5, Duration::from_secs(2));
-        c.show(b, 11, lit(3)).unwrap();
+        c.show(t0, b, 11, lit(3)).unwrap();
         assert_eq!(c.compose(t0, clock).get(0, 0), 3);
         // Another client cannot touch b.
-        assert!(c.show(b, 10, lit(9)).is_err());
-        // b expires → a.
+        assert!(c.show(t0, b, 10, lit(9)).is_err());
+        // Expired even before the next compose() removes it.
+        let expiry = t0 + Duration::from_secs(2);
+        assert!(c.renew(expiry, b, 11, Duration::from_secs(3)).is_err());
+        assert!(c.show(expiry, b, 11, lit(4)).is_err());
         assert_eq!(c.compose(t0 + Duration::from_secs(3), clock).get(0, 0), 2);
         // Overlay covers a.
         c.overlay(lit(7), t0 + Duration::from_secs(4));
@@ -256,7 +265,7 @@ mod tests {
         assert_eq!(c.compose(now, || lit(1)), lit(5));
         assert_eq!(c.owner().kind, "timer");
         let id = c.acquire(now, 1, "app", 1, Duration::from_secs(5));
-        c.show(id, 1, lit(3)).unwrap();
+        c.show(now, id, 1, lit(3)).unwrap();
         assert_eq!(c.compose(now, || lit(1)), lit(3));
         c.overlay(lit(4), now + Duration::from_secs(1));
         assert_eq!(c.compose(now, || lit(1)), lit(4));

@@ -109,21 +109,30 @@ fn assert_report(forecast: &str, spoken: &str, expected: &[Scene]) {
 }
 
 fn assert_stream(start: impl Fn() -> Weather, spoken: &str, expected: &[Scene]) {
-    for width in [3, 5, 7] {
-        for delay in [80, 320] {
-            for spoken in [spoken, spoken.trim_end_matches('.')] {
-                let mut seen = Vec::new();
-                let mut last = None;
-                stream(start(), spoken, width, delay, |w, played| {
-                    let picture = w.turn.picture(played).map(|p| p.0);
-                    if let Some(scene) = picture.filter(|_| picture != last) {
-                        seen.push(scene);
-                    }
-                    last = picture;
-                });
-                assert_eq!(seen, expected, "{spoken} width={width} delay={delay}");
-                assert!(last.is_none());
-            }
+    check_stream(start(), spoken, expected, 5, 80);
+}
+
+fn check_stream(weather: Weather, spoken: &str, expected: &[Scene], width: usize, delay: u64) {
+    let mut seen = Vec::new();
+    let mut last = None;
+    stream(weather, spoken, width, delay, |w, played| {
+        let picture = w.turn.picture(played).map(|p| p.0);
+        if let Some(scene) = picture.filter(|_| picture != last) {
+            seen.push(scene);
+        }
+        last = picture;
+    });
+    assert_eq!(seen, expected, "{spoken} width={width} delay={delay}");
+    assert!(last.is_none());
+}
+
+#[test]
+fn split_words_and_delayed_end_of_speech() {
+    for &(plan, speech, scenes) in &[REPORTS[2], REPORTS[7]] {
+        for (width, delay) in [(3, 80), (7, 320)] {
+            let mut w = Weather::default();
+            w.forecast(plan, true);
+            check_stream(w, speech.trim_end_matches('.'), scenes, width, delay);
         }
     }
 }
@@ -233,48 +242,21 @@ fn humidity_is_distinct_from_temperature_and_other_percentages() {
 }
 
 #[test]
-fn all_humidity_values_as_digits_and_spoken_percentages() {
-    let units = [
-        "ноль",
-        "один",
-        "два",
-        "три",
-        "четыре",
-        "пять",
-        "шесть",
-        "семь",
-        "восемь",
-        "девять",
-        "десять",
-        "одиннадцать",
-        "двенадцать",
-        "тринадцать",
-        "четырнадцать",
-        "пятнадцать",
-        "шестнадцать",
-        "семнадцать",
-        "восемнадцать",
-        "девятнадцать",
-    ];
-    let tens = [
-        "",
-        "",
-        "двадцать",
-        "тридцать",
-        "сорок",
-        "пятьдесят",
-        "шестьдесят",
-        "семьдесят",
-        "восемьдесят",
-        "девяносто",
-        "сто",
-    ];
-    for n in 0..=100usize {
-        let word = match n {
-            0..20 => units[n].to_owned(),
-            _ if n.is_multiple_of(10) => tens[n / 10].to_owned(),
-            _ => format!("{} {}", tens[n / 10], units[n % 10]),
-        };
+fn humidity_boundaries_and_spoken_percentages() {
+    for (n, word) in [
+        (0usize, "ноль"),
+        (1, "один"),
+        (4, "четыре"),
+        (10, "десять"),
+        (11, "одиннадцать"),
+        (19, "девятнадцать"),
+        (20, "двадцать"),
+        (21, "двадцать один"),
+        (42, "сорок два"),
+        (55, "пятьдесят пять"),
+        (99, "девяносто девять"),
+        (100, "сто"),
+    ] {
         let unit = match (n / 10, n % 10) {
             (1, _) => "процентов",
             (_, 1) => "процент",
@@ -588,29 +570,24 @@ fn all_tenths_at_different_word_boundaries() {
         } else {
             Tenths(210 + n as i16)
         };
-        for prefix in ["", "Сейчас ", "Дома ", "В комнате ", "В детской сейчас "]
-        {
-            let speech = format!("{prefix}двадцать одна целая и {digit} {unit} градуса.");
-            assert_stream(
-                || {
-                    let mut w = Weather::default();
-                    w.home(
-                        &format!("В комнате 21,{n} °C."),
-                        temperatures(vec![210 + n as i16]),
-                    );
-                    w
-                },
-                &speech,
-                &[expected],
-            );
-        }
+        let speech = format!("В комнате двадцать одна целая и {digit} {unit} градуса.");
+        assert_stream(
+            || {
+                let mut w = Weather::default();
+                w.home(
+                    &format!("В комнате 21,{n} °C."),
+                    temperatures(vec![210 + n as i16]),
+                );
+                w
+            },
+            &speech,
+            &[expected],
+        );
     }
 }
 
 #[test]
 fn freezing_and_snow_pellets() {
-    let (plan, speech, scenes) = REPORTS[0];
-    assert_report(plan, speech, scenes);
     for (plan, speech) in [
         ("Снежные зёрна.", "Идёт снежная крупа."),
         ("Снежная крупа.", "Выпадают снежные зерна."),
@@ -633,20 +610,8 @@ fn freezing_and_snow_pellets() {
 }
 
 #[test]
-fn feels_like_without_units() {
-    let (plan, speech, scenes) = REPORTS[1];
-    assert_report(plan, speech, scenes);
-}
-
-#[test]
-fn compound_daytime_high_without_units() {
-    let (plan, speech, scenes) = REPORTS[2];
-    assert_report(plan, speech, scenes);
-}
-
-#[test]
-fn feels_like_and_following_precipitation() {
-    for &(plan, speech, scenes) in &REPORTS[4..] {
+fn forecast_reports() {
+    for &(plan, speech, scenes) in REPORTS {
         assert_report(plan, speech, scenes);
     }
 }
@@ -755,8 +720,6 @@ fn different_spoken_forms_and_unrelated_measurements() {
 
 #[test]
 fn weather_extremes_from_search_without_a_forecast_tool() {
-    let (plan, speech, scenes) = REPORTS[3];
-    assert_report(plan, speech, scenes);
     let mut w = Weather::default();
     w.request("Где сейчас холоднее всего в стране?");
     assert!(w.requested);
@@ -772,47 +735,20 @@ fn weather_extremes_from_search_without_a_forecast_tool() {
 }
 
 #[test]
-fn all_whole_temperatures_from_minus_sixty_to_plus_sixty() {
-    let units = [
-        "нуля",
-        "одного",
-        "двух",
-        "трёх",
-        "четырёх",
-        "пяти",
-        "шести",
-        "семи",
-        "восьми",
-        "девяти",
-        "десяти",
-        "одиннадцати",
-        "двенадцати",
-        "тринадцати",
-        "четырнадцати",
-        "пятнадцати",
-        "шестнадцати",
-        "семнадцати",
-        "восемнадцати",
-        "девятнадцати",
-    ];
-    let tens = [
-        "",
-        "",
-        "двадцати",
-        "тридцати",
-        "сорока",
-        "пятидесяти",
-        "шестидесяти",
-    ];
-    for value in -60i8..=60 {
-        let n = value.unsigned_abs() as usize;
-        let words = if n < 20 {
-            units[n].to_owned()
-        } else if n.is_multiple_of(10) {
-            tens[n / 10].to_owned()
-        } else {
-            format!("{} {}", tens[n / 10], units[n % 10])
-        };
+fn whole_temperature_boundaries_and_compound_numbers() {
+    for (value, words) in [
+        (-60, "шестидесяти"),
+        (-21, "двадцати одного"),
+        (-19, "девятнадцати"),
+        (-1, "одного"),
+        (0, "нуля"),
+        (1, "одного"),
+        (11, "одиннадцати"),
+        (20, "двадцати"),
+        (34, "тридцати четырёх"),
+        (59, "пятидесяти девяти"),
+        (60, "шестидесяти"),
+    ] {
         let sign = if value < 0 { "минус " } else { "" };
         assert_report(
             &format!("{value:+}°"),

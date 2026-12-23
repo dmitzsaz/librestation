@@ -130,6 +130,7 @@ mod tests {
             "test",
             COMMANDS.iter().map(|s| s.to_string()).collect(),
             None,
+            Default::default(),
         )
         .unwrap();
         c

@@ -25,7 +25,7 @@ for archive in shairport-sync.tgz nqptp.tgz; do
   limactl copy "$OUT/$archive" "$VM:$work/$archive"
 done
 for config in asound.conf shairport-sync.conf shairport-metadata.patch shairport-orion.patch \
-              shairport-startup.patch orion-setup.h test-setup.c; do
+              shairport-startup.patch shairport-realtime.patch orion-setup.h test-setup.c; do
   limactl copy "$ROOT/deploy/airplay/$config" "$VM:$work/$config"
 done
 limactl shell "$VM" -- sh -seu -- "$work" <<'BUILD'
@@ -51,6 +51,7 @@ for name in nqptp shairport-sync; do
       patch -p1 < ../shairport-metadata.patch
       patch -p1 < ../shairport-orion.patch
       patch -F0 -p1 < ../shairport-startup.patch
+      patch -F0 -p1 < ../shairport-realtime.patch
       cp ../orion-setup.h .
       LDFLAGS="-Wl,-z,stack-size=2097152" ./configure --with-alsa --with-avahi --with-soxr \
         --with-ssl=openssl --with-airplay-2 --with-dbus-interface --with-mpris-interface --with-mrp-relay

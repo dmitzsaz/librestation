@@ -92,6 +92,7 @@ const ATT_HDR: usize = 3;
 const MAX_VALUE: usize = 512;
 
 impl Hub {
+    #[cfg(test)]
     pub fn new(target: &str) -> Arc<Hub> {
         Self::with_fallback(target, "", "")
     }

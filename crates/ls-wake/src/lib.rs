@@ -42,9 +42,6 @@ pub struct MicroWakeWord {
     stride: usize,
     features: Vec<[f32; frontend::CHANNELS]>,
     probs: VecDeque<f32>,
-    /// Frames still to skip after a detection (the stream state still holds the word).
-    quiet: usize,
-    refractory_frames: usize,
     /// Highest windowed probability since the last `take_peak` (near-miss diagnostics).
     peak: f32,
 }
@@ -52,6 +49,10 @@ pub struct MicroWakeWord {
 impl MicroWakeWord {
     /// Loads `<name>.json` (and the model it names, next to it).
     pub fn load(manifest: &Path) -> Result<MicroWakeWord, String> {
+        Self::load_with_bytes(manifest).map(|(model, _)| model)
+    }
+
+    fn load_with_bytes(manifest: &Path) -> Result<(Self, Vec<u8>), String> {
         let text = std::fs::read_to_string(manifest)
             .map_err(|e| format!("{}: {e}", manifest.display()))?;
         let m: Manifest =
@@ -67,7 +68,7 @@ impl MicroWakeWord {
                 path.display()
             ));
         }
-        Ok(MicroWakeWord {
+        let wake = MicroWakeWord {
             word: m.wake_word,
             cutoff: m.micro.probability_cutoff,
             window: m.micro.sliding_window_size.max(1),
@@ -76,19 +77,14 @@ impl MicroWakeWord {
             stride: shape[1],
             features: Vec::new(),
             probs: VecDeque::new(),
-            quiet: 0,
-            refractory_frames: 200, // 2 s
             peak: 0.0,
-        })
+        };
+        Ok((wake, bytes))
     }
 
     /// Highest windowed probability since the previous call.
     pub fn take_peak(&mut self) -> f32 {
         std::mem::take(&mut self.peak)
-    }
-
-    pub fn set_refractory_ms(&mut self, ms: u64) {
-        self.refractory_frames = (ms / 10) as usize;
     }
 
     /// Back to the start of a stream.
@@ -97,36 +93,31 @@ impl MicroWakeWord {
         self.model.reset()?;
         self.features.clear();
         self.probs.clear();
-        self.quiet = 0;
         self.peak = 0.0;
         Ok(())
     }
 
-    /// Feeds 16 kHz mono audio; returns a detection if the word was heard.
-    pub fn feed(&mut self, pcm: &[i16]) -> Result<Option<Detection>, String> {
+    /// Feeds 16 kHz mono audio; updates the peak for the dual-stream detector.
+    pub fn feed(&mut self, pcm: &[i16]) -> Result<(), String> {
+        self.feed_observing(pcm, |_| {})
+    }
+
+    fn feed_observing(
+        &mut self,
+        pcm: &[i16],
+        mut observe: impl FnMut(&[f32; frontend::CHANNELS]),
+    ) -> Result<(), String> {
         let mut frames = Vec::new();
         self.frontend.feed(pcm, |f| frames.push(*f));
-        let mut hit = None;
         for f in frames {
-            if let Some(p) = self.frame(f)? {
-                if self.quiet > 0 {
-                    continue;
-                }
-                if p > self.cutoff {
-                    self.quiet = self.refractory_frames;
-                    hit = Some(Detection {
-                        word: self.word.clone(),
-                        probability: p,
-                    });
-                }
-            }
+            observe(&f);
+            self.frame(f)?;
         }
-        Ok(hit)
+        Ok(())
     }
 
     /// One feature frame; returns the windowed probability when the model ran.
     fn frame(&mut self, f: [f32; frontend::CHANNELS]) -> Result<Option<f32>, String> {
-        self.quiet = self.quiet.saturating_sub(1);
         self.features.push(f);
         if self.features.len() < self.stride {
             return Ok(None);
@@ -198,46 +189,33 @@ mod tests {
     /// `p1.wav` (the word), `n1.wav` (other speech); scores from pymicro-wakeword in
     /// `MWW_EXPECT` as "p1,n1" (e.g. "0.9961,0.0398").
     #[test]
+    #[ignore = "requires MWW_DIR with reference clips and MWW_EXPECT with two scores"]
     fn matches_the_reference_runtime() {
-        let Ok(dir) = std::env::var("MWW_DIR") else {
-            return;
-        };
+        let dir = std::env::var("MWW_DIR").expect("set MWW_DIR");
         let dir = Path::new(&dir);
         let manifest = std::env::var("MWW_MODEL").unwrap_or_else(|_| "irina.json".into());
         let expect: Vec<f32> = std::env::var("MWW_EXPECT")
-            .unwrap_or_default()
+            .expect("set MWW_EXPECT")
             .split(',')
-            .filter_map(|s| s.parse().ok())
+            .map(|s| s.trim().parse().unwrap())
             .collect();
+        assert_eq!(expect.len(), 2);
         let mut m = MicroWakeWord::load(&dir.join(manifest)).unwrap();
-        for (i, clip) in ["p1.wav", "n1.wav"].iter().enumerate() {
-            // Odd chunk sizes must give the same scores as whole-clip processing.
-            for chunk in [256usize, 333] {
-                let w = ls_hal::wav::read_file(dir.join(clip)).unwrap();
-                let mut pcm = vec![0i16; 16000];
-                pcm.extend(w.samples.iter().map(|&s| ls_hal::wav::f32_to_s16(s)));
-                pcm.extend(vec![0i16; 16000]);
-                m.reset().unwrap();
-                let mut best = 0.0f32;
-                for c in pcm.chunks(chunk) {
-                    best = best.max(m.max_probability(c).unwrap());
-                }
-                if let Some(e) = expect.get(i) {
-                    assert!(
-                        (best - e).abs() < 0.02,
-                        "{clip} in {chunk}-sample chunks: {best} vs {e}"
-                    );
-                }
-            }
+        for (clip, e) in ["p1.wav", "n1.wav"].into_iter().zip(expect) {
             let w = ls_hal::wav::read_file(dir.join(clip)).unwrap();
             let mut pcm = vec![0i16; 16000];
             pcm.extend(w.samples.iter().map(|&s| ls_hal::wav::f32_to_s16(s)));
             pcm.extend(vec![0i16; 16000]);
-            m.reset().unwrap();
-            let p = m.max_probability(&pcm).unwrap();
-            eprintln!("{clip}: {p:.4} (reference {:?})", expect.get(i));
-            if let Some(e) = expect.get(i) {
-                assert!((p - e).abs() < 0.02, "{clip}: {p} vs reference {e}");
+            for chunk in [256usize, 333, pcm.len()] {
+                m.reset().unwrap();
+                for c in pcm.chunks(chunk) {
+                    m.feed(c).unwrap();
+                }
+                let best = m.take_peak();
+                assert!(
+                    (best - e).abs() < 0.02,
+                    "{clip} in {chunk}-sample chunks: {best} vs {e}"
+                );
             }
         }
     }
