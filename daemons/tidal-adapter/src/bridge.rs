@@ -1,6 +1,6 @@
 //! Translation between spkcon messages and the mediad player contract (pure, testable).
 //!
-//! Besides playback state it serves the `tidal` music provider (docs/music-api.md): mediad's
+//! Besides playback state it serves the `tidal` music provider: mediad's
 //! `provider.request {rid, method, params}` becomes a receiver command with our own
 //! `requestId`, its `notifyCommandResult` goes back as `provider.reply {rid, ...}`.
 
@@ -215,7 +215,35 @@ impl Bridge {
         }
         p["provider"] = match &self.caps {
             Caps::Ready { kinds, features } => {
-                json!({ "name": PROVIDER, "kinds": kinds, "features": features, "status": "ok" })
+                // Expand receiver capability groups into individual player commands.
+                let mut commands: Vec<_> = features
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                for (group, command) in [
+                    ("seek", "restart"),
+                    ("queue", "shuffle"),
+                    ("queue", "repeat"),
+                ] {
+                    if commands.contains(&group) && !commands.contains(&command) {
+                        commands.push(command);
+                    }
+                }
+                let mut provider = json!({ "name": PROVIDER, "kinds": kinds, "features": commands, "status": "ok" });
+                if commands.contains(&"list") {
+                    provider["library"] = json!({
+                        "favorite_tracks":"tidal:favorites:tracks",
+                        "favorite_albums":"tidal:favorites:albums",
+                        "favorite_artists":"tidal:favorites:artists",
+                        "favorite_playlists":"tidal:favorites:playlists",
+                        "favorite_mixes":"tidal:favorites:mixes",
+                        "playlists":"tidal:my:playlists",
+                        "mixes":"tidal:my:mixes"
+                    });
+                }
+                provider
             }
             Caps::Outdated => {
                 json!({ "name": PROVIDER, "kinds": [], "features": [], "status": "outdated" })
@@ -810,6 +838,19 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn advertises_supported_library_and_queue_operations() {
+        let mut b = Bridge::new(false, None);
+        b.caps = Caps::Ready {
+            kinds: json!(["track"]),
+            features: json!(["queue", "list", "play"]),
+        };
+        let p = &b.register_params()["provider"];
+        assert_eq!(p["library"]["favorite_tracks"], "tidal:favorites:tracks");
+        assert_eq!(p["library"]["mixes"], "tidal:my:mixes");
+        assert!(p["features"].as_array().unwrap().contains(&json!("repeat")));
+    }
+
     /// Bridge with a receiver that answered getCapabilities.
     fn ready() -> Bridge {
         let mut b = Bridge::new(false, None);
@@ -830,7 +871,7 @@ mod tests {
         assert_eq!(reg.0, "player.register");
         assert_eq!(
             reg.1["provider"],
-            json!({"name": "tidal", "kinds": ["track"], "features": ["search", "play", "seek"], "status": "ok"})
+            json!({"name": "tidal", "kinds": ["track"], "features": ["search", "play", "seek", "restart"], "status": "ok"})
         );
         b
     }

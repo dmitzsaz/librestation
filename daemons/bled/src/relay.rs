@@ -411,17 +411,22 @@ mod tests {
     fn ending_a_session_wakes_the_rx_pump() {
         let (addr, closed) = server();
         let hub = Hub::new(&addr);
-        // The BLE side keeps its write channel open and silent; the TCP side closes.
-        let _w = hub.acquire_write("/dev_A").unwrap();
-        let mut n = File::from(hub.acquire_notify("/dev_B", 185).unwrap()); // replaces A
+        // Keep A's write channel open and silent while B replaces the session.
+        let _channel = hub.acquire_write("/dev_A").unwrap();
+        hub.write("/dev_B", b"new session").unwrap();
         closed
             .recv_timeout(Duration::from_secs(2))
             .expect("old TCP session closed");
-        // A's RX channel was shut down: our end reports EOF to BlueZ's end.
-        let mut w = File::from(_w);
-        let mut b = [0u8; 8];
-        // EOF on Linux SEQPACKET; the macOS test stand-in (DGRAM) reports a reset instead.
-        assert!(matches!(w.read(&mut b), Ok(0) | Err(_)));
-        let _ = recv(&mut n);
+        // Only A's RX pump holds a second reference. Datagram peers on macOS
+        // can wait forever for EOF even after the pump has exited.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&hub) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "RX pump still running"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(hub.has_session());
     }
 }

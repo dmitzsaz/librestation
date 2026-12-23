@@ -3,7 +3,7 @@
 //! Attaching a controller changes the receiver's behaviour (it then waits for
 //! `grantResources`), so the adapter is started only together with the new stack.
 //!
-//! It also serves the `tidal` music provider of mediad (`music.*`, docs/music-api.md) through
+//! It also serves the `tidal` music provider of mediad (`music.*`) through
 //! the receiver's music commands, when the receiver has them (`getCapabilities`).
 //!
 //! Usage: `tidal-adapter [--socket /tmp/tisoc-controller] [--forward-app-volume]

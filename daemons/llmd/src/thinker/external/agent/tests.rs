@@ -410,7 +410,7 @@ fn ringing_defers_an_announcement_without_acknowledging_it() {
 }
 
 #[test]
-fn interrupting_an_announcement_consumes_only_that_notice_and_stop_is_silent() {
+fn interrupting_one_notice_preserves_retries_for_the_next() {
     let (_dir, mut d, updates, commands) = daemon();
     for id in [1, 2] {
         send(
@@ -465,9 +465,12 @@ fn interrupting_an_announcement_consumes_only_that_notice_and_stop_is_silent() {
     assert!(d.announcement.is_none());
     assert!(d.external.as_mut().unwrap().take_notice().is_none());
     assert!(commands.try_recv().is_err());
+}
 
-    // If the voice only delegated a request, a validated station tool
-    // terminates its call through the same silent path as the local Thinker.
+#[test]
+fn station_stop_is_silent_and_bound_to_the_current_request() {
+    let (_dir, mut d, updates, commands) = daemon();
+    let now = Instant::now();
     let _catalog = Arc::new(station::Catalog::new(
         Arc::new(|_, _, _| unreachable!()),
         false,

@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 ls-ipc.workspace = true
+ls-media.workspace = true
 ls-wifi.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -18,10 +19,5 @@ libc.workspace = true
 log.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = "0.22"
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 mdns-sd = { version = "0.23", default-features = false, features = ["log"] }
 tokio = { version = "1", features = ["rt", "net", "macros", "time", "sync"] }
-
-[dev-dependencies]
-tempfile = "3"
-tower = { version = "0.5", default-features = false, features = ["util"] }

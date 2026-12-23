@@ -26,6 +26,7 @@ pub struct Reply {
 
 pub trait Backend {
     fn status(&self) -> Value;
+    fn connected(&self) -> bool;
     fn voice(&self) -> &'static str;
     fn question_context(&self) -> Option<String>;
     fn new_turn(&mut self);

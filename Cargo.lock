@@ -396,6 +396,7 @@ dependencies = [
  "libc",
  "log",
  "ls-ipc",
+ "tempfile",
  "zbus",
 ]
 
@@ -1381,17 +1382,15 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "futures-util",
  "libc",
  "log",
  "ls-ipc",
+ "ls-media",
  "ls-wifi",
  "mdns-sd",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
- "tower",
 ]
 
 [[package]]
@@ -1756,7 +1755,6 @@ dependencies = [
  "libloading",
  "log",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1787,7 +1785,6 @@ dependencies = [
 name = "ls-media"
 version = "0.1.0"
 dependencies = [
- "log",
  "serde",
  "serde_json",
  "ureq",

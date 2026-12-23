@@ -63,6 +63,17 @@ pub enum State {
     Speaking,
 }
 
+impl State {
+    pub fn ring(self) -> Cmd {
+        Cmd::Ring(match self {
+            Self::Idle => "idle",
+            Self::Connecting | Self::Listening => "listening",
+            Self::Thinking => "processing",
+            Self::Speaking => "speaking",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     /// Wake word or button.
@@ -135,12 +146,7 @@ impl Assistant {
         if s != State::Listening {
             self.speech = None;
         }
-        vec![Cmd::Ring(match s {
-            State::Idle => "idle",
-            State::Connecting | State::Listening => "listening",
-            State::Thinking => "processing",
-            State::Speaking => "speaking",
-        })]
+        vec![s.ring()]
     }
 
     pub fn delegations(&self) -> u32 {

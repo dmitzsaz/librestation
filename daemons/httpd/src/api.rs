@@ -342,13 +342,17 @@ const MUSIC: &[&str] = &[
     "enqueue",
     "queue",
     "like",
-    "seek",
-    "restart",
-    "shuffle",
-    "repeat",
 ];
 
-async fn music(app: Ctx, Path(method): Path<String>, In(params): In) -> Response {
+async fn music(app: Ctx, Path(method): Path<String>, In(mut params): In) -> Response {
+    // Keep the original HTTP paths, but use the same RPC as /media.
+    if ls_media::TRANSPORT.contains(&method.as_str()) {
+        if !params.is_null() && !params.is_object() {
+            return answer(Err(RpcError::bad_params("expected an object")));
+        }
+        params["cmd"] = method.into();
+        return rpc(app, "mediad", "media.command", params).await;
+    }
     if !MUSIC.contains(&method.as_str()) {
         return fail(StatusCode::NOT_FOUND, RpcError::no_method(&method));
     }

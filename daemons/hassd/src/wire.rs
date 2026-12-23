@@ -83,11 +83,16 @@ impl Bridge {
                 return Err("already connected".into());
             }
             *peer = Some(tx);
+            self.api.emit("hass.changed", json!({"connected":true}));
         }
         log::info!("Home Assistant connected");
         let mut pending = HashMap::new();
         let result = self.session(ws, &mut rx, &mut pending).await;
-        self.peer.lock().unwrap().take();
+        {
+            let mut peer = self.peer.lock().unwrap();
+            peer.take();
+            self.api.emit("hass.changed", json!({"connected":false}));
+        }
         for v in pending.into_values() {
             self.reply(
                 v,

@@ -63,9 +63,14 @@ const PARTS: &[(&str, &str, &str, &[Change])] = &[
         "llmd",
         "assistant",
         "assistant.status",
-        &[("assistant.state", false)],
+        &[("assistant.state", false), ("thinker.changed", false)],
     ),
-    ("hassd", "home_assistant", "hass.status", &[]),
+    (
+        "hassd",
+        "home_assistant",
+        "hass.status",
+        &[("hass.changed", true)],
+    ),
 ];
 
 /// A changed part of the state.

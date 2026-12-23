@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-log.workspace = true
 
 [dev-dependencies]
 ureq = { version = "3.5", default-features = false }

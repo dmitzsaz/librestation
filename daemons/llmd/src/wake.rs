@@ -1,5 +1,5 @@
 //! Wake processing lives off the main loop, including while a session connects.
-use crate::{audio, debug, Msg, WakeCfg};
+use crate::{audio, Msg, WakeCfg};
 use ls_wake::dual::{Detector, Scores};
 use serde::Serialize;
 use std::sync::{
@@ -94,7 +94,6 @@ pub fn start(
         None
     };
     let (wtx, wrx) = mpsc::sync_channel::<audio::WakeInput>(250);
-    let dbg = tap.debug.clone();
     let worker = move || {
         let mut down = audio::Down3::default();
         let mut last_report = Instant::now();
@@ -144,9 +143,6 @@ pub fn start(
             } else {
                 block.omni
             };
-            if let Some(d) = &dbg {
-                d.write(debug::Stream::Wake, &pcm16);
-            }
             let speaking = monitor.speaking.load(Ordering::Relaxed);
             let dual = !block.bnr.is_empty();
             monitor.status.lock().unwrap().dual = dual;

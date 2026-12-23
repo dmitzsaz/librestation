@@ -41,7 +41,7 @@ pub struct RpcError {
     pub code: i32,
     pub message: String,
     /// Machine-readable details, e.g. `{"reason": "not_found", "retryable": false}` for
-    /// provider errors (docs/music-api.md).
+    /// provider errors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }

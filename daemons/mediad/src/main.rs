@@ -1,15 +1,15 @@
 //! `mediad` — media coordinator.
 //!
 //! Player adapters connect to `mediad.sock`, call
-//! `player.register {player, caps, duck?, handoff?, transient?}` and then `player.update {player, state, metadata?,
+//! `player.register {player, caps, provider?, duck?, handoff?, transient?}` and then `player.update {player, state, metadata?,
 //! position_ms?}`; commands reach them as the event `player.command {player, cmd}` on the same
-//! connection. Controllers use `media.command {cmd: play|pause|play_pause|stop|next|previous,
-//! player?}`, `media.status`, and the assistant uses `focus.acquire {app, mode: duck|pause}` /
+//! connection. Controllers use `media.command {cmd: play|pause|play_pause|stop|next|previous|
+//! seek|restart|shuffle|repeat, player?}`, `media.status`, and the assistant uses `focus.acquire {app, mode: duck|pause}` /
 //! `focus.release {token}`. Global volume is owned by maind: `player.volume_request` is
 //! forwarded there. Events: `media.changed`, `media.volume`, `media.visual`.
 //!
-//! Music (`music.search|get|list|play|enqueue|queue|like|cancel|providers`, docs/music-api.md)
-//! goes to a provider: an adapter that registered with a `provider` block. Those requests are
+//! `music.providers` lists the registered services and their features and library references.
+//! `music.search|get|list|play|enqueue|queue|like|cancel` goes to a provider. Those requests are
 //! answered later: mediad sends `provider.request {rid, method, params, deadline_ms}` to the
 //! adapter and answers the caller when `provider.reply {rid, result|error}` comes back.
 
@@ -220,7 +220,10 @@ impl Daemon {
             return r;
         }
         if method == "media.command" {
-            if let Some(cmd) = p["cmd"].as_str().filter(|c| music::TRANSPORT.contains(c)) {
+            if let Some(cmd) = p["cmd"]
+                .as_str()
+                .filter(|c| ls_media::TRANSPORT.contains(c))
+            {
                 let player = p["player"]
                     .as_str()
                     .map(str::to_string)

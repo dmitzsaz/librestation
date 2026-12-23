@@ -332,13 +332,20 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         assert!(names.contains(END_SESSION));
+        assert!(home.validate("music_providers", &json!({})).is_ok());
+        assert!(home
+            .validate(
+                "music_enqueue",
+                &json!({"query":"Song","provider":"library"})
+            )
+            .is_ok());
         assert!(home.validate(END_SESSION, &json!({})).is_ok());
         for name in [
             "parallel_search",
             "mcp__test",
             "http_get",
             "maind",
-            "music.call",
+            "media.command",
         ] {
             assert!(!names.contains(name));
         }

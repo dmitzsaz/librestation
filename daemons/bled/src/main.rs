@@ -19,6 +19,9 @@ mod relay;
 
 use relay::Hub;
 use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use zbus::blocking::{fdo::DBusProxy, Connection};
@@ -187,6 +190,41 @@ struct Registered {
     adv: bool,
 }
 
+/// Linux 5.4 checks each bound against the other on every write. Raise the
+/// maximum first only if the requested interval is above the current range.
+fn interval_files(dir: &Path, kind: &str, value: u16) -> [PathBuf; 2] {
+    let min = dir.join(format!("{kind}_min_interval"));
+    let max = dir.join(format!("{kind}_max_interval"));
+    let current_max = fs::read_to_string(&max)
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok());
+    if current_max.is_some_and(|n| n < value) {
+        [max, min]
+    } else {
+        [min, max]
+    }
+}
+
+/// Orion runs Linux 5.4, before BlueZ could set individual advertising intervals.
+/// Use 152.5 ms (244 × 0.625 ms) for discovery. Request 15 ms (12 × 1.25 ms)
+/// for the tunnel so a phone connecting at 30 ms gets an update request.
+/// These are adapter-wide preferences. The phone decides the negotiated interval.
+fn tune(dir: &Path) {
+    for (kind, value) in [("adv", 244), ("conn", 12)] {
+        for path in interval_files(dir, kind, value) {
+            // Missing or read-only debugfs must never prevent GATT registration.
+            let result = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .and_then(|mut file| write!(file, "{value}"));
+            if let Err(e) = result {
+                log::warn!("{}: {e}", path.display());
+            }
+        }
+    }
+}
+
 fn register(conn: &Connection, adapter: &str, reg: &mut Registered) -> zbus::Result<()> {
     let adapter_path = format!("/org/bluez/{adapter}");
     let no_opts: HashMap<&str, Value> = HashMap::new();
@@ -216,6 +254,8 @@ fn register(conn: &Connection, adapter: &str, reg: &mut Registered) -> zbus::Res
         reg.app = true;
     }
     if !reg.adv {
+        // Before advertising starts, and again for an adapter that came back with its defaults.
+        tune(&Path::new("/sys/kernel/debug/bluetooth").join(adapter));
         call(
             "org.bluez.LEAdvertisingManager1",
             "RegisterAdvertisement",
@@ -309,5 +349,48 @@ fn main() {
     if let Err(e) = run(&args) {
         log::error!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_writes_keep_the_range_valid() -> std::io::Result<()> {
+        let adapter = tempfile::tempdir()?;
+        let dir = adapter.path();
+        let lo = dir.join("adv_min_interval");
+        let hi = dir.join("adv_max_interval");
+        for (min, max, first) in [(2048, 2048, &lo), (32, 160, &hi), (244, 244, &lo)] {
+            fs::write(&lo, format!("{min}\n"))?;
+            fs::write(&hi, format!("{max}\n"))?;
+            assert_eq!(&interval_files(dir, "adv", 244)[0], first);
+            tune(dir);
+            assert_eq!(fs::read_to_string(&lo)?, "244");
+            assert_eq!(fs::read_to_string(&hi)?, "244");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_settings_do_not_block_the_remaining_writes() -> std::io::Result<()> {
+        let adapter = tempfile::tempdir()?;
+        let dir = adapter.path();
+        tune(&dir.join("absent"));
+        fs::create_dir(dir.join("adv_min_interval"))?; // fails even as root
+        for (name, old) in [
+            ("adv_max_interval", "2048"),
+            ("conn_min_interval", "24"),
+            ("conn_max_interval", "40"),
+        ] {
+            fs::write(dir.join(name), old)?;
+        }
+        tune(dir);
+        assert_eq!(fs::read_to_string(dir.join("adv_max_interval"))?, "244");
+        // Request exactly 15 ms, outside the phone's initial 30 ms interval.
+        assert_eq!(fs::read_to_string(dir.join("conn_min_interval"))?, "12");
+        assert_eq!(fs::read_to_string(dir.join("conn_max_interval"))?, "12");
+        Ok(())
     }
 }

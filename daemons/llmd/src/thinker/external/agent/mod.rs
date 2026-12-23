@@ -445,6 +445,10 @@ impl Client {
 }
 
 impl Backend for Client {
+    fn connected(&self) -> bool {
+        self.online
+    }
+
     fn status(&self) -> Value {
         json!({"backend":"agent",
             "active_backend":if self.online { "agent" } else { "codex" }, "fallback":!self.online,

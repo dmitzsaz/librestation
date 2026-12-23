@@ -26,8 +26,9 @@ daemon's code; HTTP 400 bad parameters, 409 refused, 502 music provider, 503 the
 | `/brightness` | PUT | `{"level": 0–255, or null = automatic}` |
 | `/ambient` | PUT | `{"on"?, "color"?: [r,g,b,w], "brightness"?: 0–1, "effect"?}` |
 | `/ring` | PUT | `{"style": "auto"…"off"}` |
-| `/media` | POST | `{"cmd": "play_pause"…, "player"?}` |
-| `/music/<method>` | POST | `music.<method>` on the coordinator |
+| `/media` | POST | `{"cmd":"play_pause","player"?}` or another player command, including `seek`, `restart`, `shuffle`, `repeat` |
+| `/music/<method>` | POST | `providers`, `search`, `get`, `list`, `play`, `enqueue`, `queue`, `like` |
+| `/music/seek`, `/music/restart`, `/music/shuffle`, `/music/repeat` | POST | Aliases for `/media`. The path supplies `cmd`. |
 | `/timers`, `/timers/<id>` | GET POST, DELETE | `{"minutes"?, "seconds"?, "label"?}` |
 | `/alarms`, `/alarms/<id>` | GET POST, PATCH DELETE | `{"time", "date"?, "weekdays"?, "label"?, "enabled"?}` |
 | `/timers/dismiss`, `/alarms/dismiss` | POST | stop the ringing |

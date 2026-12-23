@@ -283,6 +283,17 @@ impl Link {
 
     /// Like [`Link::call`], but only on connection `generation` (fails if it was replaced).
     pub fn call_on(&self, generation: u64, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.call_on_timeout(generation, method, params, Duration::from_secs(2))
+    }
+
+    /// Like `call_on`, with the time remaining in the caller's budget.
+    pub fn call_on_timeout(
+        &self,
+        generation: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
         let c = match self.current.lock().unwrap().as_ref() {
             Some((g, c)) if *g == generation => c.clone(),
             _ => {
@@ -292,7 +303,7 @@ impl Link {
                 ))
             }
         };
-        c.call(method, params, Duration::from_secs(2))
+        c.call(method, params, timeout)
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {

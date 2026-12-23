@@ -97,19 +97,25 @@ pub(super) fn stream(
 }
 
 fn assert_report(forecast: &str, spoken: &str, expected: &[Scene]) {
-    assert_stream(
-        || {
-            let mut w = Weather::default();
-            w.forecast(forecast, true);
-            w
-        },
-        spoken,
-        expected,
-    );
+    let mut w = Weather::default();
+    w.forecast(forecast, true);
+    assert_stream(w, spoken, expected);
 }
 
-fn assert_stream(start: impl Fn() -> Weather, spoken: &str, expected: &[Scene]) {
-    check_stream(start(), spoken, expected, 5, 80);
+fn home(answer: &str, temperatures: &[i16], humidity: &[u8]) -> Weather {
+    let mut w = Weather::default();
+    w.home(
+        answer,
+        Readings {
+            temperatures: temperatures.to_vec(),
+            humidity: humidity.to_vec(),
+        },
+    );
+    w
+}
+
+fn assert_stream(weather: Weather, spoken: &str, expected: &[Scene]) {
+    check_stream(weather, spoken, expected, 5, 80);
 }
 
 fn check_stream(weather: Weather, spoken: &str, expected: &[Scene], width: usize, delay: u64) {
@@ -160,12 +166,12 @@ pub(super) const AIR_SPOKEN: &str = "На кухне двадцать две ц�
 #[test]
 fn humidity_tracks_the_spoken_value_and_room() {
     assert_stream(
-        || rooms(AIR_PLAN),
+        rooms(AIR_PLAN),
         AIR_SPOKEN,
         &[Tenths(224), Humidity(45), Humidity(53)],
     );
     assert_stream(
-        || rooms(AIR_PLAN),
+        rooms(AIR_PLAN),
         "В спальне влажность 53%. На кухне 45% и 22,4 градуса.",
         &[Humidity(53), Humidity(45), Tenths(224)],
     );
@@ -177,14 +183,14 @@ fn humidity_tracks_the_spoken_value_and_room() {
         "45 %.",
         "Влажность — 45 процентов, батарея 53 процента.",
     ] {
-        assert_stream(|| rooms("На кухне влажность 45%."), spoken, &[Humidity(45)]);
+        assert_stream(rooms("На кухне влажность 45%."), spoken, &[Humidity(45)]);
     }
 }
 
 #[test]
 fn a_humidity_question_can_have_a_short_answer() {
     assert_stream(
-        || {
+        {
             let mut w = Weather::default();
             w.request("А какая влажность на кухне?");
             w.home(
@@ -211,11 +217,11 @@ fn humidity_is_distinct_from_temperature_and_other_percentages() {
         "Влажность 60%.",
         "Влажность неизвестна.",
     ] {
-        assert_stream(|| rooms("Влажность сорок пять процентов."), speech, &[]);
+        assert_stream(rooms("Влажность сорок пять процентов."), speech, &[]);
     }
-    assert_stream(|| rooms("Заряд 45%."), "Сорок пять процентов.", &[]);
+    assert_stream(rooms("Заряд 45%."), "Сорок пять процентов.", &[]);
     assert_stream(
-        || rooms("В спальне влажность 60%."),
+        rooms("В спальне влажность 60%."),
         "Влажность шестьдесят процентов.",
         &[],
     );
@@ -224,17 +230,7 @@ fn humidity_is_distinct_from_temperature_and_other_percentages() {
         "22% и 22°.",
     ] {
         assert_stream(
-            || {
-                let mut w = Weather::default();
-                w.home(
-                    "В комнате 22°, влажность 22%.",
-                    Readings {
-                        temperatures: vec![220],
-                        humidity: vec![22],
-                    },
-                );
-                w
-            },
+            home("В комнате 22°, влажность 22%.", &[220], &[22]),
             spoken,
             &[Humidity(22), Temperature(22)],
         );
@@ -286,19 +282,14 @@ fn humidity_boundaries_and_spoken_percentages() {
             &format!("Влажность {other}%. Затем {spoken}"),
             &[Humidity(other as u8), expected],
         );
-        for speech in [format!("В комнате {word} {unit}."), spoken, digits] {
+        for speech in [
+            format!("В комнате {word} {unit}."),
+            format!("Влажность воздуха {word} {unit}."),
+            spoken,
+            digits,
+        ] {
             assert_stream(
-                || {
-                    let mut w = Weather::default();
-                    w.home(
-                        &format!("Влажность {n}%."),
-                        Readings {
-                            humidity: vec![n as u8],
-                            ..Readings::default()
-                        },
-                    );
-                    w
-                },
+                home(&format!("Влажность {n}%."), &[], &[n as u8]),
                 &speech,
                 &[Humidity(n as u8)],
             );
@@ -378,7 +369,7 @@ fn forecast_humidity_is_separate_from_other_percentages() {
 #[test]
 fn short_outdoor_humidity_answer_without_a_weather_tool() {
     assert_stream(
-        || {
+        {
             let mut w = Weather::default();
             w.request("А какая влажность на улице?");
             w.forecast("Около 84%.", false);
@@ -390,43 +381,9 @@ fn short_outdoor_humidity_answer_without_a_weather_tool() {
 }
 
 #[test]
-fn humidity_extremes_and_shared_prefixes() {
-    for (n, phrase) in [
-        (0, "ноль процентов"),
-        (1, "один процент"),
-        (4, "четыре процента"),
-        (21, "двадцать один процент"),
-        (99, "девяносто девять процентов"),
-        (100, "сто процентов"),
-    ] {
-        assert_stream(
-            || {
-                let mut w = Weather::default();
-                w.home(
-                    &format!("Влажность {n}%."),
-                    Readings {
-                        humidity: vec![n],
-                        ..Readings::default()
-                    },
-                );
-                w
-            },
-            &format!("Влажность воздуха {phrase}."),
-            &[Humidity(n)],
-        );
-    }
+fn shared_humidity_prefixes() {
     assert_stream(
-        || {
-            let mut w = Weather::default();
-            w.home(
-                "Влажность 45%, а в спальне 40%.",
-                Readings {
-                    humidity: vec![40, 45],
-                    ..Readings::default()
-                },
-            );
-            w
-        },
+        home("Влажность 45%, а в спальне 40%.", &[], &[40, 45]),
         "Влажность сорок пять процентов. В спальне сорок процентов.",
         &[Humidity(45), Humidity(40)],
     );
@@ -434,11 +391,7 @@ fn humidity_extremes_and_shared_prefixes() {
 
 #[test]
 fn current_measurements_follow_the_spoken_room() {
-    assert_stream(
-        || rooms(ROOMS_PLAN),
-        ROOMS_SPOKEN,
-        &[Tenths(224), Tenths(205)],
-    );
+    assert_stream(rooms(ROOMS_PLAN), ROOMS_SPOKEN, &[Tenths(224), Tenths(205)]);
     for speech in [
         "На кухне двадцать два и четыре.",
         "На кухне двадцать две целых четыре десятых градуса.",
@@ -446,10 +399,10 @@ fn current_measurements_follow_the_spoken_room() {
         "На кухне плюс двадцать два запятая четыре.",
         "На кухне 22,4°.",
     ] {
-        assert_stream(|| rooms("На кухне 22,4 градуса."), speech, &[Tenths(224)]);
+        assert_stream(rooms("На кухне 22,4 градуса."), speech, &[Tenths(224)]);
     }
     assert_stream(
-        || rooms("В спальне двадцать с половиной градусов."),
+        rooms("В спальне двадцать с половиной градусов."),
         "В спальне 20,5 градуса. Задано двадцать четыре градуса.",
         &[Tenths(205)],
     );
@@ -463,10 +416,10 @@ fn no_household_icons_or_unverified_values() {
         "Ясно. Влажность сорок пять процентов.",
         "В спальне 20,5 градуса.",
     ] {
-        assert_stream(|| rooms("На кухне 22,4 градуса."), speech, &[]);
+        assert_stream(rooms("На кухне 22,4 градуса."), speech, &[]);
     }
     assert_stream(
-        || {
+        {
             let mut w = Weather::default();
             w.request("Сколько градусов в помещении?");
             w.home("Датчик недоступен. Задано 24 градуса.", Readings::default());
@@ -484,14 +437,7 @@ fn overlapping_measurements_do_not_flash_a_prefix() {
         "На кухне 22,4. В спальне 20 градусов.",
     ] {
         assert_stream(
-            || {
-                let mut w = Weather::default();
-                w.home(
-                    "На кухне 22,4. В спальне 20°.",
-                    temperatures(vec![200, 224]),
-                );
-                w
-            },
+            home("На кухне 22,4. В спальне 20°.", &[200, 224], &[]),
             spoken,
             &[Tenths(224), Temperature(20)],
         );
@@ -533,15 +479,7 @@ fn measured_values_survive_different_spoken_forms() {
             Tenths(-23),
         ),
     ] {
-        assert_stream(
-            || {
-                let mut w = Weather::default();
-                w.home(answer, temperatures(vec![reading]));
-                w
-            },
-            speech,
-            &[scene],
-        );
+        assert_stream(home(answer, &[reading], &[]), speech, &[scene]);
     }
 }
 
@@ -572,14 +510,7 @@ fn all_tenths_at_different_word_boundaries() {
         };
         let speech = format!("В комнате двадцать одна целая и {digit} {unit} градуса.");
         assert_stream(
-            || {
-                let mut w = Weather::default();
-                w.home(
-                    &format!("В комнате 21,{n} °C."),
-                    temperatures(vec![210 + n as i16]),
-                );
-                w
-            },
+            home(&format!("В комнате 21,{n} °C."), &[210 + n as i16], &[]),
             &speech,
             &[expected],
         );
@@ -775,14 +706,14 @@ fn forecast_and_room_readings_use_different_precision() {
             {"phrase":"ноль","show":"temperature","value":apparent},
             {"phrase":"семьдесят шесть","show":"humidity","value":76}
         ]);
-        assert_stream(|| scripted(speech, &cues), speech, &scenes);
+        assert_stream(scripted(speech, &cues), speech, &scenes);
     }
     let speech = "Две целых три десятых градуса.";
     let cues =
         serde_json::json!([{"phrase":"две целых три десятых","show":"temperature","value":2.3}]);
-    assert_stream(|| scripted(speech, &cues), speech, &[Temperature(2)]);
+    assert_stream(scripted(speech, &cues), speech, &[Temperature(2)]);
     assert_stream(
-        || {
+        {
             let mut w = Weather::default();
             w.directed(
                 super::directed::Script::parse(speech, &cues, None, Some(&temperatures(vec![23])))
@@ -811,22 +742,22 @@ pub(super) fn model_report() -> Weather {
 #[test]
 fn model_picks_icons_outside_the_dictionary_and_recovers_after_skips() {
     assert_stream(
-        model_report,
+        model_report(),
         DIRECTED_REPORT,
         &[Cloud, Temperature(10), Wind, Humidity(92)],
     );
     assert_stream(
-        model_report,
+        model_report(),
         "Ну, небо затянуло! К вечеру задуло с моря.",
         &[Cloud, Wind],
     );
     assert_stream(
-        model_report,
+        model_report(),
         "Пасмурно, плюс десять целых четыре десятых. Влажность 92%.",
         &[Cloud, Temperature(10), Humidity(92)],
     );
     assert_stream(
-        model_report,
+        model_report(),
         "Сегодня гроза, плюс тридцать. Влажность 95%.",
         &[],
     );
@@ -847,12 +778,12 @@ pub(super) fn model_frost() -> Weather {
 #[test]
 fn model_controls_the_sign_before_a_late_qualifier() {
     assert_stream(
-        model_frost,
+        model_frost(),
         FROST,
         &[Sun, Temperature(-51), Humidity(63), Wind],
     );
     assert_stream(
-        model_frost,
+        model_frost(),
         "Сейчас минус пятьдесят один градус.",
         &[Temperature(-51)],
     );
@@ -873,12 +804,12 @@ fn anchors_can_repeat_without_turning_rain_probability_into_humidity() {
         {"phrase":"ночью двадцать","show":"temperature","value":-20}
     ]);
     assert_stream(
-        || scripted(speech, &cues),
+        scripted(speech, &cues),
         speech,
         &[Temperature(20), Humidity(20), Temperature(-20)],
     );
     assert_stream(
-        || scripted(speech, &cues),
+        scripted(speech, &cues),
         "Шанс дождя двадцать процентов.",
         &[],
     );
@@ -888,7 +819,7 @@ fn anchors_can_repeat_without_turning_rain_probability_into_humidity() {
         {"phrase":"soleil","show":"sun","value":null},
         {"phrase":"brume","show":"fog","value":null}
     ]);
-    assert_stream(|| scripted(speech, &cues), speech, &[Fog, Sun, Fog]);
+    assert_stream(scripted(speech, &cues), speech, &[Fog, Sun, Fog]);
 }
 
 #[test]
@@ -944,7 +875,7 @@ pub(super) fn model_comparison() -> Weather {
 
 #[test]
 fn long_model_phrases_start_during_the_number_and_wait_for_ambiguous_prefixes() {
-    assert_stream(model_comparison, COMPARISON, COMPARISON_SCENES);
+    assert_stream(model_comparison(), COMPARISON, COMPARISON_SCENES);
     let mut w = model_comparison();
     w.fragment(0, 200, "В Южнограде пасмурно,");
     w.voice(500);

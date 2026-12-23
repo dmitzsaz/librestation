@@ -1,5 +1,6 @@
 //! Voice input from maind and answer playback.
 
+use crate::Msg;
 use ls_hal::alsa::{Direction, Pcm};
 
 use ls_ipc::voice::Block;
@@ -10,9 +11,9 @@ use std::path::PathBuf;
 #[cfg(feature = "wake-samples")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::mpsc::{self, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct WakeInput {
     pub dropped: u64,
@@ -23,27 +24,18 @@ pub struct WakeInput {
     pub in_conversation: bool,
 }
 
-/// Where captured audio goes besides the main loop: the wake word (straight from the capture
-/// thread, so a busy main loop never delays or drops it) and optional debug recordings.
+/// The detector reads from the capture thread even if the voice loop falls behind.
 #[derive(Clone, Default)]
 pub struct Tap {
     pub wake: Option<SyncSender<WakeInput>>,
     #[cfg(feature = "wake-samples")]
     pub in_conversation: Arc<AtomicBool>,
     pub dual: bool,
-    pub debug: Option<crate::debug::Debug>,
     /// Blocks the wake-word thread could not take (it fell behind).
     pub wake_dropped: Arc<AtomicU64>,
 }
 
 impl Tap {
-    fn feed(&self, block: &Block) {
-        if let Some(d) = &self.debug {
-            d.write(crate::debug::Stream::Mic, &block.omni);
-        }
-        self.send_to_wake(block);
-    }
-
     /// The stream has a hole (overrun, reconnect): the detector must not join the two sides.
     fn gap(&self) {
         self.send_to_wake(&Block::default());
@@ -64,20 +56,75 @@ impl Tap {
     }
 }
 
-/// Connects to maind's voice socket and forwards 16 kHz blocks; reconnects forever.
-pub fn spawn_voice_reader<T: Send + 'static>(
-    path: PathBuf,
-    tx: Sender<T>,
-    wrap: fn(Block) -> T,
-    connected: fn(bool) -> T,
+pub struct Capture {
+    pub block: Block,
+    pub gap: bool,
+    at: Instant,
+}
+
+impl Capture {
+    pub fn stale(&self) -> bool {
+        self.at.elapsed() > Duration::from_millis(300)
+    }
+}
+
+/// Keep PCM out of the unbounded control queue. Every accepted block posts
+/// one notification in order with reconnects, wake hits and control events.
+pub struct Input {
     tap: Tap,
-) {
+    tx: Sender<Msg>,
+    blocks: SyncSender<Capture>,
+    gap: bool,
+}
+
+impl Input {
+    pub fn new(tx: Sender<Msg>, tap: Tap) -> (Self, mpsc::Receiver<Capture>) {
+        let (blocks, rx) = mpsc::sync_channel(10);
+        (
+            Self {
+                tap,
+                tx,
+                blocks,
+                gap: false,
+            },
+            rx,
+        )
+    }
+
+    fn feed(&mut self, block: Block) -> bool {
+        self.tap.send_to_wake(&block);
+        let frame = Capture {
+            block,
+            gap: self.gap,
+            at: Instant::now(),
+        };
+        match self.blocks.try_send(frame) {
+            Ok(()) => {
+                self.gap = false;
+                self.tx.send(Msg::Voice).is_ok()
+            }
+            Err(TrySendError::Full(_)) => {
+                self.gap = true;
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    fn connected(&mut self, up: bool) {
+        self.tap.gap();
+        let _ = self.tx.send(Msg::VoiceUp(up));
+    }
+}
+
+/// Connects to maind's voice socket and forwards 16 kHz blocks; reconnects forever.
+pub fn spawn_voice_reader(path: PathBuf, mut input: Input) {
     std::thread::Builder::new()
         .name("voice-in".into())
         .spawn(move || loop {
             match UnixStream::connect(&path) {
                 Ok(mut s) => {
-                    let request = if tap.dual {
+                    let request = if input.tap.dual {
                         "{\"history_ms\":0,\"vqe\":1}\n"
                     } else {
                         "{\"history_ms\":0}\n"
@@ -90,7 +137,7 @@ pub fn spawn_voice_reader<T: Send + 'static>(
                         .ok()
                         .and_then(|_| serde_json::from_str::<serde_json::Value>(&hdr).ok())
                         .unwrap_or_default();
-                    let framed = header["format"] == "vqe1" && tap.dual;
+                    let framed = header["format"] == "vqe1" && input.tap.dual;
                     if header["rate"] != 16000
                         || (!framed && (header["format"] != "s16le" || header["channels"] != 1))
                     {
@@ -99,16 +146,13 @@ pub fn spawn_voice_reader<T: Send + 'static>(
                         continue;
                     }
                     log::info!("voice stream: {}", hdr.trim());
-                    tap.gap();
-                    let _ = tx.send(connected(true));
+                    input.connected(true);
                     while let Ok(block) = Block::read(&mut r, framed) {
-                        tap.feed(&block);
-                        if tx.send(wrap(block)).is_err() {
+                        if !input.feed(block) {
                             return;
                         }
                     }
-                    tap.gap();
-                    let _ = tx.send(connected(false));
+                    input.connected(false);
                     log::warn!("voice stream closed");
                 }
                 Err(e) => log::debug!("voice: {}: {e}", path.display()),
@@ -121,15 +165,7 @@ pub fn spawn_voice_reader<T: Send + 'static>(
 /// Development without maind (a laptop): captures from an ALSA device at `rate` and forwards
 /// 20 ms mono blocks. `channel`: take that channel of a stereo capture instead of the stack's
 /// average of both. No echo cancellation: use headphones or `half_duplex`.
-pub fn spawn_alsa_reader<T: Send + 'static>(
-    device: String,
-    rate: u32,
-    channel: Option<usize>,
-    tx: Sender<T>,
-    wrap: fn(Block) -> T,
-    connected: fn(bool) -> T,
-    tap: Tap,
-) {
+pub fn spawn_alsa_reader(device: String, rate: u32, channel: Option<usize>, mut input: Input) {
     std::thread::Builder::new()
         .name("mic-in".into())
         .spawn(move || loop {
@@ -141,13 +177,15 @@ pub fn spawn_alsa_reader<T: Send + 'static>(
                         channel
                             .map_or("mono mix".to_string(), |c| format!("channel {c} of stereo"))
                     );
-                    tap.gap();
-                    let _ = tx.send(connected(true));
+                    input.connected(true);
                     let frame = rate as usize / 50;
                     let mut buf = vec![0i16; frame * channels as usize];
                     loop {
                         match pcm.read(&mut buf) {
-                            Ok(0) => tap.gap(), // overrun recovered: samples are missing
+                            Ok(0) => {
+                                input.tap.gap();
+                                input.gap = true;
+                            } // overrun recovered: samples are missing
                             Ok(n) => {
                                 let mono: Vec<i16> = match channel {
                                     Some(c) => buf[..n * 2]
@@ -158,9 +196,7 @@ pub fn spawn_alsa_reader<T: Send + 'static>(
                                         .collect(),
                                     None => buf[..n].to_vec(),
                                 };
-                                let mono = Block::mono(mono);
-                                tap.feed(&mono);
-                                if tx.send(wrap(mono)).is_err() {
+                                if !input.feed(Block::mono(mono)) {
                                     return;
                                 }
                             }
@@ -170,7 +206,7 @@ pub fn spawn_alsa_reader<T: Send + 'static>(
                             }
                         }
                     }
-                    let _ = tx.send(connected(false));
+                    input.connected(false);
                 }
                 Err(e) => log::warn!("microphone {device}: {e}"),
             }
@@ -338,6 +374,28 @@ pub fn apply_gain(pcm: &mut [i16], gain_db: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_conversation_does_not_block_wake_or_queue_stale_audio() {
+        let (tx, events) = mpsc::channel();
+        let (wake, detector) = mpsc::sync_channel(32);
+        let (mut input, frames) = Input::new(
+            tx,
+            Tap {
+                wake: Some(wake),
+                ..Tap::default()
+            },
+        );
+        for n in 0..32 {
+            assert!(input.feed(Block::mono(vec![n])));
+        }
+        assert_eq!(detector.try_iter().count(), 32);
+        let queued = frames.try_iter().count();
+        assert!(queued > 0 && queued < 32);
+        assert_eq!(events.try_iter().count(), queued);
+        assert!(input.feed(Block::mono(vec![32])));
+        assert!(frames.try_recv().unwrap().gap);
+    }
 
     #[test]
     fn speech_uses_bnr_only_during_playback_and_falls_back_to_mono() {

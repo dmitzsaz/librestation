@@ -23,8 +23,9 @@ impl Daemon {
         self.reload_after_session = false;
         // Never keep a previously paired agent active on a failed profile change.
         self.external = None;
-        self.external = external::load(local.device.clone())?;
-        Ok(self.thinker_status())
+        let result = external::load(local.device.clone()).map(|backend| self.external = backend);
+        self.api.emit("thinker.changed", Value::Null);
+        result.map(|_| self.thinker_status())
     }
 
     pub(super) fn new_turn(&mut self) {
@@ -57,7 +58,12 @@ impl Daemon {
             }
         }
         if let Some(backend) = &mut self.external {
-            for reply in backend.poll(now) {
+            let connected = backend.connected();
+            let replies = backend.poll(now);
+            if connected != backend.connected() {
+                self.api.emit("thinker.changed", Value::Null);
+            }
+            for reply in replies {
                 self.external_reply(reply);
             }
         }

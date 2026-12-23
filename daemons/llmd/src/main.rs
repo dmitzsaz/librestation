@@ -15,46 +15,38 @@
 //! API (`llmd.sock`): `assistant.status`, `assistant.activate`, `assistant.cancel`,
 //! `assistant.say {text, context?}` (typed input / silent context, for testing).
 
+mod api;
 mod assistant;
 mod audio;
 mod auth;
+mod config;
 mod delegation;
-// Opt-in audio recordings for tuning on a development machine: only with `--features
-// audio-debug`; debug.rs is local and not in git.
-#[cfg(feature = "audio-debug")]
-mod debug;
-#[cfg(not(feature = "audio-debug"))]
-#[path = "debug_off.rs"]
-mod debug;
 mod g711;
 mod gptlive;
 mod hass;
 mod mcp;
 mod net;
+mod prompts;
 mod reply;
 mod search;
 mod session;
-mod wake;
-// Direct tidal-connect-ng controller for local (Mac/laptop) runs without mediad: only with
-// `--features tcng-direct`; tcng.rs is local and not in git.
-#[cfg(feature = "tcng-direct")]
-mod tcng;
-#[cfg(not(feature = "tcng-direct"))]
-#[path = "tcng_off.rs"]
-mod tcng;
+mod startup;
+mod station;
 mod thinker;
 mod timer;
 mod tools;
+mod wake;
 mod weather;
 mod xsearch;
 
 use assistant::{Assistant, Cmd, Input, State, Timeout};
-use ls_hal::playback::{handle_signals, rms, Player, Sink};
-use ls_hal::{HwMode, OutputPolicy};
-use ls_ipc::{services, socket_path, Link, LinkEvent, RpcError, Server, ServerMsg};
-use serde::{Deserialize, Serialize};
+use config::{Config, WakeCfg};
+use ls_hal::playback::{rms, Player, Sink};
+use ls_hal::HwMode;
+use ls_ipc::{Link, LinkEvent, Server, ServerMsg};
+use prompts::{developer_brief, persona};
 use serde_json::{json, Value};
-use session::{Channel, LiveSession, LoopbackFactory, SessionEvent, SessionFactory};
+use session::{Channel, LiveSession, SessionEvent, SessionFactory};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,190 +55,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thinker::{external, Answer, Thinker, Turn};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct Config {
-    mode: HwMode,
-    outputs: OutputPolicy,
-    /// `alsa:<pcm>` for real playback (needs `outputs.audio`), `files:<dir>` or `null`.
-    playback: String,
-    /// `maind` (VQE-cleaned voice socket) or `alsa:<pcm>` (a plain microphone, development).
-    voice_source: String,
-    /// `gpt-live` or `loopback` (offline stand-in).
-    session: String,
-    /// GPT-Live voice model on the ChatGPT/Codex endpoint.
-    live_model: String,
-    focus_mode: String,
-    /// With `focus_mode: duck` and `tcng_socket`: the music's level (amplitude, 0..1) while the
-    /// assistant talks; 0.1 = −20 dB, as mediad's default duck.
-    duck_level: f32,
-    /// Talk to a local tidal-connect-ng directly (its controller socket, e.g.
-    /// `/tmp/tisoc-controller`) instead of mediad: music tools and the focus (pause while the
-    /// conversation lasts). For running llmd alone, e.g. on a laptop.
-    tcng_socket: Option<String>,
-    /// Microphone audio sent before the activation (the wake word itself).
-    preroll_ms: u32,
-    /// Gain (dB) on what goes to the session, with a soft limiter. The station's far-field VQE
-    /// output is quiet (speech around -60 dBFS), too quiet for GPT-Live to hear reliably.
-    /// The wake word is not affected (it reads the microphone before this).
-    mic_gain_db: f32,
-    /// Opt in to maind's two synchronized VQE outputs on Orion.
-    dual_vqe: bool,
-    reply: reply::Config,
-    /// Show forecast pictures in sync with GPT-Live playback on the built-in display.
-    weather_display: bool,
-    /// Quiet this long after the last answer ends the conversation.
-    idle_close_ms: u32,
-    /// Hard limit per conversation (voice minutes are metered).
-    max_call_s: u32,
-    /// Waiting for an answer longer than this (no delegation running) goes back to listening.
-    answer_timeout_ms: u32,
-    /// Send silence while the assistant speaks: for speakers without echo cancellation.
-    half_duplex: bool,
-    /// With `half_duplex`: keep the microphone closed this long after the answer was heard
-    /// (room echo tail).
-    echo_tail_ms: u32,
-    /// ALSA microphone: take this channel of a stereo capture (0 = left, 1 = right) instead of
-    /// letting the stack average both (a one-sided wireless mic then loses 6 dB).
-    mic_channel: Option<usize>,
-    /// Development only, never on the station: save the microphone, the wake-word input and
-    /// what is sent to GPT-Live as WAV files here (rotated), and log wake-word near misses.
-    audio_debug_dir: Option<String>,
-    /// GPT-Live voice: viola, cove, juniper, maple, spruce, ember, vale, breeze, arbor, sol.
-    voice: String,
-    /// The assistant's name (what its wake word calls it), told to both models.
-    assistant_name: Option<String>,
-    /// `male` | `female`: the grammatical gender it uses for itself (Russian past tense:
-    /// «включил» / «включила»), whatever the voice sounds like. Unset: the models choose.
-    assistant_gender: Option<String>,
-    /// The language to speak by default.
-    language: String,
-    /// Proxy for OpenAI (HTTPS and the control channel): `socks5://…`, `http://…`.
-    proxy: Option<String>,
-    /// Sign-in file (`llmd login`); default `/data/librestation/var/codex-auth.json` on the
-    /// station, `~/.config/librestation/codex-auth.json` elsewhere.
-    auth_file: Option<String>,
-    /// Refresh the sign-in when it nears expiry. Turn off only when `auth_file` is shared with
-    /// the Codex CLI (`~/.codex/auth.json`): refresh tokens rotate, one holder signs the other out.
-    auth_refresh: bool,
-    /// Codex model answering delegations.
-    think_model: String,
-    think_effort: String,
-    /// X search keys (else `TWITTERAPI_IO_API_KEY` / `GETXAPI_API_KEY` from the environment).
-    twitterapi_key: Option<String>,
-    getxapi_key: Option<String>,
-    /// Research endpoints and Go-style durations; absent values use defaults/environment.
-    twitterapi_base_url: Option<String>,
-    getxapi_base_url: Option<String>,
-    genius_base_url: Option<String>,
-    sefaria_base_url: Option<String>,
-    http_timeout: Option<String>,
-    search_timeout: Option<String>,
-    scrape_timeout: Option<String>,
-
-    /// Sound played when a conversation starts (wake word or button), like the stock
-    /// "I'm listening" earcon: `builtin` (a short soft chime), a WAV file path, or "" for none.
-    earcon: String,
-    /// Wake word (microWakeWord models); off when absent.
-    wake_word: Option<WakeCfg>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct WakeCfg {
-    /// Model manifests (`<name>.json` next to `<name>.tflite`), e.g. `wakeword/irina.json`.
-    models: Vec<String>,
-    /// Overrides the manifests' `probability_cutoff` (higher = fewer false wakes).
-    cutoff: Option<f32>,
-    /// Optional BNR threshold for a corroborated two-channel hit during music.
-    playback_cutoff: Option<f32>,
-    /// Optional threshold for closely matching peaks in both VQE outputs.
-    paired_cutoff: Option<f32>,
-    /// Optional paired threshold for an isolated word after a quiet baseline.
-    quiet_paired_cutoff: Option<f32>,
-    /// Minimum rise over sustained external sound on Orion. Zero disables it.
-    background_margin_db: f32,
-    /// Ignore further detections for this long.
-    refractory_ms: u64,
-}
-
-impl Default for WakeCfg {
-    fn default() -> Self {
-        WakeCfg {
-            models: vec!["wakeword/irina.json".into()],
-            cutoff: None,
-            playback_cutoff: None,
-            paired_cutoff: None,
-            quiet_paired_cutoff: None,
-            background_margin_db: 4.0,
-            refractory_ms: 2000,
-        }
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            mode: HwMode::Sim,
-            outputs: OutputPolicy::default(),
-            playback: "null".into(),
-            voice_source: "maind".into(),
-            session: "loopback".into(),
-            live_model: gptlive::DEFAULT_MODEL.into(),
-            focus_mode: "duck".into(),
-            duck_level: 0.1,
-            tcng_socket: None,
-            preroll_ms: 300,
-            mic_gain_db: 0.0,
-            dual_vqe: false,
-            reply: reply::Config::default(),
-            weather_display: true,
-            idle_close_ms: 3000,
-            max_call_s: 600,
-            answer_timeout_ms: 20_000,
-            half_duplex: false,
-            echo_tail_ms: 250,
-            mic_channel: None,
-            audio_debug_dir: None,
-            voice: "viola".into(),
-            assistant_name: None,
-            assistant_gender: None,
-            language: "Russian".into(),
-            proxy: None,
-            auth_file: None,
-            auth_refresh: true,
-            think_model: "gpt-6.1-terra".into(),
-            think_effort: "low".into(),
-            twitterapi_key: None,
-            getxapi_key: None,
-            twitterapi_base_url: None,
-            getxapi_base_url: None,
-            genius_base_url: None,
-            sefaria_base_url: None,
-            http_timeout: None,
-            search_timeout: None,
-            scrape_timeout: None,
-
-            earcon: "builtin".into(),
-            wake_word: None,
-        }
-    }
-}
-
-impl Config {
-    fn auth_path(&self) -> PathBuf {
-        self.auth_file
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(auth::default_path)
-    }
-}
-
 enum Msg {
     Api(ServerMsg),
     Maind(LinkEvent),
     Mediad(LinkEvent),
-    Voice(ls_ipc::voice::Block),
+    Voice,
+    Snapshot(station::Snapshot),
     VoiceUp(bool),
     /// A delegation (`id`) or a typed request (`None`) answered, for session `gen`.
     Thought {
@@ -285,6 +99,7 @@ struct Daemon {
     config_path: Option<PathBuf>,
     api: Server,
     maind: Link,
+    sync: station::Refresh,
     mediad: Link,
     tx: Sender<Msg>,
     assistant: Assistant,
@@ -304,8 +119,6 @@ struct Daemon {
     earcon_player: Option<Player>,
     timer_ringing: Option<u64>,
     alarm_ringing: bool,
-    /// Opt-in debug recordings (development only).
-    debug: Option<debug::Debug>,
     session: Option<Box<dyn LiveSession>>,
     /// Incremented per session: late delegation answers of an old one are dropped.
     gen: u64,
@@ -313,8 +126,6 @@ struct Daemon {
     weather: weather::Weather,
     /// mediad focus token and the mediad connection generation it belongs to.
     focus_token: Option<(u64, u64)>,
-    /// Direct tidal-connect-ng controller (`tcng_socket`), used instead of mediad.
-    tcng: Option<tcng::Tcng>,
     preroll: VecDeque<i16>,
     reply: reply::Reply,
     wake: wake::Monitor,
@@ -416,6 +227,7 @@ impl Daemon {
             cfg,
             api,
             maind,
+            sync: station::Refresh::default(),
             mediad,
             tx,
             assistant: Assistant::default(),
@@ -430,7 +242,6 @@ impl Daemon {
             cancelled: Arc::new(AtomicBool::new(false)),
             next_announcement: Instant::now(),
             dnd: true,
-            debug: None,
             earcon: Vec::new(),
             earcon_player: None,
             timer_ringing: None,
@@ -440,7 +251,6 @@ impl Daemon {
             player: None,
             weather: weather::Weather::default(),
             focus_token: None,
-            tcng: None,
             preroll: VecDeque::new(),
             history: VecDeque::new(),
             place: Place::default(),
@@ -538,14 +348,6 @@ impl Daemon {
             {
                 self.reply.listen();
             }
-            // The answer is over: music asked for in it starts now, not when the talk closes.
-            if let Some(t) = &self.tcng {
-                if matches!(before, State::Speaking | State::Thinking)
-                    && matches!(self.assistant.state, State::Listening | State::Idle)
-                {
-                    t.answered();
-                }
-            }
             if self.assistant.state == State::Idle && self.announcement.is_some() {
                 // User takeover consumes this notice. A disconnect or DND can retry it.
                 self.finish_announcement(i == Input::Cancel);
@@ -569,9 +371,6 @@ impl Daemon {
                 }
             }
             Cmd::AcquireFocus => {
-                if let Some(t) = &self.tcng {
-                    return t.focus(true); // answered on its own thread, in order
-                }
                 if self.focus_token.is_none() {
                     let Some(g) = self.mediad.generation() else {
                         return log::debug!("focus: mediad not connected");
@@ -594,9 +393,6 @@ impl Daemon {
                 }
             }
             Cmd::ReleaseFocus => {
-                if let Some(t) = &self.tcng {
-                    return t.focus(false);
-                }
                 // Through the connection that acquired it; if that one is gone, mediad already
                 // dropped the focus with it.
                 if let Some((g, t)) = self.focus_token.take() {
@@ -714,88 +510,6 @@ impl Daemon {
         );
     }
 
-    fn sync_timer(&mut self) {
-        self.timer_ringing = self
-            .maind
-            .call("timer.list", Value::Null)
-            .ok()
-            .and_then(|v| v["ringing"]["id"].as_u64());
-    }
-
-    fn sync_geo(&mut self) {
-        if let Ok(v) = self.maind.call("geo.get", Value::Null) {
-            let s = |x: &Value| x.as_str().map(str::to_string);
-            let place = Place {
-                city: s(&v["geo"]["city"]),
-                country: s(&v["geo"]["country"]),
-                tz: s(&v["tz"]),
-            };
-            if let Some(tz) = place
-                .tz
-                .as_deref()
-                .filter(|tz| self.place.tz.as_deref() != Some(*tz))
-            {
-                set_tz(tz);
-            }
-            tools::clock::set_home_zone(s(&v["geo"]["timezone"]));
-            self.place = place;
-        }
-    }
-
-    fn settings(&self) -> Value {
-        json!({"assistant_voice":self.cfg.voice,"assistant_language":self.cfg.language,
-            "assistant_focus":self.cfg.focus_mode,"assistant_idle_ms":self.cfg.idle_close_ms})
-    }
-
-    fn set_settings(&mut self, p: &Value) -> ls_ipc::RpcResult {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Patch {
-            assistant_voice: Option<String>,
-            assistant_language: Option<String>,
-            assistant_focus: Option<String>,
-            assistant_idle_ms: Option<u32>,
-        }
-        let patch: Patch = ls_ipc::params(p)?;
-        let voice = patch
-            .assistant_voice
-            .unwrap_or_else(|| self.cfg.voice.clone());
-        let lang = patch
-            .assistant_language
-            .unwrap_or_else(|| self.cfg.language.clone());
-        let focus = patch
-            .assistant_focus
-            .unwrap_or_else(|| self.cfg.focus_mode.clone());
-        let idle = patch.assistant_idle_ms.unwrap_or(self.cfg.idle_close_ms);
-        if voice.is_empty()
-            || voice.len() > 32
-            || !voice.bytes().all(|b| b.is_ascii_alphanumeric())
-            || lang.trim().is_empty()
-            || lang.len() > 40
-            || lang.chars().any(char::is_control)
-            || !matches!(focus.as_str(), "duck" | "pause")
-            || !(1000..=60000).contains(&idle)
-        {
-            return Err(RpcError::bad_params("invalid assistant settings"));
-        }
-        ls_ipc::save_settings(
-            self.config_path.as_deref(),
-            &[
-                ("voice", json!(voice)),
-                ("language", json!(lang)),
-                ("focus_mode", json!(focus)),
-                ("idle_close_ms", json!(idle)),
-            ],
-        )?;
-        self.cfg.voice = voice;
-        self.cfg.language = lang;
-        self.cfg.focus_mode = focus;
-        self.cfg.idle_close_ms = idle;
-        self.factory
-            .configure(&self.cfg.voice, instructions(&self.cfg));
-        Ok(self.settings())
-    }
-
     fn open_session(&mut self) {
         self.session_model = None;
         let brief = if self.announcement.is_some() {
@@ -879,9 +593,6 @@ impl Daemon {
             pcm.fill(0);
         }
         if let Some(s) = self.session.as_mut() {
-            if let Some(d) = &self.debug {
-                d.write(debug::Stream::ToGpt, &pcm);
-            }
             s.send_audio(&pcm);
         }
     }
@@ -1063,132 +774,138 @@ impl Daemon {
             return;
         }
         self.announce(now);
-        for (index, e) in events.into_iter().enumerate() {
-            match e {
-                SessionEvent::ContentFiltered => unreachable!(),
-                SessionEvent::Model(model) => {
-                    log::info!("gpt-live: server reports {model}");
-                    self.session_model = Some(model);
-                }
-                SessionEvent::EndSession => {} // One-way notices cannot end a conversation.
-                SessionEvent::Ready => {
-                    log::info!("conversation started");
-                    self.input(Input::Ready);
-                    if self.announcement.is_some() {
-                        self.input(Input::UserTurn);
-                        if let (Some(session), Some(notice)) =
-                            (&mut self.session, &self.announcement)
-                        {
-                            session.append(notice.text(), Channel::Speak, None);
-                        }
-                    } else if let (Some(session), Some(question)) = (
-                        &mut self.session,
-                        self.external.as_ref().and_then(|b| b.question_context()),
-                    ) {
-                        session.append(&question, Channel::Silent, None);
-                    }
-                }
-                SessionEvent::UserSpeaking => self.input(Input::UserSpeaking),
-                SessionEvent::InputProgress => {
-                    if self.announcement.is_none() {
-                        self.assistant.input_progress(now);
-                    }
-                }
-                SessionEvent::UserTurn(t) => {
-                    if self.assistant.state == State::Listening && !self.assistant.user_speaking() {
-                        // Some turns arrive without a preceding user turn.created.
-                        self.weather = weather::Weather::default();
-                    }
-                    self.weather.request(&t);
-                    if self.announcement.is_none() && self.reply.decide() {
-                        self.whisper_hint();
-                    }
-                    self.remember(true, t);
-                    self.input(Input::UserTurn);
-                }
-                SessionEvent::AssistantSpeaking => {
-                    self.suppress_answer = false; // a new answer
-                    self.weather.created();
-                    self.input(Input::AssistantSpeaking);
-                }
-                SessionEvent::OutputText {
-                    start_ms,
-                    end_ms,
-                    text,
-                } => {
-                    self.weather.fragment(start_ms, end_ms, &text);
-                }
-                SessionEvent::AssistantTurn(t) => {
-                    self.weather.done();
-                    if let Some(p) = &self.player {
-                        log::info!(
-                            "playback: turn done, pending_speech_ms={} trailing_quiet_ms={}",
-                            p.pending_speech_ms(),
-                            p.trailing_quiet_ms()
-                        );
-                    }
-                    if self.announcement.is_none() {
-                        self.remember(false, t);
-                    }
-                    self.input(Input::AssistantTurn);
-                    if self.announcement.is_some() {
-                        self.finish_pending = true;
-                    }
-                }
-                SessionEvent::Audio(_) if self.suppress_answer => {}
-                SessionEvent::Audio(mut pcm) => {
-                    if self.player.is_none() {
-                        let rate = self
-                            .session
-                            .as_ref()
-                            .map(|s| s.output_rate())
-                            .unwrap_or(48000);
-                        match Player::start(&self.sink(), rate) {
-                            Ok(p) => self.player = Some(p),
-                            Err(e) => log::error!("playback: {e}"),
-                        }
-                    }
-                    let level = rms(&pcm);
-                    let loud = level > VOICE_OUT_RMS;
-                    let rate = self
-                        .session
-                        .as_ref()
-                        .map(|s| s.output_rate())
-                        .unwrap_or(48000);
-                    // Use the original level for turn timing, even on quiet replies.
-                    self.played(&pcm, rate, loud);
-                    if self.announcement.is_none() {
-                        self.reply.process(
-                            &mut pcm,
-                            rate,
-                            level,
-                            self.assistant.state == State::Speaking,
-                        );
-                    }
-                    if let Some(p) = &mut self.player {
-                        if loud {
-                            self.weather.voice(p.queued_ms());
-                        }
-                        p.enqueue_reply(pcm, loud);
-                    }
-                    if loud {
-                        self.input(Input::AnswerAudio);
-                    }
-                }
-                SessionEvent::Delegation { .. } if self.announcement.is_some() => {}
-                SessionEvent::Delegation { id, text } => {
-                    self.delegation(id, text);
-                    // This batch may itself contain a delegation followed by new speech.
-                    if last_input.is_some_and(|last| index < last) {
-                        self.new_turn();
-                    }
-                }
-                SessionEvent::Closed(why) => {
-                    log::warn!("session closed: {why}");
-                    return self.input(Input::Closed(true));
-                }
+        for (index, event) in events.into_iter().enumerate() {
+            self.session_event(event, now, last_input.is_some_and(|last| index < last));
+            if self.session.is_none() {
+                return;
             }
         }
+        self.update_playback(now);
+    }
+
+    fn session_event(&mut self, e: SessionEvent, now: Instant, newer_input: bool) {
+        match e {
+            SessionEvent::ContentFiltered => unreachable!(),
+            SessionEvent::Model(model) => {
+                log::info!("gpt-live: server reports {model}");
+                self.session_model = Some(model);
+            }
+            SessionEvent::EndSession => {} // One-way notices cannot end a conversation.
+            SessionEvent::Ready => {
+                log::info!("conversation started");
+                self.input(Input::Ready);
+                if self.announcement.is_some() {
+                    self.input(Input::UserTurn);
+                    if let (Some(session), Some(notice)) = (&mut self.session, &self.announcement) {
+                        session.append(notice.text(), Channel::Speak, None);
+                    }
+                } else if let (Some(session), Some(question)) = (
+                    &mut self.session,
+                    self.external.as_ref().and_then(|b| b.question_context()),
+                ) {
+                    session.append(&question, Channel::Silent, None);
+                }
+            }
+            SessionEvent::UserSpeaking => self.input(Input::UserSpeaking),
+            SessionEvent::InputProgress => {
+                if self.announcement.is_none() {
+                    self.assistant.input_progress(now);
+                }
+            }
+            SessionEvent::UserTurn(t) => {
+                if self.assistant.state == State::Listening && !self.assistant.user_speaking() {
+                    // Some turns arrive without a preceding user turn.created.
+                    self.weather = weather::Weather::default();
+                }
+                self.weather.request(&t);
+                if self.announcement.is_none() && self.reply.decide() {
+                    self.whisper_hint();
+                }
+                self.remember(true, t);
+                self.input(Input::UserTurn);
+            }
+            SessionEvent::AssistantSpeaking => {
+                self.suppress_answer = false; // a new answer
+                self.weather.created();
+                self.input(Input::AssistantSpeaking);
+            }
+            SessionEvent::OutputText {
+                start_ms,
+                end_ms,
+                text,
+            } => {
+                self.weather.fragment(start_ms, end_ms, &text);
+            }
+            SessionEvent::AssistantTurn(t) => {
+                self.weather.done();
+                if let Some(p) = &self.player {
+                    log::info!(
+                        "playback: turn done, pending_speech_ms={} trailing_quiet_ms={}",
+                        p.pending_speech_ms(),
+                        p.trailing_quiet_ms()
+                    );
+                }
+                if self.announcement.is_none() {
+                    self.remember(false, t);
+                }
+                self.input(Input::AssistantTurn);
+                if self.announcement.is_some() {
+                    self.finish_pending = true;
+                }
+            }
+            SessionEvent::Audio(_) if self.suppress_answer => {}
+            SessionEvent::Audio(pcm) => self.play_reply(pcm),
+            SessionEvent::Delegation { .. } if self.announcement.is_some() => {}
+            SessionEvent::Delegation { id, text } => {
+                self.delegation(id, text);
+                // This batch may itself contain a delegation followed by new speech.
+                if newer_input {
+                    self.new_turn();
+                }
+            }
+            SessionEvent::Closed(why) => {
+                log::warn!("session closed: {why}");
+                self.input(Input::Closed(true));
+            }
+        }
+    }
+
+    fn play_reply(&mut self, mut pcm: Vec<i16>) {
+        let rate = self
+            .session
+            .as_ref()
+            .map(|s| s.output_rate())
+            .unwrap_or(48000);
+        if self.player.is_none() {
+            match Player::start(&self.sink(), rate) {
+                Ok(p) => self.player = Some(p),
+                Err(e) => log::error!("playback: {e}"),
+            }
+        }
+        let level = rms(&pcm);
+        let loud = level > VOICE_OUT_RMS;
+        // Use the original level for turn timing, even on quiet replies.
+        self.played(&pcm, rate, loud);
+        if self.announcement.is_none() {
+            self.reply.process(
+                &mut pcm,
+                rate,
+                level,
+                self.assistant.state == State::Speaking,
+            );
+        }
+        if let Some(p) = &mut self.player {
+            if loud {
+                self.weather.voice(p.queued_ms());
+            }
+            p.enqueue_reply(pcm, loud);
+        }
+        if loud {
+            self.input(Input::AnswerAudio);
+        }
+    }
+
+    fn update_playback(&mut self, now: Instant) {
         let playing = self.voice_out_recent(now);
         if self.assistant.state == State::Speaking && !playing {
             self.input(Input::PlaybackFinished);
@@ -1213,6 +930,10 @@ impl Daemon {
             self.finish_announcement(spoken);
             self.input(Input::Finished);
         }
+        self.check_timeout(now, playing);
+    }
+
+    fn check_timeout(&mut self, now: Instant, playing: bool) {
         if let Some(reason) = self.assistant.timeout(
             now,
             playing,
@@ -1326,583 +1047,73 @@ fn load_earcon(spec: &str) -> Option<(Vec<i16>, u32)> {
     }
 }
 
-/// Who the assistant is: its name and the gender it speaks of itself in; "" when unset.
-fn persona(cfg: &Config) -> String {
-    let mut s = String::new();
-    if let Some(name) = cfg
-        .assistant_name
-        .as_deref()
-        .filter(|n| !n.trim().is_empty())
-    {
-        s += &format!("- Your name is {name}.\n");
-    }
-    match cfg.assistant_gender.as_deref() {
-        Some("male") => s += "- Speak of yourself in the masculine gender (Russian: «включил», «нашёл», «я готов»), \
-                              never the feminine, whatever your voice sounds like.\n",
-        Some("female") => s += "- Speak of yourself in the feminine gender (Russian: «включила», «нашла», «я готова»).\n",
-        _ => {}
-    }
-    s
-}
-
-const AMBIENT_RULE: &str = "- Delegate requests about music animations on the speaker's top LED ring (кольцо, светомузыка). \
-    Include the requested mode (auto, ball, blink, disco, polar, off). Changing the ring does not skip a song or change the rear light.\n\
-    - You can control this speaker's own rear light strip (задняя полоска, подсветка колонки, амбилайт). \
-    Delegate requests to check it, switch it on or off, change color or brightness, fade or cycle effects (static, breathing, rainbow, candle). \
-    Include the requested settings and wait for the result before confirming. This is separate from room lights and do-not-disturb.\n";
-
-fn instructions(cfg: &Config) -> String {
-    format!(
-        "You are the voice assistant of a smart speaker at someone's home. Speak {lang} unless the user speaks another language; then use theirs.\n\
-         {persona}{style}\
-         - This is a spoken conversation: short, warm, natural replies, one or two sentences. No lists, no markdown.\n\
-         {end_session}\
-         {timer}{alarm}\
-         {AMBIENT_RULE}\
-         {home}\
-         - For other speaker actions and current events, delegate: \
-         delegation is how you ask your client, which can act and look things up. Say a very short \"one moment\" (in the user's language) and delegate, then say the result as your own words.\n\
-         - Never mention delegation, the client, channels or context messages.",
-        lang = cfg.language,
-        style = if cfg.reply.enabled && cfg.reply.whisper {
-            "- Speak clearly at normal volume, including short confirmations and replies to quiet or distant speech. Only whisper for a turn when the speaker explicitly signals a detected whisper or the user requests it. Resume normal speech on the next turn. Never describe the change.\n"
-        } else { "" },
-        timer = timer::VOICE,
-        alarm = timer::ALARM_VOICE,
-        home = if hass::configured() { hass::VOICE } else { "" },
-        persona = persona(cfg),
-        end_session = end_session_rule(),
-    )
-}
-
-fn end_session_rule() -> String {
-    format!(
-        "- Infer the intent of the current turn in any language before speaking or delegating a task. When the user wants you to stop speaking, stop listening or end this conversation, immediately delegate exactly \"{}\" as the entire message. Stay silent, even if interrupted or addressed rudely. Do not acknowledge, refuse or wait. Keep the session open for requests to control media, timers or alarms, quoted commands and questions about this feature.\n",
-        session::END_SESSION
-    )
-}
-
-fn developer_brief(place: &str) -> String {
-    format!(
-        "SPEAKER BRIEF:\n{place}\n\
-         {end_session}\
-         {timer}{alarm}\
-         {AMBIENT_RULE}\
-         {home}\
-         - Reminders: delegate.\n\
-         - Delegate volume, music, do-not-disturb and lights. Distinguish immediate playback, queueing after the current track, appending to the queue and skipping. Preserve the requested count and order. When the user refers to a song just discussed, include its title and artist or ask for clarification.\n\
-         - Weather, news, prices, schedules, anything that changes over time or that you are not sure of: you do NOT answer from memory: delegate.\n\
-         - The time or date in other places, time differences, holidays and days off (yours or another country's or religion's): delegate, the client has exact clocks and calendars.\n\
-         - When the user says goodbye or thanks and wants nothing else, say a short goodbye and delegate \"conversation finished\".\n\
-         - Anything else you can answer yourself, answer directly.",
-        home = if hass::configured() { hass::VOICE } else { "" },
-        end_session = end_session_rule(),
-        timer = timer::VOICE,
-        alarm = timer::ALARM_VOICE,
-    )
-}
-
-/// `llmd music …` through a running llmd (`music.call` on its socket): None when no llmd
-/// with a TIDAL receiver is running, so the command may talk to the receiver itself.
-fn music_via_daemon(method: &str, params: &Value) -> Option<Result<Value, String>> {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    let candidates = [
-        socket_path(services::LLMD),
-        PathBuf::from(runtime).join("librestation/llmd.sock"), // where talk.sh puts it
-    ];
-    for path in candidates {
-        let Ok(c) = ls_ipc::Client::connect(&path, |_| {}, || {}) else {
-            continue;
-        };
-        return match c.call(
-            "music.call",
-            json!({ "method": method, "params": params }),
-            Duration::from_secs(40),
-        ) {
-            Ok(v) => Some(Ok(v)),
-            // An older llmd, or one without tcng_socket: it holds no receiver connection.
-            Err(e) if e.code == RpcError::NO_METHOD || e.code == RpcError::REFUSED => None,
-            Err(e) => Some(Err(e.message)),
-        };
-    }
-    None
-}
-
-/// Rear light commands need no event subscription. Reconnect for each request.
-fn ambient_call(method: &str, params: Value) -> Result<Value, String> {
-    let client = ls_ipc::Client::connect(socket_path(services::AMBILIGHTD), |_| {}, || {})
-        .map_err(|e| format!("rear light unavailable: {e}"))?;
-    client
-        .call(method, params, Duration::from_secs(2))
-        .map_err(|e| e.to_string())
-}
-
 fn main() {
     ls_ipc::init_logging("llmd");
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|s| s == "thinker") {
-        if let Err(e) = external::cli(&args[2..]) {
-            eprintln!("llmd thinker: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    handle_signals();
-    let config_path = args
-        .iter()
-        .position(|a| a == "--config")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from);
-    let cfg: Config = match config_path.as_ref() {
-        Some(p) => match std::fs::read_to_string(p)
-            .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
-        {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("llmd: {}: {e}", p.display());
-                std::process::exit(2);
-            }
-        },
-        None => Config::default(),
-    };
-    let agent = match net::agent(cfg.proxy.as_deref(), Duration::from_secs(30)) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("llmd: {e}");
-            std::process::exit(2);
-        }
-    };
-    // `llmd music <method> [params] [--config f]`: run the same music tools as a voice session.
-    if args.get(1).map(String::as_str) == Some("music") {
-        let Some(method) = args.get(2).filter(|m| !m.starts_with("--")) else {
-            eprintln!("usage: llmd music <music.search|music.play|...|media.command|media.status> [json] [--config f]");
-            std::process::exit(2);
-        };
-        let params = match args.get(3).filter(|a| !a.starts_with("--")) {
-            Some(t) => serde_json::from_str(t).unwrap_or_else(|e| {
-                eprintln!("llmd: params: {e}");
-                std::process::exit(2)
-            }),
-            None => json!({}),
-        };
-        // The receiver serves one controller: through a running llmd, so it is not kicked off.
-        let result = match music_via_daemon(method, &params) {
-            Some(r) => r,
-            None => {
-                let path = cfg
-                    .tcng_socket
-                    .clone()
-                    .unwrap_or_else(|| "/tmp/tisoc-controller".into());
-                let t = tcng::Tcng::spawn(PathBuf::from(path), None);
-                t.sync(Duration::from_secs(2)); // connect and hear the current state
-                t.call(method, params)
-            }
-        };
-        match result {
-            Ok(v) => {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                std::process::exit(0)
-            }
-            Err(e) => {
-                eprintln!("llmd: {e}");
-                std::process::exit(1)
-            }
-        }
-    }
-    if args.get(1).map(String::as_str) == Some("login") {
-        match auth::device_login(&agent, &cfg.auth_path()) {
-            Ok(()) => std::process::exit(0),
-            Err(e) => {
-                eprintln!("llmd login: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    let (tx, rx) = mpsc::channel();
-    let api = match Server::bind(socket_path(services::LLMD), tx.clone(), Msg::Api) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("bind: {e}");
-            std::process::exit(1);
-        }
-    };
-    // The microphone: 48 kHz straight from ALSA (full band for GPT-Live), 16 kHz from maind.
-    let mic_rate: u32 = if cfg.voice_source.starts_with("alsa:") {
-        48_000
-    } else {
-        16_000
-    };
-    let debug = cfg.audio_debug_dir.as_ref().and_then(|d| {
-        match debug::Debug::start(PathBuf::from(d), mic_rate) {
-            Ok(dbg) => {
-                log::warn!("audio debug recordings in {d} (development only)");
-                Some(dbg)
-            }
-            Err(e) => {
-                log::error!("audio debug: {e}");
-                None
-            }
-        }
-    });
-    let mut tap = audio::Tap {
-        debug: debug.clone(),
-        dual: cfg.dual_vqe && mic_rate == 16_000,
-        ..Default::default()
-    };
-    let wake = wake::Monitor::default();
-    if let Some(w) = cfg.wake_word.as_ref() {
-        wake::start(w, &mut tap, mic_rate, tx.clone(), wake.clone());
-    }
-    let maind = Link::spawn(
-        "maind",
-        socket_path(services::MAIND),
-        vec![
-            "assistant.".into(),
-            "mic.".into(),
-            "volume.".into(),
-            "dnd.".into(),
-            "timer.".into(),
-            "alarm.changed".into(),
-            "geo.changed".into(),
-        ],
-        tx.clone(),
-        Msg::Maind,
-    );
-    let tcng = cfg.tcng_socket.as_ref().map(|p| {
-        let duck = (cfg.focus_mode == "duck").then(|| cfg.duck_level.clamp(0.0, 1.0));
-        log::info!(
-            "music: tidal-connect-ng at {p} directly (no mediad), focus {}",
-            cfg.focus_mode
-        );
-        tcng::Tcng::spawn(PathBuf::from(p), duck)
-    });
-    let mediad = Link::spawn(
-        "mediad",
-        socket_path(services::MEDIAD),
-        vec![],
-        tx.clone(),
-        Msg::Mediad,
-    );
-    match cfg.voice_source.strip_prefix("alsa:") {
-        Some(dev) => audio::spawn_alsa_reader(
-            dev.to_string(),
-            mic_rate,
-            cfg.mic_channel,
-            tx.clone(),
-            Msg::Voice,
-            Msg::VoiceUp,
-            tap,
-        ),
-        None => audio::spawn_voice_reader(
-            socket_path(services::VOICE),
-            tx.clone(),
-            Msg::Voice,
-            Msg::VoiceUp,
-            tap,
-        ),
-    }
-
-    let tokens = Arc::new(auth::TokenSource::new(
-        cfg.auth_path(),
-        agent.clone(),
-        cfg.auth_refresh,
-    ));
-    let (factory, thinker): (Box<dyn SessionFactory>, Option<Arc<Thinker>>) =
-        match cfg.session.as_str() {
-            "loopback" => (Box::new(LoopbackFactory), None),
-            "gpt-live" => {
-                if let Err(e) = tokens.creds(false) {
-                    log::error!("{e}");
-                }
-                let (m, md, direct) = (maind.clone(), mediad.clone(), tcng.clone());
-                let device: thinker::DeviceCall =
-                    Arc::new(move |svc: &str, method: &str, p: Value| {
-                        if let (Some(t), "mediad") = (&direct, svc) {
-                            return t.call(method, p);
-                        }
-                        let link = match svc {
-                            services::MAIND => &m,
-                            services::MEDIAD => &md,
-                            services::AMBILIGHTD => return ambient_call(method, p),
-                            _ => return Err(format!("unknown service {svc}")),
-                        };
-                        // music.* and transport (seek/shuffle/repeat on an app's queue) wait for
-                        // the provider; mediad answers within 20 s.
-                        if method.starts_with("music.") || method == "media.command" {
-                            link.call_timeout(method, p, std::time::Duration::from_secs(25))
-                        } else {
-                            link.call(method, p)
-                        }
-                        .map_err(|e| match e.data {
-                            // The reason (not_found, auth_required, ...) is what the model needs.
-                            Some(d) => format!("{} ({})", e.message, d),
-                            None => e.to_string(),
-                        })
-                    });
-                let th = Thinker {
-                    agent: agent.clone(),
-                    tokens: tokens.clone(),
-                    search: Arc::new(search::Search::with_timeout(
-                        agent.clone(),
-                        tools::duration(cfg.search_timeout.as_deref(), "SEARCH_TIMEOUT", 20)
-                            .unwrap_or_else(|e| {
-                                log::error!("research tools: {e}");
-                                std::process::exit(2)
-                            }),
-                    )),
-                    x: Arc::new(
-                        xsearch::XSearch::configured(
-                            agent.clone(),
-                            xsearch::XKeys::resolve(
-                                cfg.twitterapi_key.clone(),
-                                cfg.getxapi_key.clone(),
-                            ),
-                            &cfg,
-                        )
-                        .unwrap_or_else(|e| {
-                            log::error!("research tools: {e}");
-                            std::process::exit(2)
-                        }),
-                    ),
-                    research: tools::Tools::new(agent.clone(), &cfg).unwrap_or_else(|e| {
-                        log::error!("research tools: {e}");
-                        std::process::exit(2)
-                    }),
-                    device,
-                    model: cfg.think_model.clone(),
-                    effort: cfg.think_effort.clone(),
-                };
-                let f = gptlive::GptLiveFactory {
-                    cfg: gptlive::LiveConfig {
-                        model: cfg.live_model.clone(),
-                        voice: cfg.voice.clone(),
-                        instructions: instructions(&cfg),
-                        proxy: cfg.proxy.clone(),
-                        mic_rate,
-                    },
-                    tokens: tokens.clone(),
-                    agent: agent.clone(),
-                };
-                (Box::new(f), Some(Arc::new(th)))
-            }
-            other => {
-                eprintln!("llmd: unknown session backend {other}");
-                std::process::exit(2);
-            }
-        };
-
-    let mut d = Daemon::new(cfg, api, maind, mediad, tx, factory, mic_rate);
-    d.config_path = config_path;
-    d.wake = wake;
-    d.debug = debug;
-    d.tcng = tcng;
-    d.thinker = thinker;
-    if d.thinker.is_some() {
-        if let Err(e) = d.reload_thinker() {
-            log::warn!("external thinker disabled: {e}");
-        }
-    }
-    if let Err(e) = d.mcp.reload() {
-        log::warn!("MCP disabled: {e}");
-    }
-    d.earcon = load_earcons(&d.cfg.earcon);
-    log::info!(
-        "llmd ready on {} (session {}, voice from {})",
-        d.api.path().display(),
-        d.cfg.session,
-        d.cfg.voice_source
-    );
-    loop {
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Msg::Api(ServerMsg::Request { client, req })) => {
-                let r = match req.method.as_str() {
-                    "thinker.status" => Ok(d.thinker_status()),
-                    "thinker.reload" => d.reload_thinker().map_err(RpcError::refused),
-                    "mcp.status" => Ok(d.mcp.status()),
-                    #[cfg(feature = "wake-samples")]
-                    "wake.samples.status" => Ok(d.wake.samples.status()),
-                    "mcp.reload" => d.mcp.reload().map_err(RpcError::refused),
-                    "settings.get" => Ok(d.settings()),
-                    "settings.set" => d.set_settings(&req.params),
-                    "assistant.status" => Ok(json!({
-                        "state": d.assistant.state,
-                        "announcement": d.announcement.is_some(),
-                        "thinker": d.thinker_status(),
-                        "user_speaking": d.assistant.user_speaking(),
-                        "transcription_started": d.assistant.transcription_started(),
-                        "readback_only": d.assistant.readback_only(),
-                        "wake": *d.wake.status.lock().unwrap(),
-                        "reply": d.reply.status,
-                        "focus": d.focus_token.map(|(_, t)| t),
-                        "delegations": d.assistant.delegations(),
-                        "last_error": d.last_error,
-                        "live_model": (d.cfg.session == "gpt-live").then_some(&d.cfg.live_model),
-                        "session_model": d.session_model,
-                        // This status also reaches HTTP clients. Keep paired conversations private.
-                        "history": d.history.iter().filter(|_| d.external.is_none())
-                            .map(|t| json!({ "user": t.user, "text": t.text })).collect::<Vec<_>>(),
-                    })),
-                    "assistant.activate" => {
-                        d.input(Input::Activate);
-                        Ok(Value::Null)
-                    }
-                    "assistant.cancel" => {
-                        d.input(Input::Cancel);
-                        Ok(Value::Null)
-                    }
-                    // Typed input for testing; `context: true` adds silent background facts.
-                    "assistant.say" if d.announcement.is_some() => {
-                        Err(RpcError::refused("announcement in progress"))
-                    }
-                    "assistant.say" => match (req.params["text"].as_str(), d.session.as_mut()) {
-                        (Some(t), Some(s)) if req.params["context"].as_bool() == Some(true) => {
-                            s.append(t, Channel::Silent, None);
-                            Ok(Value::Null)
-                        }
-                        (Some(t), Some(s)) => {
-                            d.weather = weather::Weather::default();
-                            // Exactly one request. The voice reads the result and keeps
-                            // the typed turn in context for subsequent spoken questions.
-                            if d.thinker.is_some() {
-                                s.append(&format!("The user typed: {t}"), Channel::Silent, None);
-                                d.think(None, t.to_owned());
-                            } else {
-                                s.append(t, Channel::Speak, None);
-                            }
-                            d.remember(true, t.to_owned());
-                            Ok(Value::Null)
-                        }
-                        (None, _) => Err(RpcError::bad_params("text required")),
-                        (_, None) => Err(RpcError::refused(
-                            "no conversation: assistant.activate first",
-                        )),
-                    },
-                    // `llmd music …` from a shell: the music tools' calls over this daemon's
-                    // receiver connection (the receiver takes one controller only).
-                    "music.call" => match &d.tcng {
-                        Some(t) => {
-                            let (t, api, id) = (t.clone(), d.api.clone(), req.id);
-                            let method = req.params["method"].as_str().unwrap_or("").to_string();
-                            let params = req.params["params"].clone();
-                            std::thread::spawn(move || {
-                                let r = t
-                                    .call(&method, params)
-                                    .map_err(|e| RpcError::new(RpcError::PROVIDER, e));
-                                api.reply(client, id, r);
-                            });
-                            continue; // answered by that thread
-                        }
-                        None => Err(RpcError::refused("llmd has no tcng_socket")),
-                    },
-                    m => Err(RpcError::no_method(m)),
-                };
-                d.api.reply(client, req.id, r);
-            }
-            Ok(Msg::Api(_)) => {}
-            Ok(Msg::Maind(LinkEvent::Event(e))) => match e.event.as_str() {
-                "assistant.activate" => d.input(Input::Activate),
-                "assistant.cancel" => d.input(Input::Cancel),
-                "volume.changed" => d.volume(&e.data),
-                "mic.muted" => d.input(Input::MicMuted(e.data["muted"].as_bool().unwrap_or(false))),
-                "timer.finished" | "timer.dismissed" => d.sync_timer(),
-                "geo.changed" => d.sync_geo(),
-                "alarm.changed" => d.sync_clock_alarm(&e.data),
-                "dnd.changed" => d.dnd = e.data["on"] != false,
-                _ => {}
-            },
-            Ok(Msg::Maind(LinkEvent::Connected)) => {
-                if let Ok(v) = d.maind.call("volume.get", Value::Null) {
-                    d.volume(&v);
-                }
-                if let Ok(v) = d.maind.call("mic.get", Value::Null) {
-                    d.input(Input::MicMuted(v["muted"].as_bool().unwrap_or(false)));
-                }
-                d.dnd = !d
-                    .maind
-                    .call("dnd.get", Value::Null)
-                    .is_ok_and(|v| v["on"] == false);
-                d.sync_timer();
-                if let Ok(snapshot) = d.maind.call("alarm.list", Value::Null) {
-                    d.sync_clock_alarm(&snapshot);
-                }
-                d.sync_geo();
-                // maind (re)started, or llmd did: show what the assistant is doing now.
-                let ring = match d.assistant.state {
-                    State::Idle => "idle",
-                    State::Connecting | State::Listening => "listening",
-                    State::Thinking => "processing",
-                    State::Speaking => "speaking",
-                };
-                let _ = d.maind.notify(
-                    "ring.set_state",
-                    json!({ "state": ring, "conversation":d.announcement.is_none() }),
-                );
-            }
-            Ok(Msg::Mediad(LinkEvent::Disconnected)) => {
-                // The token died with its connection (numbers get reused after a restart). The
-                // event may be stale: keep a token acquired on the current connection.
-                if d.focus_token
-                    .is_some_and(|(g, _)| Some(g) != d.mediad.generation())
-                {
-                    d.focus_token = None;
-                }
-            }
-            Ok(Msg::Mediad(LinkEvent::Connected)) => {
-                if d.focus_token
-                    .is_some_and(|(g, _)| Some(g) != d.mediad.generation())
-                {
-                    d.focus_token = None;
-                }
-                if d.assistant.state != State::Idle {
-                    d.exec(Cmd::AcquireFocus);
-                }
-            }
-            Ok(Msg::Maind(LinkEvent::Disconnected)) => {
-                d.dnd = true;
-                d.timer_ringing = None;
-                d.set_alarm_ringing(false);
-            }
-            Ok(Msg::Mediad(_)) => {}
-            Ok(Msg::Voice(pcm)) => d.on_voice(pcm),
-            Ok(Msg::Wake(hit)) => {
-                log::info!("wake word «{}» ({:.3})", hit.word, hit.probability);
-                d.api.emit(
-                    "assistant.wake",
-                    json!({ "word": hit.word, "probability": hit.probability }),
-                );
-                d.input(Input::Activate);
-            }
-            Ok(Msg::VoiceUp(up)) => {
-                log::info!("voice input {}", if up { "up" } else { "down" });
-                d.clear_audio();
-                if !up {
-                    d.input(Input::Closed(true));
-                }
-            }
-            Ok(Msg::Thought { gen, id, result }) => d.on_thought(gen, id, result),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        d.tick(Instant::now());
-        d.wake
-            .speaking
-            .store(d.voice_out_recent(Instant::now()), Ordering::Relaxed);
+    if let Err(e) = startup::run() {
+        eprintln!("llmd: {e}");
+        std::process::exit(1);
     }
 }
 
-#[cfg(test)]
-mod persona_tests {
-    use super::*;
-
-    #[test]
-    fn persona_names_the_assistant_and_its_gender() {
-        let mut cfg = Config::default();
-        assert_eq!(persona(&cfg), "");
-        cfg.assistant_name = Some("Мойша".into());
-        cfg.assistant_gender = Some("male".into());
-        let prompt = instructions(&cfg);
-        assert!(prompt.contains("Мойша") && prompt.contains("masculine"));
+impl Daemon {
+    fn run(&mut self, rx: mpsc::Receiver<Msg>, blocks: mpsc::Receiver<audio::Capture>) {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Msg::Api(ServerMsg::Request { client, req })) => {
+                    let r = self.handle(&req.method, &req.params);
+                    self.api.reply(client, req.id, r);
+                }
+                Ok(Msg::Api(_)) => {}
+                Ok(Msg::Maind(event)) => self.platform_event(event),
+                Ok(Msg::Snapshot(snapshot)) => self.apply_snapshot(snapshot),
+                Ok(Msg::Mediad(event @ (LinkEvent::Connected | LinkEvent::Disconnected))) => {
+                    // Tokens are scoped to a connection. A queued disconnect may be stale.
+                    if self
+                        .focus_token
+                        .is_some_and(|(g, _)| Some(g) != self.mediad.generation())
+                    {
+                        self.focus_token = None;
+                    }
+                    if matches!(event, LinkEvent::Connected) && self.assistant.state != State::Idle
+                    {
+                        self.exec(Cmd::AcquireFocus);
+                    }
+                }
+                Ok(Msg::Mediad(_)) => {}
+                Ok(Msg::Voice) => {
+                    if let Ok(frame) = blocks.try_recv() {
+                        let stale = frame.stale();
+                        if frame.gap || stale {
+                            self.clear_audio();
+                        }
+                        if !stale {
+                            self.on_voice(frame.block);
+                        }
+                    }
+                }
+                Ok(Msg::Wake(hit)) => {
+                    log::info!("wake word «{}» ({:.3})", hit.word, hit.probability);
+                    self.api.emit(
+                        "assistant.wake",
+                        json!({ "word": hit.word, "probability": hit.probability }),
+                    );
+                    self.input(Input::Activate);
+                }
+                Ok(Msg::VoiceUp(up)) => {
+                    log::info!("voice input {}", if up { "up" } else { "down" });
+                    self.clear_audio();
+                    if !up {
+                        self.input(Input::Closed(true));
+                    }
+                }
+                Ok(Msg::Thought { gen, id, result }) => self.on_thought(gen, id, result),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.tick(Instant::now());
+            self.wake
+                .speaking
+                .store(self.voice_out_recent(Instant::now()), Ordering::Relaxed);
+        }
     }
 }

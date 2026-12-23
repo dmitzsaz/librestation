@@ -63,7 +63,7 @@ pub struct Player {
     pub played_seq: u64,
     /// Paused by an assistant focus and must be resumed on release.
     pub paused_by_focus: bool,
-    /// Music extras (docs/music-api.md): `local` (our queue) or `app` (a phone casts) …
+    /// Music source: `local` (our queue) or `app` (a phone casts) …
     #[serde(skip_serializing_if = "Value::is_null")]
     pub source: Value,
     /// … the casting app's name, the playing context (`Item`), the current item (`Item` with

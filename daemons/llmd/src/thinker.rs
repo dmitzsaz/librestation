@@ -112,6 +112,7 @@ const ALARM_TIME_PATTERN: &str = "^([01][0-9]|2[0-3]):[0-5][0-9]$";
 
 /// Capabilities for a live voice request. Research and MCP stay private.
 fn station_tools() -> Vec<Value> {
+    let provider = json!({"type":"string","minLength":1,"description":"Only when the user names a service. Use its ID from music_providers."});
     let f = |name: &str, desc: &str, props: Value, required: &[&str]| {
         json!({ "type": "function", "name": name, "description": desc, "strict": false,
                 "parameters": { "type": "object", "properties": props, "required": required } })
@@ -192,10 +193,11 @@ fn station_tools() -> Vec<Value> {
         ),
         f(
             "media",
-            "Control playback on the speaker. Use next only for skipping the current track. Use music_enqueue to play a requested song next. Auvren supports play, pause, stop, next and previous. For TIDAL, \
+            "Control playback on the speaker. Use next only for skipping the current track. Use music_enqueue to play a requested song next. Use music_now for player commands and music_providers for catalog capabilities. When supported, \
              seek: position_ms (absolute) or delta_ms (+/- relative, e.g. -10000 = back 10 s); restart: current track from \
              the beginning (\"play it again\"); shuffle: on; repeat: mode off|all|one (\"repeat this song\" = one).",
             json!({
+                "player": { "type":"string", "minLength":1, "description":"Only when the user chose a player by name. Defaults to the active player." },
                 "cmd": { "type": "string", "enum": ["play", "pause", "play_pause", "stop", "next", "previous", "seek", "restart", "shuffle", "repeat"] },
                 "position_ms": { "type": "integer", "minimum": 0 },
                 "delta_ms": { "type": "integer" },
@@ -205,6 +207,12 @@ fn station_tools() -> Vec<Value> {
             &["cmd"],
         ),
         f(
+            "music_providers",
+            "Discover available services, their player IDs, supported kinds, features and library refs. Use before selecting a specific service or browsing the user's library. Use only refs returned by that service. Skip unavailable services.",
+            json!({}),
+            &[],
+        ),
+        f(
             "music_search",
             "Search for music. Names are searched as written: when the user said a Latin-script name in \
              Russian (\"Рэдиохэд\", \"Мьюз\"), pass the original spelling as query (\"Radiohead\") and other likely \
@@ -212,7 +220,7 @@ fn station_tools() -> Vec<Value> {
              items, each with ref (pass it to music_play / music_list) and display (say that). \
              For an album by a known artist, include both artist and album in the query and request type album.",
             json!({
-                "provider": { "type": "string", "minLength": 1, "description": "Provider ID only when the user names a service. Omit for automatic routing." },
+                "provider": provider,
                 "query": { "type": "string", "minLength": 1, "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
                 "types": { "type": "array", "items": { "type": "string", "enum": ["track", "album", "artist", "playlist", "mix"] } },
@@ -223,8 +231,7 @@ fn station_tools() -> Vec<Value> {
         f(
             "music_play",
             "Start music NOW, replacing the current queue. Use music_enqueue for requests to play something next. \
-             Music the user did not name (\"put some music on\", a \
-             mood, a genre) is ref tidal:favorites:tracks or one of their mixes from tidal:my:mixes, never a query. Give either ref (from a search or list; \
+             For unnamed music, discover personal mixes or favorite tracks with music_providers. Give either ref (from a search or list; \
              or current / current:album / current:artist for what plays now) or query (+ kind; same transliteration \
              rules and alt_queries as music_search). kind any (default) takes the best hit. For an artist, mode: \
              top_tracks (default), radio (similar music), all (whole discography), latest (newest album). \
@@ -234,7 +241,7 @@ fn station_tools() -> Vec<Value> {
              disconnected). Returns context, now (the first track), length and up to 3 alternatives — confirm briefly \
              with the display strings, mention an alternative only if the hit looks doubtful.",
             json!({
-                "provider": { "type": "string", "minLength": 1, "description": "Provider ID only when the user names a service. Omit for automatic routing." },
+                "provider": provider,
                 "ref": { "type": "string" },
                 "query": { "type": "string", "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
@@ -253,10 +260,10 @@ fn station_tools() -> Vec<Value> {
         f(
             "music_list",
             "List the contents of a ref: album → tracks; artist → what: top_tracks (default) | albums (newest first) | \
-             singles | compilations | similar | radio; playlist/mix → tracks; track → radio. The user's own library: \
-             tidal:favorites:tracks|albums|artists|playlists|mixes, tidal:my:playlists, tidal:my:mixes (use these to find \
-             \"my playlist X\" by name, then music_play its ref).",
+             singles | compilations | similar | radio; playlist/mix → tracks; track → radio. For the user's own library, \
+             first use music_providers and pass a library ref such as playlists or mixes. Play a selected item's ref.",
             json!({
+                "provider": provider,
                 "ref": { "type": "string" },
                 "what": { "type": "string", "enum": ["tracks", "top_tracks", "albums", "singles", "compilations", "similar", "radio"] },
                 "offset": { "type": "integer", "minimum": 0 },
@@ -266,10 +273,11 @@ fn station_tools() -> Vec<Value> {
         ),
         f(
             "music_enqueue",
-            "Add music without interrupting playback, including TIDAL Connect from a phone. Never replace a failed enqueue with play or skip. Use at next for the track \
+            "Add music without interrupting playback, in the active queue, including playback from a phone. Never replace a failed enqueue with play or skip. Use at next for the track \
              immediately after the current one and end to append. Give a ref or query+kind as in music_play. \
              For one song by an artist use kind artist and max 1. Returns the number added.",
             json!({
+                "provider": provider,
                 "ref": { "type": "string" },
                 "query": { "type": "string", "maxLength": 200 },
                 "alt_queries": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
@@ -283,13 +291,15 @@ fn station_tools() -> Vec<Value> {
             "music_queue",
             "What played before and what comes next in the speaker's queue (context, index, length, items). For \
              \"what is playing\" prefer music_now.",
-            json!({ "before": { "type": "integer", "minimum": 0, "maximum": 20 }, "after": { "type": "integer", "minimum": 0, "maximum": 20 } }),
+            json!({
+                "provider": provider,
+                "before": { "type": "integer", "minimum": 0, "maximum": 20 }, "after": { "type": "integer", "minimum": 0, "maximum": 20 } }),
             &[],
         ),
         f(
             "music_now",
             "What plays now: source (local or a phone app), context (album/playlist/artist), item (track with ref, \
-             artists, album) and queue position.",
+             artists, album), queue position, player IDs and playback commands.",
             json!({}),
             &[],
         ),
@@ -297,7 +307,9 @@ fn station_tools() -> Vec<Value> {
             "music_like",
             "Add (on: true) or remove (on: false) a track/album/artist/playlist to the user's favorites; ref defaults to \
              the current track.",
-            json!({ "ref": { "type": "string" }, "on": { "type": "boolean" } }),
+            json!({
+                "provider": provider,
+                "ref": { "type": "string" }, "on": { "type": "boolean" } }),
             &["on"],
         ),
         f(
@@ -374,13 +386,14 @@ fn station_tool(device: &DeviceCall, name: &str, a: &Value) -> Option<Result<Val
         ),
         "media" => {
             let mut p = json!({ "cmd": a["cmd"], "source": "assistant" });
-            for k in ["position_ms", "delta_ms", "on", "mode"] {
+            for k in ["player", "position_ms", "delta_ms", "on", "mode"] {
                 if !a[k].is_null() {
                     p[k] = a[k].clone();
                 }
             }
             device("mediad", "media.command", p)
         }
+        "music_providers" => device("mediad", "music.providers", Value::Null),
         "music_search" | "music_play" | "music_list" | "music_enqueue" | "music_queue"
         | "music_like" => {
             let method = format!("music.{}", &name["music_".len()..]);
@@ -399,6 +412,8 @@ fn station_tool(device: &DeviceCall, name: &str, a: &Value) -> Option<Result<Val
         "music_now" => device("mediad", "media.status", Value::Null).map(|v| {
             json!({ "source": v["source"], "app": v["app"], "context": v["context"],
                     "item": v["item"], "queue": v["queue"], "active": v["active"],
+                    "players": v["players"].as_array().into_iter().flatten()
+                        .map(|p|json!({"id":p["id"],"caps":p["caps"]})).collect::<Vec<_>>(),
                     "state": v["players"].as_array().and_then(|ps| ps.iter()
                         .find(|p| p["id"] == v["active"])).map(|p| p["state"].clone()) })
         }),
@@ -459,12 +474,11 @@ impl Thinker {
              - For a request to play the song just discussed, resolve its title and artist from the recent conversation. If clear, use both in a track query without naming a provider unless the user chose one. If ambiguous, ask which song. Never substitute the current player item for the discussed track.\n\
              - To start music immediately use music_play (query or a ref from music_search/music_list); say what started using its display \
              string, in one short phrase. Continue with similar music (then: radio) only when the user asked for it. On an \
-             error say plainly what happened (nothing found, TIDAL not signed in, no network).\n\
-             - Music without a named artist, album, track or playlist (\"включи музыку\", \"поставь что-нибудь\", a mood \
-             or a genre) comes only from the user's own library, never from a catalog search: their personal mixes \
-             (music_list tidal:my:mixes, play the one whose title fits; for plain \"music\" any of them) or their favorite \
-             tracks (music_play ref tidal:favorites:tracks, shuffled). Never put generic words (музыка, music, pop, хиты, \
-             что-нибудь, a genre) into a music query.\n\
+             error say plainly what happened (nothing found, sign-in required, no network).\n\
+             - For a named service or personal library, use music_providers to discover available features and library refs. \
+             Never invent refs. For unnamed music or a mood, prefer personal mixes (music_list, then music_play) \
+             or favorite tracks from that library. If neither is available ask for an artist, song or album. \
+             Never send generic words like music or a genre as a track query.\n\
              - Use parallel_search for anything recent or any fact you are not sure of: batch the queries you need into one call \
              (web, and X for news, opinions and what people say right now); one round is usually enough.\n\
              - Read primary pages with scrape_url, inspect X posts with the X lookup tools, use Genius for song lyrics and Sefaria for Jewish primary texts.\n\
@@ -812,6 +826,8 @@ mod tests {
                     svc,
                     if method.starts_with("ambient.") {
                         "ambilightd"
+                    } else if method.starts_with("music.") {
+                        "mediad"
                     } else {
                         "maind"
                     }
@@ -824,6 +840,12 @@ mod tests {
         let definitions = station_tools();
         let set = json!({"on":true, "brightness":0.4, "color":[0,0,255,0], "effect":"breathe", "transition_ms":800});
         for (name, method, params) in [
+            ("music_providers", "music.providers", Value::Null),
+            (
+                "music_list",
+                "music.list",
+                json!({"ref":"library:playlists:mine"}),
+            ),
             ("alarm_list", "alarm.list", Value::Null),
             (
                 "alarm_set",

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the patched tidal-connect-ng (music API, docs/music-api.md) for the station: aarch64
+# Builds the patched tidal-connect-ng with the music API for the station: aarch64
 # musl, in the Lima VM `tidal-build` (Alpine 3.24, the environment the installed tidal-station3
 # package was built in). Only the binary changes — python, python-tidal and the libraries of the
 # installed package stay — so the result replaces /data/local/opt/tidal-connect/bin/tidal-connect-ng.

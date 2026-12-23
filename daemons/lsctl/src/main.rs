@@ -190,9 +190,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// How long a call may take. music.* and provider transport (media.command: seek/shuffle/repeat
-/// on a provider's queue) wait for the provider, up to mediad's deadline (20 s, 35 s with
-/// wait: playing; music.call to llmd the same): beyond it.
+/// Allow mediad to finish a provider request (20 s, up to 35 s with `wait: playing`).
 fn call_timeout(method: &str) -> Duration {
     if matches!(method, "hass.list" | "hass.control") {
         return Duration::from_secs(12);
@@ -209,7 +207,6 @@ mod tests {
     fn provider_calls_outlast_mediads_deadline() {
         assert!(call_timeout("media.command") > Duration::from_secs(35));
         assert!(call_timeout("music.play") > Duration::from_secs(35));
-        assert!(call_timeout("music.call") > Duration::from_secs(35));
         assert_eq!(call_timeout("volume.get"), Duration::from_secs(5));
     }
 }

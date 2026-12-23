@@ -1,4 +1,4 @@
-//! `music.*`: provider-neutral search / browse / play (docs/music-api.md). Pure logic: inputs are
+//! `music.*`: provider-neutral search / browse / play. Pure logic: inputs are
 //! requests, provider replies, player changes and the clock; outputs are [`Out`]s that the
 //! daemon executes. Requests are answered asynchronously: each one becomes a `provider.request
 //! {rid, ...}` event to the provider's adapter, whose `provider.reply {rid, ...}` completes it.
@@ -40,6 +40,8 @@ pub struct Provider {
     pub client: u64,
     pub kinds: Vec<String>,
     pub features: BTreeSet<String>,
+    /// Named entry points into this provider's library. References are opaque to clients.
+    pub library: BTreeMap<String, String>,
     /// `ok`, `outdated` (receiver without the music commands) or `down` (receiver away).
     pub status: String,
 }
@@ -202,23 +204,6 @@ fn timeouts(method: &str) -> (Duration, Duration) {
     }
 }
 
-/// Feature a provider must announce for a method (`None`: always allowed).
-fn feature(method: &str) -> Option<&'static str> {
-    Some(match method {
-        "search" => "search",
-        "get" => "get",
-        "list" => "list",
-        "play" => "play",
-        "enqueue" => "enqueue",
-        "queue" => "queue",
-        "like" => "like",
-        "seek" | "restart" => "seek",
-        _ => return None,
-    })
-}
-
-pub const TRANSPORT: &[&str] = &["seek", "restart", "shuffle", "repeat"];
-
 fn is_ordered(method: &str) -> bool {
     method == "play" || method == "enqueue"
 }
@@ -284,6 +269,17 @@ impl Music {
                         .collect()
                 };
                 let features: BTreeSet<String> = strings(&b["features"]).into_iter().collect();
+                let library = b["library"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(key, value)| {
+                        let reference = value.as_str()?;
+                        let (owner, id) = reference.split_once(':')?;
+                        (owner == name && !id.is_empty())
+                            .then(|| (key.clone(), reference.to_owned()))
+                    })
+                    .collect();
                 let status = b["status"]
                     .as_str()
                     .map(str::to_string)
@@ -303,6 +299,7 @@ impl Music {
                         client,
                         kinds: strings(&b["kinds"]),
                         features,
+                        library,
                         status,
                     },
                 );
@@ -433,6 +430,8 @@ impl Music {
             "fallback_providers": self.fallback_providers,
             "providers": self.providers.values().map(|p| json!({
                 "name": p.name,
+                "player": p.player,
+                "library": p.library,
                 "available": p.status == "ok" && p.client != 0,
                 "status": p.status,
                 "kinds": p.kinds,
@@ -460,10 +459,8 @@ impl Music {
                 format!("{name}: the receiver has no music commands (old build)"),
             ));
         }
-        if let Some(f) = feature(method) {
-            if !p.features.contains(f) {
-                return Err(perr("not_supported", format!("{name} cannot {method}")));
-            }
+        if !p.features.contains(method) {
+            return Err(perr("not_supported", format!("{name} cannot {method}")));
         }
         Ok(p)
     }
@@ -539,11 +536,7 @@ impl Music {
             Some(Value::String(s)) if s == "playing" => true,
             Some(_) => return Err(RpcError::bad_params("wait must be queued or playing")),
         };
-        if method == "like"
-            && !p.contains_key("ref")
-            && p.get("offset").and_then(Value::as_u64).unwrap_or(0) == 0
-            && self.check(self.default_name(), "search").is_ok()
-        {
+        if method == "like" && !p.contains_key("ref") {
             p.insert("ref".into(), json!("current"));
         }
         // `current*` refs: the active player's item, served by its provider.
@@ -583,19 +576,19 @@ impl Music {
                     }
                 }
             } else if provider.is_none() {
-                // Resolve a qualified reference by its provider prefix.
-                let prefix = r.split(':').next().unwrap_or("");
-                if self.providers.contains_key(prefix) {
-                    provider = Some(prefix.to_string());
-                }
+                // A reference stays with its provider even if the adapter went away.
+                provider = r.split_once(':').map(|(name, _)| name.to_owned());
             }
         }
-        if method == "queue" && provider.is_none() {
-            provider = cur
-                .player
-                .as_deref()
-                .and_then(|pl| self.provider_of_player(pl))
-                .map(|p| p.name.clone());
+        // A queue belongs to the player. A player without a catalog (e.g. a
+        // remote stream) must never redirect writes to an unrelated service.
+        if matches!(method, "queue" | "enqueue") && provider.is_none() {
+            if let Some(player) = &cur.player {
+                let owner = self.provider_of_player(player).ok_or_else(|| {
+                    perr("not_supported", format!("player {player} has no queue"))
+                })?;
+                provider = Some(owner.name.clone());
+            }
         }
         let catalog_query = provider.is_none()
             && !p.contains_key("ref")
@@ -895,8 +888,8 @@ impl Music {
                 .provider_of_player(player)
                 .map(|p| p.name.clone())
                 .ok_or_else(|| perr("not_supported", format!("player {player} cannot {cmd}")))?;
-            self.check(&name, cmd)?;
             let p = Self::transport_params(cmd, params)?;
+            self.check(&name, cmd)?;
             let (timeout, margin) = timeouts(cmd);
             Ok(self.send(
                 client,
@@ -1484,6 +1477,43 @@ mod tests {
         );
         m.fallback_providers.push("auvren".into());
         m
+    }
+
+    #[test]
+    fn queue_reads_and_writes_follow_the_same_player() {
+        let m = prioritized();
+        let mut cur = Current {
+            player: Some("auvren".into()),
+            item: None,
+        };
+        let next = json!({"query":"Song","at":"next"});
+        assert_eq!(
+            m.prepare("queue", &Value::Null, &cur).unwrap().provider,
+            "auvren"
+        );
+        let unsupported = |cur: &Current| {
+            let err = m.prepare("enqueue", &next, cur).err().unwrap();
+            assert_eq!(err.data.unwrap()["reason"], "not_supported");
+        };
+        unsupported(&cur);
+        for params in [
+            json!({"query":"Song","provider":"tidal"}),
+            json!({"ref":"tidal:track:7"}),
+        ] {
+            assert_eq!(
+                m.prepare("enqueue", &params, &cur).unwrap().provider,
+                "tidal"
+            );
+        }
+        let err = m
+            .prepare("enqueue", &json!({"ref":"absent:track:7"}), &cur)
+            .err()
+            .unwrap();
+        assert_eq!(err.data.unwrap()["reason"], "provider_unavailable");
+        cur.player = Some("no-catalog".into());
+        unsupported(&cur);
+        cur.player = None;
+        assert_eq!(m.prepare("enqueue", &next, &cur).unwrap().provider, "tidal");
     }
 
     #[test]

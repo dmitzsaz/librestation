@@ -19,6 +19,26 @@ fn write(path: &Path, v: &Value) -> io::Result<()> {
     ls_ipc::write_atomic(path, format!("{v:#}\n").as_bytes())
 }
 
+// Fill gaps left by an interrupted migration, keeping edits and private values intact.
+fn merge(adapter: &mut Value, saved: &Value, field: &str) -> io::Result<()> {
+    match (adapter, saved) {
+        (Value::Object(to), Value::Object(from)) => {
+            for (key, value) in from {
+                if let Some(existing) = to.get_mut(key) {
+                    merge(existing, value, &format!("{field}.{key}"))?;
+                } else {
+                    to.insert(key.clone(), value.clone());
+                }
+            }
+            Ok(())
+        }
+        (a, b) if a == b => Ok(()),
+        _ => Err(io::Error::other(format!(
+            "{field} conflicts with mediad.json"
+        ))),
+    }
+}
+
 pub fn run(dir: &Path) -> io::Result<()> {
     let media = dir.join("mediad.json");
     if media.try_exists()? {
@@ -30,7 +50,8 @@ pub fn run(dir: &Path) -> io::Result<()> {
             ("auvren", &cfg["music"]["auvren"]),
         ] {
             let path = dir.join(format!("{name}.json"));
-            if path.try_exists()? || (name == "auvren" && section.is_null()) {
+            let exists = path.try_exists()?;
+            if section.is_null() && (exists || name == "auvren") {
                 continue;
             }
             let mut adapter = section.clone();
@@ -39,6 +60,13 @@ pub fn run(dir: &Path) -> io::Result<()> {
             }
             adapter["mode"] = cfg.get("mode").cloned().unwrap_or(json!("sim"));
             adapter["outputs"] = json!({"audio":audio,"mixer":cfg["outputs"]["mixer"]==true});
+            if exists {
+                let saved = read(&path)?;
+                merge(&mut adapter, &saved, &format!("{name}.json"))?;
+                if saved == adapter {
+                    continue;
+                }
+            }
             write(&path, &adapter)?;
         }
         cfg.as_object_mut().unwrap().remove("airplay");
@@ -97,6 +125,28 @@ pub fn run(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_split_preserves_both_configs_on_conflict() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let media = tmp.path().join("mediad.json");
+        let adapter = tmp.path().join("auvren.json");
+        let old = json!({"music":{"auvren":{"url":"http://library.local","pcm":"default"}}});
+        write(&media, &old)?;
+        let edited = json!({"url":"http://other.local"});
+        write(&adapter, &edited)?;
+        assert!(run(tmp.path()).is_err());
+        assert_eq!(read(&media)?, old);
+        assert_eq!(read(&adapter)?, edited);
+
+        write(&adapter, &json!({}))?;
+        run(tmp.path())?;
+        assert_eq!(read(&adapter)?["url"], "http://library.local");
+        assert_eq!(read(&adapter)?["pcm"], "default");
+        assert!(read(&media)?["music"].get("auvren").is_none());
+        Ok(())
+    }
+
     #[test]
     fn splits_once_and_preserves_output_policy_and_edits() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -105,6 +155,7 @@ mod tests {
         let main = dir.join("maind.json");
         let media = dir.join("mediad.json");
         let airplay = dir.join("airplay.json");
+        write(&airplay, &json!({"enabled":true, "outputs":{"mixer":true}}))?;
         write(
             &main,
             &json!({"display":{"time_format":"12h"},"hardware":{"outputs":{"audio":false}}}),
@@ -120,6 +171,7 @@ mod tests {
         )?;
         run(dir)?;
         assert_eq!(read(&airplay)?["outputs"]["audio"], false);
+        assert_eq!(read(&airplay)?["enabled"], true);
         assert_eq!(read(&airplay)?["name"], "Room");
         assert_eq!(
             read(&dir.join("auvren.json"))?["url"],
