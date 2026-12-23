@@ -87,9 +87,9 @@ fn open_global(path: &str) -> Result<Library, String> {
         .map_err(|e| format!("dlopen {path}: {e}"))
 }
 
-fn api() -> Result<Api, String> {
-    static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    API.get_or_init(|| {
+pub(super) fn firmware() -> Result<&'static Library, String> {
+    static LIB: OnceLock<Result<Library, String>> = OnceLock::new();
+    LIB.get_or_init(|| {
         let dir = std::env::var("LS_VQE_LIB_DIR").unwrap_or_else(|_| LIB_DIR.to_string());
         // libyandex_evil.so needs libtflite.so from the same directory, which is not on the
         // loader path; load it globally first (and libiconv where present).
@@ -97,7 +97,16 @@ fn api() -> Result<Api, String> {
             std::mem::forget(l);
         }
         std::mem::forget(open_global(&format!("{dir}/libtflite.so"))?);
-        let lib = open_global(&format!("{dir}/libyandex_evil.so"))?;
+        open_global(&format!("{dir}/libyandex_evil.so"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn api() -> Result<Api, String> {
+    static API: OnceLock<Result<Api, String>> = OnceLock::new();
+    API.get_or_init(|| {
+        let lib = firmware()?;
         macro_rules! req {
             ($n:literal) => {
                 // SAFETY: prototype documented in the module header.
@@ -135,7 +144,6 @@ fn api() -> Result<Api, String> {
             err_msg: req!("YandexVqeC_Error_GetMessage"),
             err_free: req!("YandexVqeC_Error_Free"),
         };
-        std::mem::forget(lib);
         Ok(api)
     })
     .clone()

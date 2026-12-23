@@ -17,7 +17,9 @@ mod gestures;
 mod music;
 mod ring;
 mod screen_anim;
+mod settings;
 mod spectrum;
+mod spotter;
 mod timer;
 mod tzdb;
 mod voice;
@@ -51,6 +53,7 @@ use std::time::{Duration, Instant};
 
 enum Msg {
     Api(ServerMsg),
+    WakeReady(std::io::Result<spotter::Worker>),
     Input(RawEvent),
     Media(LinkEvent),
     Ambient(LinkEvent),
@@ -92,6 +95,7 @@ struct Maind {
     ring_out: sink::Delivery<RingFrame>,
     last_owner: Option<display::Owner>,
     last_brightness_at: Instant,
+    pending_settings: Option<settings::Pending>,
     voice_hub: Option<Arc<Mutex<voice::Hub>>>,
     voice_status: Option<Arc<Mutex<voice::VoiceStatus>>>,
     speaker_level: Arc<AtomicI32>,
@@ -349,67 +353,10 @@ impl Maind {
         }
     }
 
-    fn settings(&self) -> Value {
-        json!({"time_format":self.cfg.display.time_format,"dnd_schedule":self.cfg.dnd.schedule})
-    }
-
-    fn set_settings(&mut self, now: Instant, p: &Value) -> RpcResult {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Patch {
-            time_format: Option<config::TimeFormat>,
-            dnd_schedule: Option<Vec<config::DndWindow>>,
-        }
-        let patch: Patch = params(p)?;
-        let format = patch.time_format.unwrap_or(self.cfg.display.time_format);
-        let schedule = patch
-            .dnd_schedule
-            .as_ref()
-            .unwrap_or(&self.cfg.dnd.schedule);
-        let valid = |time: &str| {
-            time.len() == 5
-                && time.as_bytes()[2] == b':'
-                && time
-                    .bytes()
-                    .enumerate()
-                    .all(|(i, b)| i == 2 || b.is_ascii_digit())
-                && dnd::parse_hhmm(time).is_some()
-        };
-        if patch.dnd_schedule.is_some()
-            && (schedule.len() > 8
-                || schedule
-                    .iter()
-                    .any(|w| !valid(&w.from) || !valid(&w.to) || w.from == w.to))
-        {
-            return Err(RpcError::bad_params("invalid DND schedule"));
-        }
-        if *schedule == self.cfg.dnd.schedule && format == self.cfg.display.time_format {
-            return Ok(self.settings());
-        }
-        ls_ipc::save_settings(
-            self.config_path.as_deref(),
-            &[
-                ("display.time_format", json!(format)),
-                ("dnd.schedule", json!(schedule)),
-            ],
-        )?;
-        self.cfg.display.time_format = format;
-        if *schedule != self.cfg.dnd.schedule {
-            let old = self.dnd.on();
-            self.dnd = dnd::Dnd::new(schedule);
-            self.cfg.dnd.schedule = schedule.clone();
-            self.dnd.update(self.local_minute());
-            self.last_dnd = None;
-            self.dnd_changed(now, (old != self.dnd.on()).then_some(self.dnd.on()), false);
-        }
-        Ok(self.settings())
-    }
-
     fn handle(&mut self, client: u64, method: &str, p: &Value) -> RpcResult {
         let now = Instant::now();
         match method {
             "settings.get" => Ok(self.settings()),
-            "settings.set" => self.set_settings(now, p),
             "volume.get" => Ok(json!(self.volume.state())),
             "volume.set" => {
                 #[derive(Deserialize)]
@@ -1107,6 +1054,15 @@ fn ev_key() -> u16 {
 fn main() {
     ls_ipc::init_logging("maind");
     let args: Vec<String> = std::env::args().collect();
+    if let [_, flag, word] = args.as_slice() {
+        if flag == "--spotter" {
+            if let Err(e) = spotter::run(word) {
+                eprintln!("spotter: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     let cfg_path = args
         .iter()
         .position(|a| a == "--config")
@@ -1260,8 +1216,10 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
             ls_vqe::EngineConfig::Sim { output_rate, .. } => *output_rate,
             _ => 16000,
         };
-        let hub = Arc::new(Mutex::new(voice::Hub::new(rate, cfg.voice.history_seconds)));
-        hub.lock().unwrap().set_muted(mic_muted); // before capture starts or anyone connects
+        let mut hub = voice::Hub::new(rate, cfg.voice.history_seconds);
+        hub.set_muted(mic_muted); // before capture starts or anyone connects
+        hub.spotter = spotter::Worker::restore(&cfg.voice);
+        let hub = Arc::new(Mutex::new(hub));
         voice::serve(
             &socket_path(services::VOICE),
             hub.clone(),
@@ -1324,6 +1282,7 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
         ring_out: Default::default(),
         last_owner: None,
         last_brightness_at: now - Duration::from_secs(1),
+        pending_settings: None,
         voice_hub,
         voice_status,
         speaker_level,
@@ -1391,6 +1350,12 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
     let mut music_status = d.music.status();
     loop {
         match rx.recv_timeout(tick) {
+            Ok(Msg::Api(ServerMsg::Request { client, req })) if req.method == "settings.set" => {
+                if let Some(result) = d.prepare_settings(&tx, client, &req).transpose() {
+                    d.api.reply(client, req.id, result);
+                }
+            }
+            Ok(Msg::WakeReady(worker)) => d.finish_settings(worker),
             Ok(Msg::Api(ServerMsg::Request { client, req })) => {
                 let r = d.handle(client, &req.method, &req.params);
                 if let Err(e) = &r {

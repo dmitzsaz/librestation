@@ -1802,6 +1802,7 @@ dependencies = [
 name = "ls-vqe"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libloading",
  "log",
  "ls-hal",

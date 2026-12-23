@@ -1,14 +1,47 @@
 //! Optional live-only voice.sock protocol. Request {"vqe":1,"history_ms":0}.
 //! A "vqe1" reply switches to blocks: LE u16 frame count, u16 flags, one
 //! plane of S16LE Omni, then an optional equal-length plane of BNR. No raw
-//! microphone or speaker signal is carried. Older peers keep mono S16LE.
+//! microphone or speaker signal is carried. Clients requesting "wake":true
+//! also get the selected detector and its confirmed hits in the flags.
 
+use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 
 const BNR: u16 = 1;
 const PLAYBACK: u16 = 2;
 const MUTED: u16 = 4;
+const WORD: u16 = 3 << 3;
+const CONFIRMED: u16 = 1 << 5;
 const MAX_FRAMES: usize = 4096;
+
+/// Custom keeps the configured microWakeWord model(s) in llmd.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u16)]
+pub enum WakeWord {
+    #[default]
+    Custom = 0,
+    Alisa = 1,
+    Yasmina = 2,
+    Yandex = 3,
+}
+
+impl WakeWord {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Custom => "custom",
+            Self::Alisa => "alisa",
+            Self::Yasmina => "yasmina",
+            Self::Yandex => "yandex",
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct Wake {
+    pub word: WakeWord,
+    pub confirmed: bool,
+}
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct Block {
@@ -16,6 +49,7 @@ pub struct Block {
     pub bnr: Vec<i16>,
     pub playback: bool,
     pub muted: bool,
+    pub wake: Wake,
 }
 
 impl Block {
@@ -26,13 +60,17 @@ impl Block {
         }
     }
 
-    pub fn encode(omni: &[i16], bnr: &[i16], playback: bool, muted: bool) -> Vec<u8> {
+    pub fn encode(omni: &[i16], bnr: &[i16], playback: bool, muted: bool, wake: Wake) -> Vec<u8> {
         let dual = bnr.len() == omni.len() && !muted;
         let mut flags = if dual { BNR } else { 0 };
         if muted {
             flags |= MUTED;
         } else if playback {
             flags |= PLAYBACK;
+        }
+        flags |= (wake.word as u16) << 3;
+        if wake.confirmed && !muted && wake.word != WakeWord::Custom {
+            flags |= CONFIRMED;
         }
         let mut bytes = Vec::with_capacity(4 + omni.len() * if dual { 4 } else { 2 });
         bytes.extend((omni.len() as u16).to_le_bytes());
@@ -59,7 +97,9 @@ impl Block {
         } else {
             (320, 0) // 20 ms of legacy mono
         };
-        if !(1..=MAX_FRAMES).contains(&n) || flags & !(BNR | PLAYBACK | MUTED) != 0 {
+        if !(1..=MAX_FRAMES).contains(&n)
+            || flags & !(BNR | PLAYBACK | MUTED | WORD | CONFIRMED) != 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid voice block",
@@ -84,6 +124,15 @@ impl Block {
             },
             playback: flags & PLAYBACK != 0,
             muted: flags & MUTED != 0,
+            wake: Wake {
+                word: match (flags & WORD) >> 3 {
+                    1 => WakeWord::Alisa,
+                    2 => WakeWord::Yasmina,
+                    3 => WakeWord::Yandex,
+                    _ => WakeWord::Custom,
+                },
+                confirmed: flags & (MUTED | CONFIRMED) == CONFIRMED && flags & WORD != 0,
+            },
         })
     }
 }
@@ -93,9 +142,9 @@ mod tests {
     use super::*;
     #[test]
     fn planes_stay_aligned_across_mute_and_missing_bnr() {
-        let mut wire = Block::encode(&[1, 2], &[-3, -4], true, false);
-        wire.extend(Block::encode(&[1, 2], &[3, 4], true, true));
-        wire.extend(Block::encode(&[5], &[], false, false));
+        let mut wire = Block::encode(&[1, 2], &[-3, -4], true, false, Wake::default());
+        wire.extend(Block::encode(&[1, 2], &[3, 4], true, true, Wake::default()));
+        wire.extend(Block::encode(&[5], &[], false, false, Wake::default()));
         let mut r = wire.as_slice();
         let b = Block::read(&mut r, true).unwrap();
         assert_eq!(
@@ -117,5 +166,26 @@ mod tests {
             Block::read(&mut &[0; 640][..], false).unwrap(),
             Block::mono(vec![0; 320])
         );
+    }
+
+    #[test]
+    fn mute_preserves_selection_but_never_carries_a_confirmation() {
+        for word in [WakeWord::Alisa, WakeWord::Yasmina, WakeWord::Yandex] {
+            let wake = Wake {
+                word,
+                confirmed: true,
+            };
+            for muted in [false, true] {
+                let bytes = Block::encode(&[7], &[8], false, muted, wake);
+                let b = Block::read(&mut bytes.as_slice(), true).unwrap();
+                assert_eq!(
+                    b.wake,
+                    Wake {
+                        word,
+                        confirmed: !muted
+                    }
+                );
+            }
+        }
     }
 }

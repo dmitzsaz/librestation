@@ -69,7 +69,10 @@ enum Msg {
         result: Result<Answer, String>,
     },
     /// The wake word was heard.
-    Wake(ls_wake::Detection),
+    Wake {
+        word: String,
+        probability: Option<f32>,
+    },
 }
 
 #[derive(Default, Clone)]
@@ -1091,11 +1094,11 @@ impl Daemon {
                         }
                     }
                 }
-                Ok(Msg::Wake(hit)) => {
-                    log::info!("wake word «{}» ({:.3})", hit.word, hit.probability);
+                Ok(Msg::Wake { word, probability }) => {
+                    log::info!("wake word «{word}»");
                     self.api.emit(
                         "assistant.wake",
-                        json!({ "word": hit.word, "probability": hit.probability }),
+                        json!({ "word": word, "probability": probability }),
                     );
                     self.input(Input::Activate);
                 }

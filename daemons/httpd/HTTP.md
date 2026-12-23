@@ -57,6 +57,19 @@ apply to the next conversation. The AirPlay adapter can restart its receiver
 independently. The `airplay` part of `/state` distinguishes enabled, ready and
 the most recent startup error. Updates spanning multiple owners are sequential.
 
+### Wake word
+
+`GET /api/v1/settings` returns the selected `wake_word` ID and a read-only
+`wake_word_options` array of `{id, label}` entries. Display the labels supplied
+by the station. Hide the picker if the list is missing or has fewer than two
+choices. The `custom` ID uses the existing local model configuration, including
+any personal verifier. Orion firmware can offer `alisa`, `yasmina` and `yandex`.
+
+Send `{"wake_word":"alisa"}` to `PATCH /api/v1/settings`. The response contains
+the updated `settings` object. The station activates one choice at a time,
+without restarting voice capture or changing the assistant provider. A failed
+load keeps the previous selection. To restore the local models, select `custom`.
+
 Switching TIDAL Connect off stops its receiver and sets the local marker
 `/data/librestation/var/tidal-off`.
 

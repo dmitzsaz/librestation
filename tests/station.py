@@ -13,7 +13,7 @@ import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from websockets.sync.client import connect
@@ -43,7 +43,8 @@ def check_voice(stack, root, start, ipc):
     listener.bind(str(root / "maind.sock"))
     listener.settimeout(5)
     listener.listen()
-    start("llmd", {"session": "loopback", "earcon": ""})
+    start("llmd", {"session": "loopback", "earcon": "", "dual_vqe": True,
+                   "wake_word": {"models": ["deploy/wakeword/default/moysha.json"]}})
 
     def accept_main():
         peer = stack.enter_context(listener.accept()[0])
@@ -117,7 +118,8 @@ def check_music(api, ipc):
                 "shuffle": {"on": True}, "repeat": {"mode": "one"}}
     player = ipc("mediad")
     send(player, id=1, method="player.register", params={"player": "test", "caps": list(commands)})
-    assert "result" in json.loads(player.readline())
+    # Registration can send the current volume before the RPC reply.
+    assert "result" in request(player)
     for cmd, params in commands.items():
         api("music/" + cmd, {"player": "test", **params})
         event = json.loads(player.readline())
@@ -128,7 +130,7 @@ def check_music(api, ipc):
     catalog = {"name": "library", "kinds": ["track"], "features": ["list", "queue", "enqueue"],
                "library": {"mixes": "library:lists:1", "wrong": "different:bad"}}
     send(player, id=2, method="player.register", params={"player": "test", "caps": [], "provider": catalog})
-    assert "result" in json.loads(player.readline())
+    assert "result" in request(player)
     provider, = api("music/providers", {})["providers"]
     assert provider["name"] == "library" and provider["player"] == "test"
     assert provider["library"] == {"mixes": "library:lists:1"}
@@ -138,7 +140,7 @@ def check_music(api, ipc):
     send(other, id=1, method="player.register", params={
         "player": "default", "caps": [], "provider": {"name": "default", "features": ["queue", "enqueue"]}
     })
-    assert "result" in json.loads(other.readline())
+    assert "result" in request(other)
     send(player, id=3, method="player.update", params={"player": "test", "state": "playing"})
     assert "result" in json.loads(player.readline())
     controller = ipc("mediad")
@@ -166,6 +168,8 @@ def check(stack, root):
         return stack.enter_context(s.makefile("rwb", buffering=0))
 
     check_voice(stack, root, start, ipc)
+    # A preference saved on Orion survives a boot without the firmware.
+    start("ls-maind", {"voice": {"enabled": True, "wake_word": "alisa"}})
     # Start with a disconnected HA client to exercise a change after the HTTP snapshot.
     ha_path = root / "hassd.json"
     subprocess.run([BIN / "hassd", "pair", "--config", ha_path], env=env,
@@ -177,9 +181,9 @@ def check(stack, root):
     http = address()
     start("ls-httpd", {"listen": http, "mdns": False})
 
-    def api(path, body=None):
+    def api(path, body=None, method=None):
         data = None if body is None else json.dumps(body).encode()
-        request = Request(f"http://{http}/api/v1/{path}", data, {"Content-Type": "application/json"})
+        request = Request(f"http://{http}/api/v1/{path}", data, {"Content-Type": "application/json"}, method=method)
         with urlopen(request, timeout=3) as response:
             return json.load(response)
 
@@ -187,12 +191,27 @@ def check(stack, root):
     while True:
         try:
             state = api("state")
-            if state["media"] is not None and state["home_assistant"] is not None:
+            if all(state[k] is not None for k in ("media", "home_assistant", "mic", "assistant")):
                 break
         except URLError:
             pass
         assert time.monotonic() < deadline, "HTTP services did not start"
         time.sleep(0.02)
+
+    config = root / "ls-maind.json"
+    settings = api("settings")
+    assert settings["wake_word"] == "custom"
+    assert [w["id"] for w in settings["wake_word_options"]] == ["custom"]
+    for invalid in ("alisa", {"custom": None}):
+        try:
+            api("settings", {"wake_word": invalid}, "PATCH")
+        except HTTPError as e:
+            assert e.code == 400
+        else:
+            raise AssertionError(f"accepted invalid wake word {invalid}")
+    assert json.loads(config.read_text())["voice"]["wake_word"] == "alisa"
+    api("settings", {"wake_word": "custom"}, "PATCH")
+    assert json.loads(config.read_text())["voice"]["wake_word"] == "custom"
 
     check_home_assistant(http, api, ha)
     check_music(api, ipc)

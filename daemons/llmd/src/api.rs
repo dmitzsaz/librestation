@@ -73,7 +73,10 @@ impl Daemon {
     }
 
     fn settings(&self) -> Value {
+        let supports_wake =
+            self.cfg.wake_word.is_some() && self.cfg.dual_vqe && self.mic_rate == 16_000;
         json!({"assistant_voice":self.cfg.voice,"assistant_language":self.cfg.language,
+            "custom_wake_word":supports_wake.then_some(&self.wake.custom_label),
             "assistant_focus":self.cfg.focus_mode,"assistant_idle_ms":self.cfg.idle_close_ms})
     }
 

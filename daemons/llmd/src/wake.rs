@@ -1,5 +1,6 @@
 //! Wake processing lives off the main loop, including while a session connects.
 use crate::{audio, Msg, WakeCfg};
+use ls_ipc::voice::WakeWord;
 use ls_wake::dual::{Detector, Scores};
 use serde::Serialize;
 use std::sync::{
@@ -13,6 +14,7 @@ mod samples;
 
 #[derive(Default, Serialize)]
 pub struct Status {
+    word: WakeWord,
     dual: bool,
     verifier: bool,
     overlap_verifier: bool,
@@ -28,6 +30,7 @@ pub struct Status {
 
 #[derive(Default, Clone)]
 pub struct Monitor {
+    pub custom_label: String,
     pub status: Arc<Mutex<Status>>,
     pub speaking: Arc<AtomicBool>,
     #[cfg(feature = "wake-samples")]
@@ -49,7 +52,7 @@ pub fn start(
     tap: &mut audio::Tap,
     mic_rate: u32,
     tx: mpsc::Sender<Msg>,
-    monitor: Monitor,
+    monitor: &mut Monitor,
 ) {
     let mut dets = Vec::new();
     for m in &w.models {
@@ -76,9 +79,16 @@ pub fn start(
             Err(e) => log::error!("wake word: {e}"),
         }
     }
-    if dets.is_empty() {
+    if dets.is_empty() && !tap.dual {
         return;
     }
+    monitor.custom_label = dets
+        .iter()
+        .map(|(d, _)| d.word())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let monitor = monitor.clone();
+    let refractory = Duration::from_millis(w.refractory_ms);
     let verifier = dets.iter().any(|(d, _)| d.has_verifier());
     let overlap_verifier = dets.iter().any(|(d, _)| d.has_overlap_verifier());
     *monitor.status.lock().unwrap() = Status {
@@ -100,10 +110,14 @@ pub fn start(
         let mut fired = false;
         let mut lost = 0;
         let mut muted = false;
+        let mut word = WakeWord::Custom;
+        let mut last_native: Option<Instant> = None;
         for input in wrx {
             let (dropped, block) = (input.dropped, input.block);
             let gap = block.omni.is_empty();
-            if gap || block.muted != muted || dropped != lost {
+            if gap || block.muted != muted || dropped != lost || word != block.wake.word {
+                word = block.wake.word;
+                last_native = None;
                 #[cfg(feature = "wake-samples")]
                 if let Some(r) = &mut recorder {
                     r.reset();
@@ -124,9 +138,14 @@ pub fn start(
                 }
                 muted = block.muted;
                 *monitor.status.lock().unwrap() = Status {
+                    word,
                     dropped,
-                    verifier,
-                    overlap_verifier,
+                    verifier: if word == WakeWord::Custom {
+                        verifier
+                    } else {
+                        word == WakeWord::Alisa
+                    },
+                    overlap_verifier: word == WakeWord::Custom && overlap_verifier,
                     ..Default::default()
                 };
                 if gap {
@@ -136,6 +155,33 @@ pub fn start(
             if muted {
                 continue;
             }
+            let speaking = monitor.speaking.load(Ordering::Relaxed);
+            let dual = !block.bnr.is_empty();
+            monitor.status.lock().unwrap().dual = dual;
+            if word != WakeWord::Custom {
+                // Firmware emits decisions, not probabilities. Suppress the
+                // station's own speech; music still uses the normal VQE.
+                if block.wake.confirmed
+                    && !speaking
+                    && last_native.is_none_or(|t| t.elapsed() >= refractory)
+                {
+                    last_native = Some(Instant::now());
+                    let mut status = monitor.status.lock().unwrap();
+                    status.hits += 1;
+                    status.last_playback = block.playback;
+                    drop(status);
+                    if tx
+                        .send(Msg::Wake {
+                            word: word.id().to_owned(),
+                            probability: None,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                continue;
+            }
             let pcm16 = if mic_rate == 48_000 {
                 let mut o = Vec::with_capacity(block.omni.len() / 3);
                 down.push(&block.omni, &mut o);
@@ -143,9 +189,6 @@ pub fn start(
             } else {
                 block.omni
             };
-            let speaking = monitor.speaking.load(Ordering::Relaxed);
-            let dual = !block.bnr.is_empty();
-            monitor.status.lock().unwrap().dual = dual;
             for (d, peak) in &mut dets {
                 match d.feed(&pcm16, &block.bnr, block.playback, speaking) {
                     Ok((score, hit)) => {
@@ -197,7 +240,13 @@ pub fn start(
                                 d.verification(),
                                 d.overlap_logit()
                             );
-                            if tx.send(Msg::Wake(hit)).is_err() {
+                            if tx
+                                .send(Msg::Wake {
+                                    word: hit.word,
+                                    probability: Some(hit.probability),
+                                })
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -234,5 +283,54 @@ pub fn start(
     {
         Ok(_) => tap.wake = Some(wtx),
         Err(e) => log::error!("wake word thread: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ls_ipc::voice::{Block, Wake};
+
+    #[test]
+    fn native_wake_respects_mute_and_refractory_and_switches_without_restart() {
+        let cfg = WakeCfg {
+            models: vec![],
+            refractory_ms: 60_000,
+            ..Default::default()
+        };
+        let mut tap = audio::Tap {
+            dual: true,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut monitor = Monitor::default();
+        start(&cfg, &mut tap, 16000, tx, &mut monitor);
+        let send = |word, confirmed, muted| {
+            let block = Block {
+                wake: Wake { word, confirmed },
+                muted,
+                ..Block::mono(vec![0; 512])
+            };
+            tap.wake
+                .as_ref()
+                .unwrap()
+                .send(audio::WakeInput {
+                    block,
+                    dropped: 0,
+                    #[cfg(feature = "wake-samples")]
+                    in_conversation: false,
+                })
+                .unwrap();
+        };
+        send(WakeWord::Yandex, true, true);
+        send(WakeWord::Yandex, false, false);
+        send(WakeWord::Alisa, true, false);
+        send(WakeWord::Alisa, true, false);
+        send(WakeWord::Yasmina, true, false);
+        for expected in ["alisa", "yasmina"] {
+            assert!(
+                matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Msg::Wake { word, probability: None }) if word == expected)
+            );
+        }
     }
 }

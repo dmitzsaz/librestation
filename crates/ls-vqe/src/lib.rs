@@ -12,6 +12,7 @@
 pub mod framer;
 pub mod resample;
 pub mod sim;
+pub mod spotter;
 pub mod yandex;
 
 use serde::{Deserialize, Serialize};

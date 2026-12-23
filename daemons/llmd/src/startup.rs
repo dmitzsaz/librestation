@@ -54,9 +54,9 @@ pub(super) fn run() -> Result<(), String> {
         dual: cfg.dual_vqe && mic_rate == 16_000,
         ..Default::default()
     };
-    let wake = wake::Monitor::default();
+    let mut wake = wake::Monitor::default();
     if let Some(w) = cfg.wake_word.as_ref() {
-        wake::start(w, &mut tap, mic_rate, tx.clone(), wake.clone());
+        wake::start(w, &mut tap, mic_rate, tx.clone(), &mut wake);
     }
     let maind = Link::spawn(
         "maind",

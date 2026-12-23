@@ -124,10 +124,10 @@ pub fn spawn_voice_reader(path: PathBuf, mut input: Input) {
         .spawn(move || loop {
             match UnixStream::connect(&path) {
                 Ok(mut s) => {
-                    let request = if input.tap.dual {
-                        "{\"history_ms\":0,\"vqe\":1}\n"
-                    } else {
-                        "{\"history_ms\":0}\n"
+                    let request = match (input.tap.dual, input.tap.wake.is_some()) {
+                        (true, true) => "{\"history_ms\":0,\"vqe\":1,\"wake\":true}\n",
+                        (true, false) => "{\"history_ms\":0,\"vqe\":1}\n",
+                        _ => "{\"history_ms\":0}\n",
                     };
                     let sent = s.write_all(request.as_bytes());
                     let mut r = BufReader::new(s);

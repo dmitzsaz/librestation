@@ -8,8 +8,10 @@
 
 use crate::config::VoiceCfg;
 use crate::spectrum::{Analyzer, Levels};
+use crate::spotter;
 use ls_hal::alsa::{Direction, Pcm};
 use ls_hal::wav;
+use ls_ipc::voice::Wake;
 use ls_vqe::framer::Framer;
 use ls_vqe::{build_engine, OutputKind, VoiceEngine};
 use serde::Serialize;
@@ -27,6 +29,7 @@ const CLIENT_QUEUE_BLOCKS: usize = 64;
 
 struct Client {
     vqe: bool,
+    wake: bool,
     tx: std::sync::mpsc::SyncSender<Arc<Vec<u8>>>,
 }
 
@@ -38,6 +41,7 @@ pub struct Hub {
     position: u64,
     clients: Vec<Client>,
     muted: bool,
+    pub spotter: Option<spotter::Worker>,
     pub level_db: f32,
 }
 
@@ -92,13 +96,14 @@ impl Hub {
             position: 0,
             clients: Vec::new(),
             muted: false,
+            spotter: None,
             level_db: -120.0,
         }
     }
 
     /// Appends samples. While the microphones are muted the stream carries silence: no private
     /// audio leaves maind even if the hardware switch does not cut the signal completely.
-    fn push(&mut self, samples: &[i16], bnr: &[i16], playback: bool) {
+    fn push(&mut self, samples: &[i16], bnr: &[i16], playback: bool, wake: Wake) {
         let silence;
         let samples = if self.muted {
             silence = vec![0i16; samples.len()];
@@ -128,12 +133,19 @@ impl Hub {
         }
         let mut mono = None;
         let mut vqe = None;
+        let mut with_wake = None;
         // Only encode each requested format once, never wait on a slow client.
+        let mut lost_listener = false;
         self.clients.retain(|c| {
             let bytes = if c.vqe {
-                vqe.get_or_insert_with(|| {
+                let cache = if c.wake { &mut with_wake } else { &mut vqe };
+                cache.get_or_insert_with(|| {
                     Arc::new(ls_ipc::voice::Block::encode(
-                        samples, bnr, playback, self.muted,
+                        samples,
+                        bnr,
+                        playback,
+                        self.muted,
+                        if c.wake { wake } else { Wake::default() },
                     ))
                 })
             } else {
@@ -141,14 +153,27 @@ impl Hub {
                     Arc::new(samples.iter().flat_map(|s| s.to_le_bytes()).collect())
                 })
             };
-            c.tx.try_send(bytes.clone()).is_ok()
+            let sent = c.tx.try_send(bytes.clone()).is_ok();
+            lost_listener |= c.wake && !sent;
+            sent
         });
+        if lost_listener && !self.clients.iter().any(|c| c.wake) {
+            if let Some(worker) = &self.spotter {
+                worker.reset();
+            }
+        }
     }
 
     /// Registers a client, sending the header and `history_ms` of pre-roll.
     /// The socket is written by the client's own thread through a bounded queue, so socket IO
     /// never happens under the hub lock and a stalled reader cannot delay capture.
-    pub fn attach(&mut self, c: UnixStream, history_ms: u64, vqe: bool) -> std::io::Result<()> {
+    pub fn attach(
+        &mut self,
+        c: UnixStream,
+        history_ms: u64,
+        vqe: bool,
+        wake: bool,
+    ) -> std::io::Result<()> {
         let n =
             ((history_ms.saturating_mul(self.rate as u64) / 1000) as usize).min(self.history.len());
         let start = self.position - n as u64;
@@ -177,7 +202,7 @@ impl Hub {
                 }
                 let _ = c.shutdown(std::net::Shutdown::Both);
             })?;
-        self.clients.push(Client { tx, vqe });
+        self.clients.push(Client { tx, vqe, wake });
         Ok(())
     }
 
@@ -186,12 +211,18 @@ impl Hub {
     pub fn set_muted(&mut self, muted: bool) {
         if muted && !self.muted {
             self.history.clear();
+            if let Some(worker) = &self.spotter {
+                worker.reset();
+            }
         }
         self.muted = muted;
     }
 
     /// Disconnects every client (their writer threads end when the queue closes).
     pub fn drop_clients(&mut self) {
+        if let Some(worker) = &self.spotter {
+            worker.reset();
+        }
         self.clients.clear();
         self.history.clear();
     }
@@ -225,7 +256,8 @@ pub fn serve(path: &Path, hub: Arc<Mutex<Hub>>, allow_vqe: bool) -> std::io::Res
                     let history_ms = request["history_ms"].as_u64().unwrap_or(0);
                     let vqe = allow_vqe && request["vqe"] == 1 && history_ms == 0;
                     let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
-                    if let Err(e) = hub.lock().unwrap().attach(conn, history_ms, vqe) {
+                    let wake = vqe && request["wake"] == true;
+                    if let Err(e) = hub.lock().unwrap().attach(conn, history_ms, vqe, wake) {
                         log::warn!("voice client: {e}");
                     }
                 });
@@ -488,7 +520,14 @@ fn run(
             };
             let mut h = hub.lock().unwrap();
             let playback = !h.muted && playback_tail > 0;
-            h.push(&out, &bnr, playback);
+            let mut wake = Wake::default();
+            if let Some(worker) = &h.spotter {
+                wake.word = worker.word;
+                wake.confirmed = !h.muted
+                    && h.clients.iter().any(|c| c.wake)
+                    && worker.feed(&out, &bnr, engine.output(OutputKind::RawMainMic));
+            }
+            h.push(&out, &bnr, playback, wake);
             let mut st = status.lock().unwrap();
             st.position = h.position();
             st.clients = h.clients();
@@ -530,7 +569,7 @@ mod tests {
         serve(&path, hub.clone(), true).unwrap();
         hub.lock()
             .unwrap()
-            .push(&(0..100).collect::<Vec<i16>>(), &[], false);
+            .push(&(0..100).collect::<Vec<i16>>(), &[], false, Wake::default());
 
         let mut c = UnixStream::connect(&path).unwrap();
         c.write_all(b"{\"history_ms\": 2}\n").unwrap(); // 2 ms = 32 samples
@@ -546,7 +585,9 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        hub.lock().unwrap().push(&[1000, 1001], &[], false);
+        hub.lock()
+            .unwrap()
+            .push(&[1000, 1001], &[], false, Wake::default());
         let mut pcm = vec![0u8; 34 * 2];
         r.read_exact(&mut pcm).unwrap();
         let s: Vec<i16> = pcm
@@ -559,20 +600,44 @@ mod tests {
     }
 
     #[test]
+    fn only_subscribed_live_clients_receive_spotter_decisions() {
+        let mut h = Hub::new(16000, 1);
+        let mut attach = |wake| {
+            let (c, r) = UnixStream::pair().unwrap();
+            h.attach(c, 0, true, wake).unwrap();
+            let mut reader = BufReader::new(r);
+            reader.read_line(&mut String::new()).unwrap();
+            reader
+        };
+        let mut legacy = attach(false);
+        let mut assistant = attach(true);
+        let wake = Wake {
+            word: ls_ipc::voice::WakeWord::Alisa,
+            confirmed: true,
+        };
+        h.push(&[1], &[2], false, wake);
+        let read = |r: &mut BufReader<UnixStream>| ls_ipc::voice::Block::read(r, true).unwrap();
+        let mut block = read(&mut assistant);
+        assert_eq!(block.wake, wake);
+        block.wake = Wake::default();
+        assert_eq!(read(&mut legacy), block);
+    }
+
+    #[test]
     fn dual_client_is_live_only_and_mute_covers_both_outputs() {
         let mut h = Hub::new(16000, 1);
         let (c, r) = UnixStream::pair().unwrap();
-        h.push(&[1, 2], &[3, 4], true);
-        h.attach(c, 0, true).unwrap();
+        h.push(&[1, 2], &[3, 4], true, Wake::default());
+        h.attach(c, 0, true, false).unwrap();
         let mut r = BufReader::new(r);
         let mut hdr = String::new();
         r.read_line(&mut hdr).unwrap();
         assert!(hdr.contains("vqe1"));
-        h.push(&[5, 6], &[7, 8], true);
+        h.push(&[5, 6], &[7, 8], true, Wake::default());
         let b = ls_ipc::voice::Block::read(&mut r, true).unwrap();
         assert_eq!((b.omni, b.bnr, b.playback), (vec![5, 6], vec![7, 8], true));
         h.set_muted(true);
-        h.push(&[1, 2], &[3, 4], true);
+        h.push(&[1, 2], &[3, 4], true, Wake::default());
         let b = ls_ipc::voice::Block::read(&mut r, true).unwrap();
         assert!(b.muted && b.bnr.is_empty() && !b.playback);
         assert_eq!(b.omni, [0, 0]);
@@ -583,13 +648,13 @@ mod tests {
     #[test]
     fn mute_wipes_history() {
         let mut h = Hub::new(16000, 2);
-        h.push(&[1000; 1600], &[], false);
+        h.push(&[1000; 1600], &[], false, Wake::default());
         h.set_muted(true);
-        h.push(&[1000; 320], &[], false);
+        h.push(&[1000; 320], &[], false, Wake::default());
         assert!(h.history.iter().all(|&s| s == 0));
         assert_eq!(h.history.len(), 320);
         h.set_muted(false);
-        h.push(&[1000; 160], &[], false);
+        h.push(&[1000; 160], &[], false, Wake::default());
         h.drop_clients();
         assert!(h.history.is_empty());
     }
