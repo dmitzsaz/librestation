@@ -7,6 +7,7 @@ members = [
     "crates/ls-hal",
     "crates/ls-vqe",
     "crates/ls-wake",
+    "crates/ls-wifi",
     "daemons/maind",
     "daemons/ambilightd",
     "daemons/mediad",
@@ -18,6 +19,7 @@ members = [
     "daemons/lsctl",
     "daemons/bled",
     "daemons/radiod",
+    "daemons/httpd",
 ]
 
 [workspace.package]
@@ -38,6 +40,7 @@ ls-mcp = { path = "crates/ls-mcp" }
 ls-hal = { path = "crates/ls-hal" }
 ls-vqe = { path = "crates/ls-vqe" }
 ls-wake = { path = "crates/ls-wake" }
+ls-wifi = { path = "crates/ls-wifi" }
 
 [profile.release]
 opt-level = "s"

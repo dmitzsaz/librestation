@@ -2,4 +2,7 @@ ls-maind
 ambilightd
 mediad
 tidal-adapter
+airplay-adapter
+auvren-adapter
 llmd
+ls-httpd

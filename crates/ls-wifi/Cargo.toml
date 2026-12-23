@@ -1,0 +1,9 @@
+[package]
+name = "ls-wifi"
+description = "Client for Orion's wpa_supplicant: status, scan, saved networks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
