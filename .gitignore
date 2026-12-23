@@ -29,3 +29,4 @@ __pycache__/
 /crates/ls-wake/src/bin/
 # Project notes for local use (and agents); not published yet.
 README.md
+!/README.md
