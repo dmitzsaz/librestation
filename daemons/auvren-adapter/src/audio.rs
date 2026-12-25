@@ -2,11 +2,11 @@
 //! bounded PCM queue and one speaker writer. A stalled NAS cannot block the
 //! control loop, hold the speaker open on stop, or start a superseded song.
 
-use super::{artwork, error, Event, File, Msg};
+use super::{error, Cover, Event, File, Msg};
 use crate::PlayState;
 use ls_hal::alsa::{self, Direction, Pcm};
+use ls_media::artwork;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::net::IpAddr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::Duration;
@@ -14,7 +14,8 @@ use symphonia::core::common::Limit;
 use symphonia::core::formats::{probe::Hint, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::{Metadata, MetadataOptions, StandardVisualKey, Visual};
-fn embedded(mut metadata: Metadata<'_>) -> Option<(&'static str, Box<[u8]>)> {
+
+fn embedded(mut metadata: Metadata<'_>) -> Option<Box<[u8]>> {
     let mut fallback = None;
     loop {
         let rev = metadata.current()?;
@@ -24,11 +25,11 @@ fn embedded(mut metadata: Metadata<'_>) -> Option<(&'static str, Box<[u8]>)> {
             .iter()
             .chain(rev.per_track.iter().flat_map(|t| &t.metadata.visuals));
         for Visual { data, usage, .. } in pictures {
-            if let Some(mime) = artwork::image_type(data) {
+            if artwork::image_type(data).is_some() {
                 if *usage == Some(StandardVisualKey::FrontCover) {
-                    return Some((mime, data.clone()));
+                    return Some(data.clone());
                 }
-                fallback.get_or_insert_with(|| (mime, data.clone()));
+                fallback.get_or_insert_with(|| data.clone());
             }
         }
         if metadata.pop().is_none() {
@@ -145,7 +146,7 @@ fn decode(
     http: ureq::Agent,
     file: File,
     out: &SyncSender<Packet>,
-    picture: impl FnOnce(&'static str, Box<[u8]>),
+    picture: impl FnOnce(&[u8]),
 ) -> Result<(), String> {
     let source = Source {
         http,
@@ -163,8 +164,8 @@ fn decode(
             MetadataOptions::default().limit_visual_bytes(Limit::Maximum(artwork::MAX_BYTES)),
         )
         .map_err(|e| e.to_string())?;
-    if let Some((mime, bytes)) = embedded(format.metadata()) {
-        picture(mime, bytes);
+    if let Some(bytes) = embedded(format.metadata()) {
+        picture(&bytes);
     }
     let track = format
         .default_track(TrackType::Audio)
@@ -218,6 +219,8 @@ pub(super) struct Start {
     pub controls: Receiver<String>,
 }
 
+/// Leads to mediad through the ALSA configuration of the service.
+const PCM: &str = "default";
 const POLL: Duration = Duration::from_millis(20);
 
 enum Output {
@@ -276,7 +279,7 @@ impl Output {
 fn play(
     start: Start,
     blocks: Receiver<Packet>,
-    pcm: Option<&str>,
+    audible: bool,
     tx: &Sender<Msg>,
 ) -> Result<(), String> {
     let mut output: Option<Output> = None;
@@ -334,12 +337,12 @@ fn play(
         let channels = block.channels as usize;
         let count = (block.rate / 50) as usize * channels;
         let end = (offset + count).min(block.samples.len());
-        let frames = if let Some(name) = pcm {
+        let frames = if audible {
             if output.as_ref().is_none_or(|o| !o.matches(block)) {
                 if let Some(mut out) = output.take() {
                     out.drain()?;
                 }
-                output = Some(Output::open(name, block)?);
+                output = Some(Output::open(PCM, block)?);
             }
             output
                 .as_mut()
@@ -361,7 +364,7 @@ fn play(
             reported = Some(position);
         }
         let elapsed = Duration::from_secs_f64(frames as f64 / block.rate as f64);
-        if pcm.is_none() {
+        if !audible {
             thread::sleep(elapsed);
         }
         position += elapsed;
@@ -374,8 +377,7 @@ fn play(
 
 pub(super) fn spawn(
     http: ureq::Agent,
-    pcm: Option<String>,
-    artwork_ip: IpAddr,
+    audible: bool,
     tx: Sender<Msg>,
 ) -> (Sender<Start>, thread::JoinHandle<()>) {
     let (jobs, queue) = mpsc::channel::<Start>();
@@ -383,11 +385,11 @@ pub(super) fn spawn(
     let events = tx.clone();
     thread::spawn(move || {
         for (rid, file, out) in decode_rx {
-            let picture = |mime, bytes| match artwork::Artwork::publish(artwork_ip, mime, bytes) {
-                Ok(art) => {
-                    let _ = events.send(Msg::Auvren(Event::Artwork(rid, art)));
+            let picture = |bytes: &[u8]| match Cover::save(rid, bytes) {
+                Ok(cover) => {
+                    let _ = events.send(Msg::Auvren(Event::Cover(rid, cover)));
                 }
-                Err(e) => log::warn!("Auvren artwork: {e}"),
+                Err(e) => log::warn!("Auvren cover: {e}"),
             };
             if let Err(e) = decode(http.clone(), file, &out, picture) {
                 let _ = out.send(Err(e));
@@ -401,7 +403,7 @@ pub(super) fn spawn(
             if decode_tx.send((rid, start.file.clone(), out)).is_err() {
                 break;
             }
-            if let Err(e) = play(start, blocks, pcm.as_deref(), &tx) {
+            if let Err(e) = play(start, blocks, audible, &tx) {
                 let _ = tx.send(Msg::Auvren(Event::Failed(rid, error("unavailable", e))));
             }
         }
@@ -450,7 +452,7 @@ mod tests {
             ureq::Agent::config_builder().proxy(None).build().into(),
             file,
             &tx,
-            |_, _| {},
+            |_| {},
         )
         .unwrap();
         drop(tx);

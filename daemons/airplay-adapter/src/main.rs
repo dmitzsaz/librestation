@@ -1,5 +1,5 @@
 //! AirPlay 2 is a transient player. The sender owns the queue. Only the worker
-//! touches Shairport, its D-Bus interfaces and the cover cache.
+//! touches Shairport and its D-Bus interfaces.
 mod backend;
 
 use ls_hal::{HwMode, OutputPolicy};
@@ -9,7 +9,6 @@ use ls_media::{Metadata, PlayState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
@@ -24,7 +23,6 @@ enum Msg {
     Volume(u64, u8),
 }
 pub const ID: &str = "airplay";
-const DUCK: &str = "LS Duck AirPlay Playback Volume";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -33,7 +31,6 @@ pub struct Config {
     outputs: OutputPolicy,
     pub enabled: bool,
     name: String,
-    artwork_ip: IpAddr,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -50,7 +47,6 @@ impl Default for Config {
             outputs: OutputPolicy::default(),
             enabled: false,
             name: "LibreStation".into(),
-            artwork_ip: Ipv4Addr::LOCALHOST.into(),
         }
     }
 }
@@ -58,7 +54,6 @@ impl Default for Config {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Status {
     ready: bool,
-    shared_output: bool,
     error: Option<String>,
     session: Option<Session>,
 }
@@ -313,17 +308,11 @@ impl Adapter {
             return;
         };
         if register {
-            let duck = self
-                .cfg
-                .outputs
-                .mixer
-                .then(|| json!({"control":DUCK,"max":255}));
             if let Err(e) = self.media.call_on(
                 g,
                 "player.register",
                 json!({
-                    "player":ID, "duck":duck, "transient":true, "handoff":"stop",
-                    "shared_output":receiver.status.shared_output,
+                    "player":ID, "transient":true, "handoff":"stop",
                     "caps":["play","pause","stop","next","previous","repeat","shuffle"]
                 }),
             ) {

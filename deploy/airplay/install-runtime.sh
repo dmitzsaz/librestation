@@ -10,7 +10,6 @@ gzip -dc "$pkg" | ssh -o BatchMode=yes "$@" "set -eu
   cd /data/librestation
   umask 077
   test -x /data/local/opt/tidal-connect/lib/ld-musl-aarch64.so.1
-  test -s /data/local/opt/tidal-connect/etc/asound.conf
   tmp=airplay-upload-\$\$
   mkdir \"\$tmp\"
   trap 'rm -rf \"\$tmp\"' EXIT

@@ -135,9 +135,7 @@ fn search_revalidate_stream_and_control() {
     let config = dir.path().join("config.json");
     std::fs::write(
         &config,
-        json!({"mode":"sim","outputs":{"audio":true},
-        "url":url,"pcm":"invalid-in-sim"})
-        .to_string(),
+        json!({"mode":"sim","outputs":{"audio":true},"url":url}).to_string(),
     )
     .unwrap();
     let timeout = Duration::from_secs(5);
@@ -208,17 +206,20 @@ fn search_revalidate_stream_and_control() {
             thread::sleep(Duration::from_millis(10));
         }
     };
-    let token = call("focus.acquire", json!({"app":"test"}));
+    let token = call("focus.acquire", json!({"app":"test","mode":"pause"}));
     let paused = wait("paused");
     let url = paused["players"][0]["metadata"]["art_url"]
         .as_str()
         .unwrap();
-    assert!(url.starts_with("http://127.0.0.1:"));
+    assert!(url.starts_with("http://"), "{url}");
     let mut now = played["now"].clone();
     now["image"] = json!(url);
     assert_eq!(paused["item"], now);
     assert_eq!(paused["context"], now);
-    assert_eq!(call("music.get", json!({"ref":"current"})), now);
+    assert_eq!(
+        call("music.get", json!({"ref":"current"})),
+        found["top_hit"]
+    );
     let http: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
     let mut response = http.get(url).call().unwrap();
     assert_eq!(response.headers()["content-type"], "image/jpeg");

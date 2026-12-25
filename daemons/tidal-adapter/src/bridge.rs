@@ -129,8 +129,6 @@ pub struct Bridge {
     next_request: i64,
     /// Forward the app's volume slider to the global volume (receiver started with `--volume off`).
     pub forward_app_volume: bool,
-    pub duck_control: Option<String>,
-    pub shared_output: bool,
     /// Latest player state/position/metadata sent to mediad, replayed when mediad reconnects.
     player: serde_json::Map<String, Value>,
     /// Latest global volume from mediad (`media.volume`), sent to every new receiver connection.
@@ -188,12 +186,10 @@ pub fn metadata(media_info: &Value) -> Value {
 }
 
 impl Bridge {
-    pub fn new(forward_app_volume: bool, duck_control: Option<String>) -> Self {
+    pub fn new(forward_app_volume: bool) -> Self {
         Bridge {
             next_request: 1,
             forward_app_volume,
-            duck_control,
-            shared_output: false,
             player: Default::default(),
             volume: None,
             caps: Caps::Down,
@@ -211,11 +207,8 @@ impl Bridge {
 
     /// Registration sent whenever mediad (re)connects or the provider's state changes.
     pub fn register(&self) -> Action {
-        let mut p = json!({ "player": PLAYER, "handoff":"pause", "shared_output": self.shared_output,
+        let mut p = json!({ "player": PLAYER, "handoff":"pause",
             "caps": ["play", "pause", "stop", "next", "previous"] });
-        if let Some(c) = &self.duck_control {
-            p["duck"] = json!({ "control": c, "max": 255 });
-        }
         p["provider"] = match &self.caps {
             Caps::Ready { kinds, features } => {
                 // Expand receiver capability groups into individual player commands.
@@ -747,7 +740,7 @@ mod tests {
 
     #[test]
     fn grants_resources_and_maps_status() {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         let a = b.on_tcng(&json!({"command": "requestResources"}));
         assert!(matches!(&a[0], Action::Tcng(v) if v["command"] == "grantResources"));
         let a = b.on_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PLAYING", "progress": 1200, "duration": 5000}));
@@ -766,7 +759,7 @@ mod tests {
 
     #[test]
     fn idle_drops_the_current_item_paused_keeps_it() {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         let a = b.on_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PAUSED", "progress": 7}));
         assert_eq!(
             a,
@@ -790,7 +783,7 @@ mod tests {
 
     #[test]
     fn replays_state_after_reconnects() {
-        let mut b = Bridge::new(true, None);
+        let mut b = Bridge::new(true);
         b.on_tcng(&json!({"command": "notifyPlayerStatusChanged", "playerState": "PLAYING", "progress": 5}));
         b.on_tcng(
             &json!({"command": "notifyMediaChanged", "mediaInfo": {"metadata": {"title": "T"}}}),
@@ -843,7 +836,7 @@ mod tests {
 
     #[test]
     fn advertises_supported_library_and_queue_operations() {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         b.caps = Caps::Ready {
             kinds: json!(["track"]),
             features: json!(["queue", "list", "play"]),
@@ -856,7 +849,7 @@ mod tests {
 
     /// Bridge with a receiver that answered getCapabilities.
     fn ready() -> Bridge {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         let up = tcng(&b.on_tcng_up(t()));
         let (id, status) = (
             up[0]["requestId"].as_i64().unwrap(),
@@ -881,7 +874,7 @@ mod tests {
 
     #[test]
     fn reconnect_learns_what_plays_from_get_status() {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         let now = t();
         let status = tcng(&b.on_tcng_up(now))[1]["requestId"].as_i64().unwrap();
         // A local queue plays: source/app from the answer…
@@ -900,7 +893,7 @@ mod tests {
 
     #[test]
     fn late_status_cannot_overwrite_a_newer_session_notification() {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         let status = tcng(&b.on_tcng_up(t()))[1]["requestId"].clone();
         b.on_tcng(&json!({"command":"notifySessionState","state":2,"appInfo":{"appName":"Phone"}}));
         let a = b.on_tcng(&json!({"command":"notifyCommandResult","requestId":status,
@@ -911,7 +904,7 @@ mod tests {
 
     #[test]
     fn slow_start_accepts_late_answers_once_and_enables_music() {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         let now = t();
         let up = tcng(&b.on_tcng_up(now));
         assert!(b.tick(now + Duration::from_millis(1999)).is_empty());
@@ -941,7 +934,7 @@ mod tests {
 
     #[test]
     fn discovery_backs_off_and_stops_on_disconnect() {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         let mut now = t();
         let up = tcng(&b.on_tcng_up(now));
         let id = &up[0]["requestId"];
@@ -968,7 +961,7 @@ mod tests {
 
     #[test]
     fn capabilities_probe_and_old_receiver() {
-        let mut b = Bridge::new(false, None);
+        let mut b = Bridge::new(false);
         assert_eq!(b.register_params()["provider"]["status"], "down");
         let now = t();
         let up = tcng(&b.on_tcng_up(now));
@@ -1233,7 +1226,7 @@ mod tests {
 
     #[test]
     fn commands_and_volume() {
-        let mut b = Bridge::new(true, Some("LS Duck TIDAL Playback Volume".into()));
+        let mut b = Bridge::new(true);
         let a = b.on_mediad(
             "player.command",
             &json!({"player": "tidal", "cmd": "next"}),
@@ -1267,8 +1260,5 @@ mod tests {
         );
         let a = b.on_mediad("media.volume", &json!({"level": 30, "muted": false}), t());
         assert!(matches!(&a[0], Action::Tcng(v) if v["volume"]["level"] == json!(0.3)));
-        assert!(
-            matches!(b.register(), Action::Mediad { params, .. } if params["duck"]["control"] == "LS Duck TIDAL Playback Volume")
-        );
     }
 }

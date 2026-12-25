@@ -6,8 +6,7 @@
 //! It also serves the `tidal` music provider of mediad (`music.*`) through
 //! the receiver's music commands, when the receiver has them (`getCapabilities`).
 //!
-//! Usage: `tidal-adapter [--socket /tmp/tisoc-controller] [--forward-app-volume]
-//!                       [--duck-control "LS Duck TIDAL Playback Volume"] [--shared-output]`
+//! Usage: `tidal-adapter [--socket /tmp/tisoc-controller] [--forward-app-volume]`
 
 mod bridge;
 mod receiver;
@@ -124,11 +123,7 @@ fn main() {
             .cloned()
     };
     let path = arg("--socket").unwrap_or_else(|| "/tmp/tisoc-controller".into());
-    let mut bridge = Bridge::new(
-        args.iter().any(|a| a == "--forward-app-volume"),
-        arg("--duck-control"),
-    );
-    bridge.shared_output = args.iter().any(|a| a == "--shared-output");
+    let mut bridge = Bridge::new(args.iter().any(|a| a == "--forward-app-volume"));
 
     let (tx, rx) = mpsc::channel();
     let writer: Writer = Arc::new(Mutex::new(None));

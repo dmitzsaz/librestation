@@ -252,6 +252,11 @@ pub fn run_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/run/librestation"))
 }
 
+/// Local pictures a player names in `metadata.art_url`. mediad serves them.
+pub fn covers_dir(player: &str) -> PathBuf {
+    run_dir().join("covers").join(player)
+}
+
 /// Well-known socket of a service (`maind`, `mediad`, ...).
 pub fn socket_path(service: &str) -> PathBuf {
     run_dir().join(format!("{service}.sock"))

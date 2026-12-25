@@ -2,8 +2,7 @@
 //!
 //! On Orion `Master Playback Volume` (0..255) is a user control created by `hardvold`, which
 //! maps it onto the ACM8625 amplifiers (`/etc/hardvold.config`). Writing `Master` is therefore
-//! enough to change the global volume. Stream-level ducking uses `softvol` controls that our
-//! own `asound.conf` adds in front of `speakers`.
+//! enough to change the global volume.
 //!
 //! The first implementation shells out to BusyBox-independent `amixer` (present in the
 //! firmware); it keeps libasound out of the daemon until the ctl ABI is wired up.
@@ -165,7 +164,7 @@ impl Mixer for CtlMixer {
     fn set(&mut self, control: &str, value: i64) -> std::io::Result<()> {
         let mut v = Self::value(control)?;
         // Read first so channels beyond the first keep the same layout, then set them all
-        // (stereo softvol controls have two; extra entries are ignored by the kernel).
+        // (stereo controls have two; extra entries are ignored by the kernel).
         self.ioctl(ELEM_READ, &mut v)
             .map_err(|e| std::io::Error::new(e.kind(), format!("read {control}: {e}")))?;
         v.value[..2].fill(value);

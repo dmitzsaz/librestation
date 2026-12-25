@@ -55,8 +55,8 @@ changes to these targets since mediad started. `analyzer_available` means
 that a compatible capture service is connected. Muting the microphones
 pauses learning and keeps the last targets in memory.
 
-The state is null and the endpoint returns 409 when the music output is
-disabled, the profile is invalid, or neither an analyzer nor a learned curve
+The state is null and the endpoint returns 409 when mediad runs
+without speakers, the profile is invalid, or neither an analyzer nor a learned curve
 is available. If the analyzer disconnects before the first update, a PUT
 can still turn off a saved enabled switch and returns null. A broken switch
 file defaults to off. Invalid PUT fields return 422. See

@@ -65,9 +65,7 @@ def check(stack, root):
 
     config = {
         "mode": "device",
-        "outputs": {"audio": True},
         "music_output": {
-            "model": "orion",
             "pcm": "unconfigured-test-sink",
             "profile_dir": str(root),
             "state_file": str(root / "switch"),
@@ -145,15 +143,12 @@ def check(stack, root):
 
     player = peer("mediad")
     caps = ["pause", "play"]
-    player("player.register", player="tidal", caps=caps)
-    player("player.register", player="demo", caps=caps, shared_output=True)
-    for name in ("tidal", "demo"):
-        player("player.update", player=name, state="playing")
+    player("player.register", player="demo", caps=caps)
+    player("player.update", player="demo", state="playing")
+    # The output gets quieter for a voice, the player goes on.
     token = player("focus.acquire", app="test", mode="duck")["token"]
-    players = player("media.status")["players"]
-    assert [p["id"] for p in players if p["paused_by_focus"]] == ["tidal"], players
+    assert not player("media.status")["players"][0]["paused_by_focus"]
     player("focus.release", token=token)
-    player("player.unregister", player="tidal")
     token = player("focus.acquire", app="test", mode="pause")["token"]
     assert player("media.status")["players"][0]["paused_by_focus"]
     player("focus.release", token=token)

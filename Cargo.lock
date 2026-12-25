@@ -1790,7 +1790,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "ureq",
 ]
 
 [[package]]
@@ -1913,6 +1912,7 @@ dependencies = [
 name = "mediad"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libloading",
  "log",
  "ls-hal",

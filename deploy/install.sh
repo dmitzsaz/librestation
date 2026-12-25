@@ -4,12 +4,18 @@
 # something differs; back to stock: deploy/rollback.sh). Restarts nothing that already runs.
 # Requires the release build:
 #   cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36 --workspace
+# and the ALSA plugin that takes the music of the players to mediad (deploy/alsa/room/ROOM.md):
+#   deploy/alsa/room/build.sh target/room
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=$ROOT/target/aarch64-unknown-linux-gnu/release
 # Usage: deploy/install.sh <ssh target>, e.g. root@<station> (port and key from your ssh config).
+ROOM=$ROOT/target/room
+for f in music-musl.so music-gnu.so auvren.conf; do
+  [ -s "$ROOM/$f" ] || { echo "$ROOM/$f is missing: run deploy/alsa/room/build.sh target/room" >&2; exit 1; }
+done
 SSH="ssh -o BatchMode=yes ${1:?usage: $0 <ssh target, e.g. root@station>}"
-$SSH 'mkdir -p /data/librestation/bin /data/librestation/etc /data/librestation/init /data/librestation/var /data/librestation/wakeword'
+$SSH 'mkdir -p /data/librestation/bin /data/librestation/etc /data/librestation/init /data/librestation/var /data/librestation/wakeword /data/librestation/room'
 
 # put <local file> <remote path> [mode] [seed] skips existing files in seed mode.
 # Otherwise it uploads to a private file beside the target, checks the MD5, then
@@ -45,6 +51,17 @@ done
 for f in supervise.sh adb-up.sh S41ls-bled S96librestation llmd-proxy.sh enable.sh rollback.sh; do
   put "$ROOT/deploy/init/$f" "/data/librestation/init/$f" 755
 done
+room=/data/librestation/room
+put "$ROOM/music-musl.so" "$room/music-musl.so" 755
+put "$ROOM/music-gnu.so" "$room/music-gnu.so" 755
+put "$ROOM/auvren.conf" "$room/auvren.conf"
+put "$ROOT/deploy/alsa/room/players.conf" "$room/players.conf"
+put "$ROOT/deploy/airplay/shairport-sync.conf" "$room/shairport-sync.conf"
+# The TIDAL receiver reads its own file. Keep the one it was installed with.
+$SSH 'cd /data/local/opt/tidal-connect/etc 2>/dev/null || exit 0
+  cmp -s /data/librestation/room/players.conf asound.conf && exit 0
+  [ -e asound.conf.orig ] || [ ! -e asound.conf ] || cp -p asound.conf asound.conf.orig
+  cp /data/librestation/room/players.conf asound.conf.new && mv -f asound.conf.new asound.conf'
 # A public checkout seeds missing files only. It must not replace a personalised
 # model on the device or leave its verifier pointing at different weights.
 wake=/data/librestation/wakeword

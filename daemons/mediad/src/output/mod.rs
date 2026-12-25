@@ -1,4 +1,4 @@
-//! Optional shared music output. PCM never passes through the JSON event loop.
+//! The one way of all music to the speakers. PCM never passes through the JSON event loop.
 mod dsp;
 mod rate;
 mod stream;
@@ -16,12 +16,29 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub model: String,
     pub pcm: String,
+    /// How much quieter the music gets while the assistant speaks.
+    pub duck_db: f64,
+    pub duck_ramp_ms: u64,
+    /// Room correction: the speaker, its measured profiles and the saved switch.
+    pub model: String,
     pub profile_dir: PathBuf,
     pub state_file: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pcm: "speakers".into(),
+            duck_db: -20.,
+            duck_ramp_ms: 300,
+            model: "orion".into(),
+            profile_dir: "/data/librestation/etc/room".into(),
+            state_file: "/data/librestation/var/room-enabled".into(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -34,6 +51,8 @@ struct Capture {
 
 pub struct Output {
     state_file: PathBuf,
+    /// Gain of the music under a `duck` focus.
+    ducked: f64,
     profile: Option<Arc<Profile>>,
     settings: Arc<Mutex<Settings>>,
     capture: Option<u64>,
@@ -46,7 +65,7 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn start(config: Config, ramp_ms: u64) -> Result<Self, String> {
+    pub fn start(config: Config) -> Result<Self, String> {
         if config.pcm.is_empty() {
             return Err("empty output PCM".into());
         }
@@ -69,12 +88,13 @@ impl Output {
             };
         let settings = Arc::new(Mutex::new(Settings {
             enabled,
-            ramp_ms,
+            ramp_ms: config.duck_ramp_ms,
             ..Settings::default()
         }));
         stream::serve(config.pcm, profile.clone(), settings.clone()).map_err(|e| e.to_string())?;
         Ok(Self {
             state_file: config.state_file,
+            ducked: 10f64.powf(config.duck_db.min(0.) / 20.),
             profile,
             settings,
             capture: None,
@@ -180,7 +200,7 @@ impl Output {
         let on = {
             let mut s = self.settings.lock().unwrap();
             s.duck = if matches!(focus, Some(FocusMode::Duck)) {
-                10f64.powf(2. * (coord.duck_fraction as f64 - 1.))
+                self.ducked
             } else {
                 1.
             };
@@ -193,12 +213,7 @@ impl Output {
             .filter(|&n| n > 0);
         let requested = coord
             .active()
-            .filter(|p| {
-                on && self.ready
-                    && focus.is_none()
-                    && p.state == PlayState::Playing
-                    && p.policy.shared_output
-            })
+            .filter(|p| on && self.ready && focus.is_none() && p.state == PlayState::Playing)
             .zip(level)
             .map(|(p, level)| (p.client, p.played_seq, level));
         if requested != self.measuring {

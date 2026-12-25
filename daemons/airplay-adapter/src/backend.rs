@@ -2,12 +2,7 @@
 //! maps NQPTP's shared memory and cannot follow a replacement clock itself.
 use super::{Command, Config, Metadata, Msg, PlayState, Session, Status};
 use futures_lite::{future::block_on, StreamExt};
-use ls_media::artwork::{self, Artwork};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -18,8 +13,9 @@ use zbus::blocking::{connection::Builder, fdo::DBusProxy, Connection};
 use zbus::zvariant::{OwnedValue, Value};
 
 const RUNTIME: &str = "/data/librestation/airplay";
-const MUSIC: &str = "/data/librestation/room";
-const COVERS: &str = "/run/librestation/airplay-covers";
+/// The way of the music to mediad and the receiver's settings for it.
+const ALSA: &str = "/data/librestation/room/players.conf";
+const RECEIVER: &str = "/data/librestation/room/shairport-sync.conf";
 const BUS: &str = "unix:path=/run/dbus/tidal_bus";
 const SERVICE: &str = "org.gnome.ShairportSync.LibreStation";
 const PATH: &str = "/org/gnome/ShairportSync";
@@ -35,12 +31,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Helper(Child);
 
 impl Helper {
-    fn spawn(program: &str, args: &[&str], alsa: &Path) -> Result<Self> {
+    fn spawn(program: &str, args: &[&str]) -> Result<Self> {
         let mut cmd = Process::new(Path::new(RUNTIME).join(program));
         cmd.args(args)
             .stdin(Stdio::null())
             .env("DBUS_SYSTEM_BUS_ADDRESS", BUS)
-            .env("ALSA_CONFIG_PATH", alsa);
+            .env("ALSA_CONFIG_PATH", ALSA);
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -218,28 +214,6 @@ fn session(mut props: Properties) -> Option<Session> {
     })
 }
 
-fn publish(ip: IpAddr, uri: &str) -> Option<Artwork> {
-    // Accept only Shairport's own flat cache, never a sender-selected path.
-    let path = Path::new(uri.strip_prefix("file://")?);
-    if path.parent()? != Path::new(COVERS) || !path.file_name()?.to_str()?.starts_with("cover-") {
-        return None;
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = vec![];
-    file.take(artwork::MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let mime = artwork::image_type(&bytes)?;
-    Artwork::publish(ip, mime, bytes.into_boxed_slice()).ok()
-}
-
 fn run(
     cfg: &Config,
     epoch: u64,
@@ -250,13 +224,6 @@ fn run(
     if !super::valid_name(&cfg.name) {
         return Err("airplay.name must be a literal name of 1..50 bytes".into());
     }
-    if cfg.artwork_ip.is_unspecified() || cfg.artwork_ip.is_multicast() {
-        return Err("airplay.artwork_ip must name one local address".into());
-    }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(COVERS)?;
     let bus = Builder::address(BUS)?
         .method_timeout(Duration::from_millis(800))
         .build()?;
@@ -264,29 +231,10 @@ fn run(
     if !dbus.name_has_owner("org.freedesktop.Avahi".try_into()?)? {
         return Err("waiting for Avahi".into());
     }
-    // Keep the receiver's rate policy and its ALSA path paired. The stock
-    // receiver config includes TIDAL's softvol and must stay independent.
-    let music = Path::new(MUSIC);
-    let shared_output =
-        music.join("players.conf").is_file() && music.join("shairport-sync.conf").is_file();
-    let (alsa, receiver) = if shared_output {
-        (music.join("players.conf"), MUSIC)
-    } else {
-        (Path::new(RUNTIME).join("asound.conf"), RUNTIME)
-    };
-    let mut clock = Helper::spawn("nqptp", &[], &alsa)?;
+    let mut clock = Helper::spawn("nqptp", &[])?;
     thread::sleep(Duration::from_millis(150));
     clock.check("nqptp")?;
-    let mut sps = Helper::spawn(
-        "shairport-sync",
-        &[
-            "-c",
-            &format!("{receiver}/shairport-sync.conf"),
-            "-a",
-            &cfg.name,
-        ],
-        &alsa,
-    )?;
+    let mut sps = Helper::spawn("shairport-sync", &["-c", RECEIVER, "-a", &cfg.name])?;
     let deadline = Instant::now() + Duration::from_secs(5);
     for service in [SERVICE, MPRIS] {
         while dbus
@@ -336,9 +284,6 @@ fn run(
     );
     log::info!("AirPlay 2 receiver ready: {}", cfg.name);
     let mut previous = Status::default();
-    // Cache misses too. An unsupported cover must not trigger repeated
-    // reads or publish attempts on every position update.
-    let mut cover: Option<(String, Option<Artwork>)> = None;
     loop {
         clock.check("nqptp")?;
         sps.check("shairport-sync")?;
@@ -348,28 +293,14 @@ fn run(
             sync_volume(&bus, level, current.is_some())?;
         }
         if let Some(s) = &mut current {
-            let uri = s.metadata.art_url.take();
-            if uri.as_ref() != cover.as_ref().map(|(key, _)| key) {
-                cover = uri.map(|uri| {
-                    let art = publish(cfg.artwork_ip, &uri);
-                    (uri, art)
-                });
-            }
-            s.metadata.art_url = cover
-                .as_ref()
-                .and_then(|(_, a)| a.as_ref())
-                .map(|a| a.url.clone());
             if s.state != PlayState::Buffering {
                 s.position_ms = position(&bus)
                     .unwrap_or_default()
                     .min(s.metadata.duration_ms.unwrap_or(u64::MAX));
             }
-        } else {
-            cover = None;
         }
         let status = Status {
             ready: true,
-            shared_output,
             session: current,
             error: None,
         };
@@ -504,17 +435,5 @@ mod tests {
         assert!(!accepts("Stopped"));
         assert!(!accepts("Playing")); // SETUP before the first frame
         assert!(accepts("Paused"));
-    }
-
-    #[test]
-    fn artwork_is_restricted_to_the_receiver_cache() {
-        let ip = std::net::Ipv4Addr::LOCALHOST.into();
-        for uri in [
-            "http://example.org/a.jpg",
-            "file:///etc/cover-a.jpg",
-            "file:///run/librestation/airplay-covers/../cover-a.jpg",
-        ] {
-            assert!(publish(ip, uri).is_none());
-        }
     }
 }

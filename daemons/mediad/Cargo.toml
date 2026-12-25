@@ -11,6 +11,7 @@ ls-hal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
+libc.workspace = true
 ls-media.workspace = true
 libloading.workspace = true
 

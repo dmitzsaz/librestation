@@ -34,7 +34,7 @@ pub struct OutputPolicy {
     pub ambient: bool,
     /// `/sys/class/backlight/fb*/brightness`.
     pub backlight: bool,
-    /// ALSA mixer writes (`Master`, ducking controls).
+    /// ALSA mixer writes (`Master`).
     pub mixer: bool,
     /// Sound through the speakers (assistant answers, earcons).
     pub audio: bool,

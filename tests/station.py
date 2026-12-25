@@ -112,15 +112,52 @@ def check_home_assistant(http, api, ha):
         changed(False)
 
 
+def check_cover(root, api, ipc):
+    # A player hands over a file. The link to it comes from mediad.
+    picture = b"\x89PNG\r\n\x1a\ncover"
+    covers = root / "covers" / "picture"
+    covers.mkdir(parents=True)
+    (covers / "1").write_bytes(picture)
+    player = ipc("mediad")
+
+    def call(method, **params):
+        send(player, id=1, method=method, params={"player": "picture", **params})
+        assert "result" in (reply := request(player)), reply
+
+    def cover():
+        shown, = (p for p in api("state")["media"]["players"] if p["id"] == "picture")
+        return shown["metadata"].get("art_url"), shown.get("item")
+
+    call("player.register", caps=[], transient=True)
+    call("player.update", state="playing", item={"title": "Song"},
+         metadata={"title": "Song", "art_url": f"file://{covers}/1"})
+    deadline = time.monotonic() + 3
+    while not (url := cover()[0]):
+        assert time.monotonic() < deadline, "no cover link"
+        time.sleep(0.02)
+    assert url.startswith("http://") and cover()[1] == {"title": "Song", "image": url}
+    with urlopen(url, timeout=3) as response:
+        assert response.headers["Content-Type"] == "image/png" and response.read() == picture
+    (root / "secret.png").write_bytes(picture)
+    call("player.update", metadata={"title": "Other", "art_url": f"file://{root}/secret.png"})
+    try:
+        urlopen(url, timeout=3)
+    except HTTPError as e:
+        assert e.code == 404
+    else:
+        raise AssertionError("an old cover is still served")
+    status = ipc("mediad")
+    send(status, id=1, method="media.status")
+    players = request(status)["result"]["players"]
+    assert [p["metadata"] for p in players if p["id"] == "picture"] == [{"title": "Other"}]
+    call("player.unregister")
+
+
 def check_music(api, ipc):
     # A transport-only player needs no catalog or streaming account.
     commands = {"seek": {"position_ms": 1200}, "restart": {},
                 "shuffle": {"on": True}, "repeat": {"mode": "one"}}
     player = ipc("mediad")
-    # The volume of the user is no stream to duck.
-    for duck in {"control": "Master Playback Volume", "max": 255}, {"control": "Stream", "max": 0}:
-        send(player, id=0, method="player.register", params={"player": "test", "caps": [], "duck": duck})
-        assert request(player)["error"]["code"] == -32602
     send(player, id=1, method="player.register", params={"player": "test", "caps": list(commands)})
     # Registration can send the current volume before the RPC reply.
     assert "result" in request(player)
@@ -263,6 +300,7 @@ def check(stack, root):
     check_location(http, api, config, cache)
     check_home_assistant(http, api, ha)
     check_music(api, ipc)
+    check_cover(root, api, ipc)
 
 
 if __name__ == "__main__":

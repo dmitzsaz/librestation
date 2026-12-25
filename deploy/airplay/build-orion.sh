@@ -24,7 +24,7 @@ trap 'limactl shell "$VM" -- rm -rf "$work"' EXIT
 for archive in shairport-sync.tgz nqptp.tgz; do
   limactl copy "$OUT/$archive" "$VM:$work/$archive"
 done
-for config in asound.conf shairport-sync.conf shairport-metadata.patch shairport-orion.patch \
+for config in shairport-metadata.patch shairport-orion.patch \
               shairport-startup.patch shairport-realtime.patch orion-setup.h test-setup.c; do
   limactl copy "$ROOT/deploy/airplay/$config" "$VM:$work/$config"
 done
@@ -70,7 +70,6 @@ for lib in libblkid.so.1 libconfig.so.15 libeconf.so.0 libgcrypt.so.20 libgio-2.
   libpcre2-8.so.0 libplist-2.0.so.4 libpopt.so.0 libuuid.so.1; do
   cp -L "$(awk -v name="$lib" '$1 == name {print $3}' dependencies)" "package/lib/$lib"
 done
-cp ./*.conf package/
 cd package
 tidal=/data/local/opt/tidal-connect/lib
 for name in shairport-sync nqptp; do

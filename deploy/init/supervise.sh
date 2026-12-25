@@ -32,15 +32,6 @@ if [ "$1" = "--stop" ]; then
   exit 0
 fi
 NAME=$1; shift
-# Advertise software ducking only for receivers routed through the PCM socket.
-ROOM=/data/librestation/room
-if [ "$NAME" = auvren-adapter ] && [ -s "$ROOM/auvren.conf" ]; then
-  export ALSA_CONFIG_PATH="$ROOM/auvren.conf"
-  set -- "$@" --shared-output
-elif [ "$NAME" = tidal-adapter ] && [ -s "$ROOM/players.conf" ] &&
-     cmp -s "$ROOM/players.conf" /data/local/opt/tidal-connect/etc/asound.conf; then
-  set -- "$@" --shared-output
-fi
 DIR=/data/librestation/log
 LOG=$DIR/$NAME.log
 MAX=1048576

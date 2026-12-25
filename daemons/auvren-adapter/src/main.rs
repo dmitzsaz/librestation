@@ -4,11 +4,11 @@ mod catalog;
 
 use ls_hal::{HwMode, OutputPolicy};
 use ls_ipc::{services, socket_path, Link, LinkEvent};
-use ls_media::{artwork, PlayState};
+use ls_media::PlayState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
@@ -26,15 +26,31 @@ pub struct Config {
     #[serde(default)]
     outputs: OutputPolicy,
     pub url: String,
-    pub pcm: Option<String>,
-    /// Local address reachable by clients of metadata.art_url. Loopback by default.
-    pub artwork_ip: Option<IpAddr>,
 }
 
 #[derive(Clone)]
 pub struct File {
     url: String,
     size: u64,
+}
+
+/// The picture of one track, a file that mediad reads and serves.
+pub struct Cover(PathBuf);
+
+impl Cover {
+    fn save(id: u64, bytes: &[u8]) -> std::io::Result<Self> {
+        let dir = ls_ipc::covers_dir("auvren");
+        std::fs::create_dir_all(&dir)?;
+        let cover = Self(dir.join(id.to_string()));
+        std::fs::write(&cover.0, bytes)?;
+        Ok(cover)
+    }
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 pub enum Answer {
@@ -44,7 +60,7 @@ pub enum Answer {
 
 pub enum Event {
     Resolved(u64, Result<Answer, Value>),
-    Artwork(u64, artwork::Artwork),
+    Cover(u64, Cover),
     Progress(u64, PlayState, u64),
     Failed(u64, Value),
 }
@@ -83,11 +99,12 @@ impl Queue {
 
 struct Session {
     // Every track gets its own id, even within the same album. Delayed audio
-    // and artwork events must never be applied to a newer track.
+    // and cover events must never be applied to a newer track.
     id: u64,
     queue: Queue,
     controls: Sender<String>,
-    artwork: Option<artwork::Artwork>,
+    /// Kept as long as mediad may ask for it again.
+    cover: Option<Cover>,
 }
 
 pub struct Provider {
@@ -97,7 +114,6 @@ pub struct Provider {
     snapshot: Value,
     generation: Option<u64>,
     player: Sender<audio::Start>,
-    shared_output: bool,
     writer: thread::JoinHandle<()>,
     active: Option<Session>,
     next_id: u64,
@@ -130,14 +146,7 @@ impl Provider {
             .timeout_per_write(timeout)
             .build()
             .into();
-        let pcm = (cfg.mode == HwMode::Device && cfg.outputs.audio)
-            .then(|| cfg.pcm.unwrap_or_else(|| "default".into()));
-        let shared_output = matches!(pcm.as_deref(), Some("default" | "speakers"))
-            && std::env::args().any(|a| a == "--shared-output");
-        let ip = cfg.artwork_ip.unwrap_or(Ipv4Addr::LOCALHOST.into());
-        if ip.is_unspecified() || ip.is_multicast() {
-            return Err("artwork_ip must name one local address".into());
-        }
+        let audible = cfg.mode == HwMode::Device && cfg.outputs.audio;
         let media = Link::spawn(
             "mediad",
             socket_path(services::MEDIAD),
@@ -145,7 +154,7 @@ impl Provider {
             tx.clone(),
             Msg::Media,
         );
-        let (player, writer) = audio::spawn(http.clone(), pcm, ip, tx.clone());
+        let (player, writer) = audio::spawn(http.clone(), audible, tx.clone());
         let (catalog, jobs) = mpsc::sync_channel::<Job>(16);
         thread::spawn(move || {
             let mut index = catalog::Catalog::default();
@@ -176,7 +185,6 @@ impl Provider {
             snapshot: Value::Null,
             generation: None,
             player,
-            shared_output,
             writer,
             active: None,
             next_id: 0,
@@ -205,7 +213,7 @@ impl Provider {
         self.generation = self.media.generation();
         self.send("player.register",json!({
             "player":"auvren","caps":["play","pause","stop","next","previous"],
-            "handoff":"pause","transient":true,"shared_output":self.shared_output,
+            "handoff":"pause","transient":true,
             "provider":{"name":"auvren","kinds":["track","album"],"features":["search","get","list","play","queue"]}
         }));
         if !self.snapshot.is_null() {
@@ -318,7 +326,7 @@ impl Provider {
             id: self.next_id,
             queue,
             controls,
-            artwork: None,
+            cover: None,
         });
         self.update(update);
         Ok(())
@@ -361,35 +369,20 @@ impl Provider {
                 }
                 match answer {
                     Err(e) => self.reply(rid, Err(e)),
-                    Ok(Answer::Data(mut data)) => {
-                        if let Some(art) = self
-                            .active
-                            .as_ref()
-                            .filter(|s| {
-                                s.queue.tracks[s.queue.index].1["ref"] == data["ref"]
-                                    || s.queue.context["ref"] == data["ref"]
-                            })
-                            .and_then(|s| s.artwork.as_ref())
-                        {
-                            data["image"] = json!(art.url);
-                        }
-                        self.reply(rid, Ok(data));
-                    }
+                    Ok(Answer::Data(data)) => self.reply(rid, Ok(data)),
                     Ok(Answer::Play(queue, data)) => {
                         let result = self.begin(queue).map(|_| data);
                         self.reply(rid, result);
                     }
                 }
             }
-            Event::Artwork(rid, art) => {
+            Event::Cover(rid, cover) => {
                 let Some(session) = self.active.as_mut().filter(|s| s.id == rid) else {
                     return;
                 };
                 let mut data = self.snapshot.clone();
-                data["item"]["image"] = json!(art.url);
-                data["context"]["image"] = json!(art.url);
-                data["metadata"]["art_url"] = json!(art.url);
-                session.artwork = Some(art);
+                data["metadata"]["art_url"] = json!(format!("file://{}", cover.0.display()));
+                session.cover = Some(cover);
                 self.update(data);
             }
             Event::Progress(rid, state, position_ms) => {

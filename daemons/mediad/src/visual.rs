@@ -124,12 +124,11 @@ mod tests {
     use crate::coordinator::{Coordinator, Extras, FocusMode, COMMANDS};
 
     fn setup() -> Coordinator {
-        let mut c = Coordinator::new(0.5);
+        let mut c = Coordinator::new();
         c.register(
             1,
             "test",
             COMMANDS.iter().map(|s| s.to_string()).collect(),
-            None,
             Default::default(),
         );
         c

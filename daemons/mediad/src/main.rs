@@ -1,12 +1,15 @@
 //! `mediad` — media coordinator.
 //!
 //! Player adapters connect to `mediad.sock`, call
-//! `player.register {player, caps, provider?, duck?, shared_output?, handoff?, transient?}` and then `player.update {player, state, metadata?,
-//! position_ms?}`; commands reach them as the event `player.command {player, cmd}` on the same
-//! connection. Controllers use `media.command {cmd: play|pause|play_pause|stop|next|previous|
-//! seek|restart|shuffle|repeat, player?}`, `media.status`, and the assistant uses `focus.acquire {app, mode: duck|pause}` /
-//! `focus.release {token}`. Global volume is owned by maind: `player.volume_request` is
-//! forwarded there. Events: `media.changed`, `media.volume`, `media.visual`.
+//! `player.register {player, caps, provider?, handoff?, transient?}` and then `player.update
+//! {player, state, metadata?, position_ms?}`; commands reach them as the event `player.command
+//! {player, cmd}` on the same connection. They play into the ALSA plugin of `deploy/alsa/room`:
+//! all music passes through mediad on its way to the speakers. A cover may be a local
+//! picture, see [`covers`]. Controllers use `media.command {cmd: play|pause|play_pause|stop|
+//! next|previous|seek|restart|shuffle|repeat, player?}`, `media.status`, and the assistant uses
+//! `focus.acquire {app, mode: duck|pause}` / `focus.release {token}`. Global volume is owned by
+//! maind: `player.volume_request` is forwarded there. Events: `media.changed`, `media.volume`,
+//! `media.visual`.
 //!
 //! `music.providers` lists the registered services and their features and library references.
 //! `music.search|get|list|play|enqueue|queue|like|cancel` goes to a provider. Those requests are
@@ -14,15 +17,14 @@
 //! adapter and answers the caller when `provider.reply {rid, result|error}` comes back.
 
 mod coordinator;
-mod ducker;
+mod covers;
 mod listened;
 mod music;
 mod output;
 mod visual;
 
-use coordinator::{Coordinator, DuckControl, Effect, Extras, FocusMode, Metadata, PlayState};
-use ls_hal::mixer::{AmixerCli, Mixer, ReadOnlyMixer, SimMixer};
-use ls_hal::{HwMode, OutputPolicy};
+use coordinator::{Coordinator, Effect, Extras, FocusMode, Metadata, PlayState};
+use ls_hal::HwMode;
 use ls_ipc::{
     params, services, socket_path, Link, LinkEvent, RpcError, RpcResult, Server, ServerMsg,
 };
@@ -33,18 +35,12 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
     mode: HwMode,
-    outputs: OutputPolicy,
-    alsa_card: u32,
-    /// Position of the duck control while the assistant speaks, as a fraction of its range.
-    /// softvol is linear in dB: with `min_dB -40` 0.5 = -20 dB.
-    duck_fraction: f32,
-    duck_ramp_ms: u64,
     music: MusicConfig,
-    music_output: Option<output::Config>,
+    music_output: output::Config,
     /// Remembers whose music is listened to. Without it, only until a restart.
     listened_state_file: Option<std::path::PathBuf>,
 }
@@ -55,21 +51,6 @@ struct MusicConfig {
     /// Provider for `music.*` requests that name none.
     default_provider: String,
     fallback_providers: Vec<String>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            mode: HwMode::Sim,
-            outputs: OutputPolicy::default(),
-            alsa_card: 0,
-            duck_fraction: 0.5,
-            duck_ramp_ms: 300,
-            music: MusicConfig::default(),
-            music_output: None,
-            listened_state_file: None,
-        }
-    }
 }
 
 enum Msg {
@@ -83,9 +64,10 @@ struct Daemon {
     visuals: visual::Visuals,
     listened: listened::Listened,
     music: Music,
-    ducker: ducker::Ducker,
+    covers: covers::Covers,
     maind: Link,
     volume: Option<Value>,
+    /// Only a device has speakers.
     output: Option<output::Output>,
 }
 
@@ -121,13 +103,6 @@ impl Daemon {
                         json!({ "player": player, "cmd": cmd }),
                     );
                 }
-                Effect::Duck {
-                    control,
-                    max,
-                    fraction,
-                } => self
-                    .ducker
-                    .target(&control, (max as f32 * fraction).round() as i64),
                 Effect::SetVolume { level, muted } => {
                     // A notification: maind must not wait on mediad nor mediad on maind.
                     if let Err(e) = self
@@ -288,6 +263,7 @@ impl Daemon {
                     .as_str()
                     .ok_or_else(|| RpcError::bad_params("missing player"))?;
                 let fx = self.coord.end_session(client, player).map_err(err)?;
+                self.covers.remove(player);
                 self.run_effects(fx);
                 if self.music.provider_of_player(player).is_some() {
                     let out = self.music.register(client, player, None);
@@ -300,12 +276,11 @@ impl Daemon {
                 struct P {
                     player: String,
                     caps: BTreeSet<String>,
-                    duck: Option<DuckControl>,
                     #[serde(flatten)]
                     policy: coordinator::Policy,
                 }
                 let block = p.get("provider").filter(|b| !b.is_null());
-                let mut p: P = params(p)?;
+                let p: P = params(p)?;
                 if p.player.trim().is_empty() {
                     return Err(RpcError::bad_params("missing player"));
                 }
@@ -317,26 +292,10 @@ impl Daemon {
                         "handoff requires a matching capability",
                     ));
                 }
-                // Master belongs to the user, and the first tick writes the maximum.
-                if p.duck
-                    .as_ref()
-                    .is_some_and(|d| d.max < 1 || d.control == ls_hal::mixer::MASTER)
-                {
-                    return Err(RpcError::bad_params(
-                        "duck needs a stream control and a positive max",
-                    ));
-                }
                 if let Some(provider) = block {
                     self.music.validate_registration(&p.player, provider)?;
                 }
-                p.policy.shared_output &= self.output.is_some();
-                let duck = p.duck.filter(|_| !p.policy.shared_output);
-                if let Some(d) = &duck {
-                    self.ducker.register(&d.control, d.max);
-                }
-                let fx = self
-                    .coord
-                    .register(client, &p.player, p.caps, duck, p.policy);
+                let fx = self.coord.register(client, &p.player, p.caps, p.policy);
                 self.run_effects(fx);
                 let out = self.music.register(client, &p.player, block);
                 self.run_music(out);
@@ -351,6 +310,8 @@ impl Daemon {
                     metadata: Option<Metadata>,
                     position_ms: Option<u64>,
                 }
+                let mut p = p.clone();
+                self.covers.publish(&mut p);
                 // Present keys set the field, `null` clears it.
                 let x = Extras {
                     source: p.get("source").cloned(),
@@ -359,7 +320,7 @@ impl Daemon {
                     item: p.get("item").cloned(),
                     queue: p.get("queue").cloned(),
                 };
-                let p: P = params(p)?;
+                let p: P = params(&p)?;
                 self.coord
                     .update_extras(client, &p.player, x)
                     .map_err(err)?;
@@ -480,11 +441,6 @@ fn main() {
         },
         None => Config::default(),
     };
-    let mixer: Box<dyn Mixer> = match (cfg.mode, cfg.outputs.mixer) {
-        (HwMode::Device, true) => Box::new(AmixerCli::new(cfg.alsa_card)),
-        (HwMode::Device, false) => Box::new(ReadOnlyMixer::new(AmixerCli::new(cfg.alsa_card))),
-        (HwMode::Sim, _) => Box::new(SimMixer::default()),
-    };
     let (tx, rx) = mpsc::channel();
     let api = match Server::bind(socket_path(services::MEDIAD), tx.clone(), Msg::Api) {
         Ok(s) => s,
@@ -500,37 +456,31 @@ fn main() {
         tx,
         Msg::Maind,
     );
-    let output = match (cfg.mode, cfg.outputs.audio, cfg.music_output) {
-        (HwMode::Device, true, Some(config)) => {
-            match output::Output::start(config, cfg.duck_ramp_ms) {
-                Ok(output) => Some(output),
-                Err(e) => {
-                    log::error!("music output unavailable: {e}");
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
+    let output = (cfg.mode == HwMode::Device).then(|| {
+        output::Output::start(cfg.music_output).unwrap_or_else(|e| {
+            log::error!("music output: {e}");
+            std::process::exit(1);
+        })
+    });
+    let covers = covers::Covers::start().unwrap_or_else(|e| {
+        log::error!("covers: {e}");
+        std::process::exit(1);
+    });
     let mut d = Daemon {
         output,
         api,
-        coord: Coordinator::new(cfg.duck_fraction),
+        coord: Coordinator::new(),
         visuals: visual::Visuals::default(),
         listened: listened::Listened::load(cfg.listened_state_file),
         music: Music::new(&cfg.music.default_provider),
-        ducker: ducker::Ducker::new(mixer, Duration::from_millis(cfg.duck_ramp_ms)),
+        covers,
         maind,
         volume: None,
     };
     d.music.fallback_providers = cfg.music.fallback_providers;
     log::info!("mediad ready on {}", d.api.path().display());
     loop {
-        let mut timeout = if d.ducker.busy() {
-            Duration::from_millis(20)
-        } else {
-            Duration::from_millis(500)
-        };
+        let mut timeout = Duration::from_millis(500);
         if let Some(t) = d.music.next_deadline() {
             timeout = timeout.min(t.saturating_duration_since(Instant::now()));
         }
@@ -552,6 +502,8 @@ fn main() {
                 let out = d.music.client_gone(c, Instant::now());
                 d.run_music(out);
                 let fx = d.coord.client_gone(c);
+                d.covers
+                    .retain(|player| d.coord.players().any(|p| p.id == player));
                 d.run_effects(fx);
             }
             Ok(Msg::Api(ServerMsg::Connected(_))) => {}
@@ -572,7 +524,6 @@ fn main() {
         }
         let out = d.music.tick(Instant::now());
         d.run_music(out);
-        d.ducker.tick(Instant::now());
         if let Some(output) = &mut d.output {
             output.sync(&d.coord, d.volume.as_ref(), &d.api);
         }

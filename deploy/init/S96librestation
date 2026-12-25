@@ -33,11 +33,11 @@ start_one() {
     airplay-adapter) run airplay-adapter "$BASE/bin/airplay-adapter" --config "$BASE/etc/airplay.json" ;;
     auvren-adapter)
       if [ -s "$BASE/etc/auvren.json" ]; then
-        run auvren-adapter "$BASE/bin/auvren-adapter" --config "$BASE/etc/auvren.json"
+        # Its sound goes to mediad, like that of every player (deploy/alsa/room/ROOM.md).
+        run auvren-adapter env ALSA_CONFIG_PATH="$BASE/room/auvren.conf" \
+          "$BASE/bin/auvren-adapter" --config "$BASE/etc/auvren.json"
       fi ;;
-    # The duck control is the softvol from deploy/alsa/tidal-duck.conf in TIDAL's asound.conf.
-    tidal-adapter) run tidal-adapter "$BASE/bin/tidal-adapter" --forward-app-volume \
-                     --duck-control "LS Duck TIDAL Playback Volume" ;;
+    tidal-adapter) run tidal-adapter "$BASE/bin/tidal-adapter" --forward-app-volume ;;
     llmd)          run llmd "$BASE/bin/llmd" --config "$BASE/etc/llmd.json" ;;
     ls-httpd)      run ls-httpd "$BASE/bin/ls-httpd" --config "$BASE/etc/httpd.json" ;;
     *) echo "S96librestation: unknown daemon $1" >&2 ;;
