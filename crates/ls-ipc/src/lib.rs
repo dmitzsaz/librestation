@@ -125,8 +125,22 @@ pub fn params<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, RpcError> 
 /// Replaces a small state file so that a crash or power loss leaves either the old or the
 /// new contents, never a truncated file: write a sibling, fsync it, rename, fsync the directory.
 pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     let path = path.as_ref();
+    write_locked(&lock_dir(path)?, path, bytes)
+}
+
+/// Keeps other processes and threads from replacing files next to `path` until it is dropped.
+/// Hold it from reading a file that several of them change until it is written.
+pub fn lock_dir(path: &Path) -> std::io::Result<std::fs::File> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = std::fs::File::open(dir.unwrap_or(Path::new(".")))?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+/// [`write_atomic`] for a caller that has the lock of the directory.
+pub fn write_locked(dir: &std::fs::File, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -142,10 +156,7 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()>
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+    dir.sync_all()
 }
 
 /// Debounced, retried persistence of one state file: `mark` after every change, `poll` from
@@ -214,6 +225,7 @@ pub fn save_settings(path: Option<&std::path::Path>, fields: &[(&str, Value)]) -
         return Err(RpcError::refused("no configuration file"));
     };
     let failed = |e: std::io::Error| RpcError::new(RpcError::INTERNAL, e.to_string());
+    let dir = lock_dir(path).map_err(failed)?;
     let mut config: Value = serde_json::from_slice(&std::fs::read(path).map_err(failed)?)
         .map_err(|_| RpcError::refused("invalid configuration"))?;
     for (key, value) in fields {
@@ -230,7 +242,7 @@ pub fn save_settings(path: Option<&std::path::Path>, fields: &[(&str, Value)]) -
         }
         *at = value.clone();
     }
-    write_atomic(path, format!("{config:#}\n").as_bytes()).map_err(failed)?;
+    write_locked(&dir, path, format!("{config:#}\n").as_bytes()).map_err(failed)?;
     Ok(Value::Null)
 }
 

@@ -117,6 +117,10 @@ def check_music(api, ipc):
     commands = {"seek": {"position_ms": 1200}, "restart": {},
                 "shuffle": {"on": True}, "repeat": {"mode": "one"}}
     player = ipc("mediad")
+    # The volume of the user is no stream to duck.
+    for duck in {"control": "Master Playback Volume", "max": 255}, {"control": "Stream", "max": 0}:
+        send(player, id=0, method="player.register", params={"player": "test", "caps": [], "duck": duck})
+        assert request(player)["error"]["code"] == -32602
     send(player, id=1, method="player.register", params={"player": "test", "caps": list(commands)})
     # Registration can send the current volume before the RPC reply.
     assert "result" in request(player)

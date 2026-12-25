@@ -486,8 +486,17 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Runs the model on one int8 input; returns the output dequantized.
+    /// Runs the model on one int8 input; returns the output dequantized. An error starts the
+    /// stream over: a half-run model has neither its values nor consistent variables.
     pub fn invoke(&mut self, input: &[i8]) -> Result<Vec<f32>, String> {
+        let result = self.infer(input);
+        if result.is_err() {
+            self.reset()?;
+        }
+        result
+    }
+
+    fn infer(&mut self, input: &[i8]) -> Result<Vec<f32>, String> {
         let g0 = self.graphs[0].clone();
         self.values[g0.inputs[0] as usize] = Data::I8(input.to_vec());
         let mut vals = std::mem::take(&mut self.values);
@@ -878,5 +887,41 @@ mod tests {
         assert_eq!(mbqm(-10, m, s), -3); // -2.5 → -3 (away from zero)
         assert_eq!(mbqm(9, m, s), 3); // 2.25: double rounding (4.5 → 5, then 2.5 → 3), as TFLite
         assert_eq!(rounding_div_pot(-5, 1), -3);
+    }
+
+    #[test]
+    fn a_failed_run_leaves_a_working_model() {
+        let tensor = TensorInfo {
+            shape: vec![1],
+            ty: T_INT8,
+            quant: Quant::default(),
+        };
+        // The output is the input; the subgraph of the variables is missing.
+        let mut model = Interpreter {
+            graphs: vec![Graph {
+                tensors: vec![tensor],
+                consts: vec![Data::None],
+                inputs: vec![0],
+                outputs: vec![0],
+                ops: vec![Op {
+                    kind: OpKind::CallOnce,
+                    inputs: vec![],
+                    outputs: vec![],
+                    opts: Opts {
+                        subgraph: 1,
+                        ..Opts::default()
+                    },
+                    var: String::new(),
+                }],
+            }],
+            values: vec![Data::None],
+            vars: vec![],
+            var_index: HashMap::new(),
+            initialized: false,
+        };
+        assert!(model.invoke(&[7]).is_err());
+        assert!(model.invoke(&[7]).is_err()); // not a panic, and not taken for initialized
+        model.graphs[0].ops.clear();
+        assert_eq!(model.invoke(&[7]).unwrap(), vec![7.0]);
     }
 }

@@ -150,3 +150,27 @@ fn slow_subscriber_never_blocks_emit_and_is_dropped() {
     }
     assert!(!server.is_connected(client));
 }
+
+#[test]
+fn concurrent_writers_never_mix_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = &dir.path().join("settings.json");
+    std::fs::write(path, "{}").unwrap();
+    std::thread::scope(|s| {
+        for n in 0..4u64 {
+            s.spawn(move || {
+                for i in 0..25 {
+                    // Different lengths: a mixed file is no JSON.
+                    let text = "x".repeat((n * 1000 + i) as usize);
+                    save_settings(Some(path), &[(&format!("writer{n}"), json!([i, text]))])
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    for n in 0..4 {
+        assert_eq!(saved[format!("writer{n}")][0], 24, "a lost update");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

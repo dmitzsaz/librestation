@@ -124,10 +124,7 @@ impl Gestures {
     }
 
     pub fn with_combos(mut self, combos: Vec<Combo>) -> Self {
-        self.combos = combos
-            .into_iter()
-            .filter(|c| !c.buttons.is_empty())
-            .collect();
+        self.combos = combos;
         self
     }
 
@@ -495,6 +492,21 @@ mod tests {
             g.feed(key(ev::KEY_SCREENSAVER, 0), ms(15_100)),
             vec![Gesture::Long("ambient".into())]
         );
+    }
+
+    #[test]
+    fn a_combo_without_buttons_keeps_its_place() {
+        let t = Instant::now();
+        let hold = Duration::from_secs(1);
+        let combo = |buttons: &[&str]| Combo {
+            buttons: buttons.iter().map(|b| b.to_string()).collect(),
+            hold,
+        };
+        let mut g = g().with_combos(vec![combo(&[]), combo(&["action", "ambient"])]);
+        assert!(g.poll(t).is_empty());
+        g.feed(key(ev::KEY_VOICECOMMAND, 1), t);
+        g.feed(key(ev::KEY_SCREENSAVER, 1), t);
+        assert_eq!(g.poll(t + hold), vec![Gesture::Combo(1)]); // the index in the settings
     }
 
     #[test]

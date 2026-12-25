@@ -1128,11 +1128,12 @@ impl Music {
             return out;
         }
         let mut result = result.unwrap_or(Value::Null);
-        if let Stage::Play {
-            selection: Some(v), ..
-        } = &p.stage
-        {
-            if result.is_object() {
+        if let Stage::Play { selection, .. } = &p.stage {
+            // Fields are added here and when the sound starts. A provider can answer anything.
+            if !result.is_object() {
+                result = json!({});
+            }
+            if let Some(v) = selection {
                 result["query"] = v["query"].clone();
                 result["alternatives"] = v["alternatives"].clone();
             }
@@ -2018,6 +2019,21 @@ mod tests {
             .is_empty()); // buffering
         let out = m.player_changed("tidal", true, Some("tidal:track:1"), None);
         assert_eq!(replies(&out)[0].2.as_ref().unwrap()["playing"], true);
+    }
+
+    #[test]
+    fn a_play_answer_without_an_object_still_ends_with_the_sound() {
+        for answer in [None, Some(json!("ok")), Some(json!([1]))] {
+            let mut m = music();
+            let t = Instant::now();
+            let c = Current::default();
+            let play = json!({"query": "x", "wait": "playing"});
+            let (_, out) = m.request(LLMD, Some(1), "play", &play, &c, t);
+            let rid = sent(&out)[0].2["rid"].as_u64().unwrap();
+            assert!(replies(&m.reply(ADAPTER, rid, answer, None, t)).is_empty());
+            let out = m.player_changed("tidal", true, Some("tidal:track:1"), None);
+            assert_eq!(replies(&out)[0].2.as_ref().unwrap()["playing"], true);
+        }
     }
 
     #[test]

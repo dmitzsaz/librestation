@@ -12,7 +12,8 @@ pub struct Volume {
     /// Level restored on unmute.
     before_mute: u8,
     /// `Master` as last written or seen (an external value need not lie on our curve).
-    raw: i64,
+    /// None until it is known: every request must write then.
+    raw: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -46,19 +47,18 @@ pub fn from_raw(curve: &[(u8, i64)], raw: i64) -> u8 {
 
 impl Volume {
     pub fn new(mut mixer: Box<dyn Mixer>, curve: Vec<(u8, i64)>, max_level: u8) -> Self {
-        let raw = mixer
-            .get(MASTER)
-            .ok()
-            .and_then(|v| v.first().copied())
-            .unwrap_or(0);
-        let level = from_raw(&curve, raw);
-        log::info!("volume: Master raw {raw} -> {level}%");
+        let raw = mixer.get(MASTER).ok().and_then(|v| v.first().copied());
+        let level = from_raw(&curve, raw.unwrap_or(0));
+        match raw {
+            Some(raw) => log::info!("volume: Master raw {raw} -> {level}%"),
+            None => log::error!("volume: Master cannot be read"),
+        }
         Volume {
             mixer,
             curve,
             max_level,
             level,
-            muted: raw == 0,
+            muted: raw.unwrap_or(0) == 0,
             before_mute: level.max(10),
             raw,
         }
@@ -68,7 +68,7 @@ impl Volume {
         VolumeState {
             level: self.level,
             muted: self.muted,
-            raw: self.raw,
+            raw: self.raw.unwrap_or(0),
         }
     }
 
@@ -77,14 +77,15 @@ impl Volume {
     fn apply(&mut self, level: u8, muted: bool, before_mute: u8) -> Result<(), String> {
         let raw = if muted { 0 } else { to_raw(&self.curve, level) };
         self.mixer.set(MASTER, raw).map_err(|e| e.to_string())?;
-        (self.level, self.muted, self.before_mute, self.raw) = (level, muted, before_mute, raw);
+        (self.level, self.muted, self.before_mute, self.raw) =
+            (level, muted, before_mute, Some(raw));
         Ok(())
     }
 
     /// Returns `true` if anything changed.
     pub fn set(&mut self, level: u8) -> Result<bool, String> {
         let level = level.min(self.max_level);
-        let changed = level != self.level || self.muted;
+        let changed = level != self.level || self.muted || self.raw.is_none();
         if changed {
             self.apply(level, false, self.before_mute)?;
         }
@@ -100,7 +101,7 @@ impl Volume {
         }
         // Exactly the requested (clamped) level is remembered for unmute — never the level the
         // hardware happened to have before (hardvold starts at 100%).
-        if self.muted && self.level == level && self.before_mute == level {
+        if self.raw.is_some() && self.muted && self.level == level && self.before_mute == level {
             return Ok(false);
         }
         self.apply(level, true, level)?;
@@ -109,12 +110,17 @@ impl Volume {
 
     pub fn step(&mut self, delta: i32) -> Result<bool, String> {
         let base = if self.muted { 0 } else { self.level as i32 };
-        self.set((base + delta).clamp(0, 100) as u8)
+        self.set(base.saturating_add(delta).clamp(0, 100) as u8)
     }
 
     /// Re-reads `Master` after an ALSA change event. If someone else changed it (the value is
     /// not what we last wrote), takes it over as the current level and returns `true`.
+    /// An unknown `Master` is not taken over: it is still at the 100% of `hardvold`, and the
+    /// startup level is being retried.
     pub fn adopt_external(&mut self) -> Result<bool, String> {
+        let Some(known) = self.raw else {
+            return Ok(false);
+        };
         let raw = self
             .mixer
             .get(MASTER)
@@ -122,10 +128,10 @@ impl Volume {
             .first()
             .copied()
             .unwrap_or(0);
-        if raw == self.raw {
+        if raw == known {
             return Ok(false); // our own write
         }
-        self.raw = raw;
+        self.raw = Some(raw);
         if raw == 0 {
             if !self.muted {
                 self.before_mute = self.level;
@@ -144,7 +150,7 @@ impl Volume {
     }
 
     pub fn set_muted(&mut self, muted: bool) -> Result<bool, String> {
-        if muted == self.muted {
+        if muted == self.muted && self.raw.is_some() {
             return Ok(false);
         }
         let (mut level, mut before) = (self.level, self.before_mute);
@@ -177,6 +183,15 @@ mod tests {
         assert_eq!(to_raw(&c, 100), 255);
         assert_eq!(from_raw(&c, 14), 10);
         assert_eq!(from_raw(&c, 255), 100);
+    }
+
+    #[test]
+    fn huge_steps_stop_at_the_ends() {
+        let mut v = Volume::new(Box::new(SimMixer::with(MASTER, 14)), curve(), 100);
+        v.step(i32::MAX).unwrap();
+        assert_eq!(v.state().level, 100);
+        v.step(i32::MIN).unwrap();
+        assert_eq!(v.state().level, 0);
     }
 
     #[test]
@@ -227,6 +242,34 @@ mod tests {
             *m.log.lock().unwrap(),
             vec![(MASTER.to_string(), 0), (MASTER.to_string(), 0)]
         );
+    }
+
+    struct Unreadable(SimMixer);
+    impl Mixer for Unreadable {
+        fn get(&mut self, _: &str) -> std::io::Result<Vec<i64>> {
+            Err(std::io::Error::other("no such control"))
+        }
+        fn set(&mut self, control: &str, value: i64) -> std::io::Result<()> {
+            self.0.set(control, value)
+        }
+    }
+
+    #[test]
+    fn an_unreadable_master_is_never_taken_for_silence() {
+        let m = SimMixer::with(MASTER, 255); // hardvold
+        let unknown = || Volume::new(Box::new(Unreadable(m.clone())), curve(), 100);
+        for write in [
+            |v: &mut Volume| v.set_muted(true),
+            |v: &mut Volume| v.set_state(0, true),
+            |v: &mut Volume| v.set(0),
+        ] {
+            m.values.lock().unwrap().insert(MASTER.into(), 255);
+            let mut v = unknown();
+            assert!(!v.adopt_external().unwrap());
+            assert!(write(&mut v).unwrap());
+            assert_eq!(m.values.lock().unwrap()[MASTER], 0);
+            assert!(!write(&mut v).unwrap()); // now it is known
+        }
     }
 
     #[test]

@@ -310,6 +310,15 @@ impl Daemon {
                         "handoff requires a matching capability",
                     ));
                 }
+                // Master belongs to the user, and the first tick writes the maximum.
+                if p.duck
+                    .as_ref()
+                    .is_some_and(|d| d.max < 1 || d.control == ls_hal::mixer::MASTER)
+                {
+                    return Err(RpcError::bad_params(
+                        "duck needs a stream control and a positive max",
+                    ));
+                }
                 if let Some(provider) = block {
                     self.music.validate_registration(&p.player, provider)?;
                 }

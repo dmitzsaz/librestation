@@ -15,8 +15,8 @@ fn read(path: &Path) -> io::Result<Value> {
     }
 }
 
-fn write(path: &Path, v: &Value) -> io::Result<()> {
-    ls_ipc::write_atomic(path, format!("{v:#}\n").as_bytes())
+fn write(dir: &fs::File, path: &Path, v: &Value) -> io::Result<()> {
+    ls_ipc::write_locked(dir, path, format!("{v:#}\n").as_bytes())
 }
 
 // Fill gaps left by an interrupted migration, keeping edits and private values intact.
@@ -41,6 +41,8 @@ fn merge(adapter: &mut Value, saved: &Value, field: &str) -> io::Result<()> {
 
 pub fn run(dir: &Path) -> io::Result<()> {
     let media = dir.join("mediad.json");
+    // The daemons save their settings to the same files.
+    let lock = &ls_ipc::lock_dir(&media)?;
     if media.try_exists()? {
         let mut cfg = read(&media)?;
         let old = cfg.clone();
@@ -67,7 +69,7 @@ pub fn run(dir: &Path) -> io::Result<()> {
                     continue;
                 }
             }
-            write(&path, &adapter)?;
+            write(lock, &path, &adapter)?;
         }
         cfg.as_object_mut().unwrap().remove("airplay");
         if !cfg["music"].is_null() && !cfg["music"].is_object() {
@@ -78,7 +80,7 @@ pub fn run(dir: &Path) -> io::Result<()> {
         }
         cfg["music"].as_object_mut().unwrap().remove("auvren");
         if old != cfg {
-            write(&media, &cfg)?;
+            write(lock, &media, &cfg)?;
         }
     }
 
@@ -116,7 +118,7 @@ pub fn run(dir: &Path) -> io::Result<()> {
             }
         }
         if old != cfg {
-            write(&main, &cfg)?;
+            write(lock, &main, &cfg)?;
         }
     }
     Ok(())
@@ -125,6 +127,10 @@ pub fn run(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(path: &Path, v: &Value) -> io::Result<()> {
+        super::write(&ls_ipc::lock_dir(path)?, path, v)
+    }
 
     #[test]
     fn interrupted_split_preserves_both_configs_on_conflict() -> io::Result<()> {

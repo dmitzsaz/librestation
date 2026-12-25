@@ -185,10 +185,16 @@ impl Maind {
         }
     }
 
-    fn step_volume(&mut self, now: Instant, steps: i32) {
-        match self.volume.step(steps * self.cfg.volume.step as i32) {
-            Ok(_) => self.volume_changed(now, true),
-            Err(e) => log::error!("volume: {e}"),
+    fn step_volume(&mut self, now: Instant, steps: i32) -> Result<(), String> {
+        let delta = steps.saturating_mul(self.cfg.volume.step as i32);
+        self.volume.step(delta)?;
+        self.volume_changed(now, true);
+        Ok(())
+    }
+
+    fn volume_button(&mut self, now: Instant, steps: i32) {
+        if let Err(e) = self.step_volume(now, steps) {
+            log::error!("volume: {e}");
         }
     }
 
@@ -261,11 +267,11 @@ impl Maind {
             }
             Some(("timer", "cancel")) => self.cancel_timers(None).map(|_| ()),
             Some(("volume", "up")) => {
-                self.step_volume(now, 1);
+                self.volume_button(now, 1);
                 Ok(())
             }
             Some(("volume", "down")) => {
-                self.step_volume(now, -1);
+                self.volume_button(now, -1);
                 Ok(())
             }
             _ if action == "none" => Ok(()),
@@ -300,7 +306,7 @@ impl Maind {
         self.emit("input.gesture", json!(format!("{g:?}")));
         let b = self.cfg.buttons.clone();
         match g {
-            Gesture::VolumeSteps(n) => self.step_volume(now, n),
+            Gesture::VolumeSteps(n) => self.volume_button(now, n),
             Gesture::Ring(d) => self.ring_volume(now, d),
             Gesture::Short(n) if n == "mute" => self.run_action(now, &b.mute_short, "short"),
             Gesture::Long(n) if n == "mute" => self.run_action(now, &b.mute_long, "long"),
@@ -348,7 +354,8 @@ impl Maind {
                     steps: i32,
                 }
                 let p: P = params(p)?;
-                self.step_volume(now, p.steps);
+                self.step_volume(now, p.steps)
+                    .map_err(|e| RpcError::new(RpcError::INTERNAL, e))?;
                 Ok(json!(self.volume.state()))
             }
             "volume.mute" => {
