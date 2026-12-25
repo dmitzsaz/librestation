@@ -161,9 +161,6 @@ impl Analysis {
 
     pub fn estimate(&self) -> Estimate {
         let mut out = Estimate::default();
-        if self.frames.len() < MIN {
-            return out;
-        }
         let mut levels: Vec<f32> = self.frames.iter().skip(SKIP).map(|f| f.db).collect();
         if levels.len() >= MIN {
             levels.sort_unstable_by(f32::total_cmp);

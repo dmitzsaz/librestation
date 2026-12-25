@@ -4,7 +4,7 @@ use crate::thinker::DeviceCall;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub const VOICE: &str = "- This speaker has local countdown timers. For an explicit request to start one timer, immediately delegate exactly timer_start followed by a JSON object with total integer seconds (1 to 86400) and optional label. Example for eight minutes: timer_start {\"seconds\":480,\"label\":\"пельмени\"}. Ask for missing duration. To silence a ringing timer delegate exactly timer_dismiss. For remaining time, cancellation or complex requests delegate the full request in words. Always wait for confirmation. Never simulate a timer or end the conversation to stop a timer.\n";
+pub const VOICE: &str = "- This speaker has local countdown timers. For an explicit request to start one timer, immediately delegate exactly timer_start followed by a JSON object with total integer seconds (1 to 86400) and optional label. Example for eight minutes: timer_start {\"seconds\":480}. Add \"label\" only when the user says what the timer is for, in their own words. Ask for missing duration. To silence a ringing timer delegate exactly timer_dismiss. For remaining time, cancellation or complex requests delegate the full request in words. Always wait for confirmation. Never simulate a timer or end the conversation to stop a timer.\n";
 pub const ALARM_VOICE: &str = "- This speaker also has alarms for local clock times. To silence a ringing alarm, immediately delegate exactly alarm_dismiss without a preamble. Confirm briefly in a clear voice only after success. For scheduling, disabling or editing alarms delegate the user's words, preserving the time, date, repeat days and label. Ask for a missing time when scheduling. Wait for confirmation and keep the conversation open.\n";
 pub const RINGING: &str = "A clock alarm is ringing on this speaker right now. For a direct request to stop this sound (e.g. «выключи будильник» or «стоп» directed at the alarm), use alarm_dismiss immediately. Keep its schedule and the conversation open. Only use end_session to end the conversation. If the target is unclear, ask. Do nothing on this status update alone.";
 
@@ -42,8 +42,7 @@ pub fn cancel(device: &DeviceCall, args: &Value) -> Result<Value, String> {
     device("maind", "timer.cancel", params)
 }
 
-/// Only handle a dedicated delegation, never scan a transcript or tool output.
-/// Free-form delegations keep using the thinking model with the same device tools.
+/// A clock command that runs without the thinking model.
 pub enum Direct {
     AlarmDismiss,
     TimerDismiss,
@@ -51,6 +50,7 @@ pub enum Direct {
 }
 
 impl Direct {
+    /// Only an exact protocol line. Words around it mean a normal request.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim() {
             "alarm_dismiss" => Some(Self::AlarmDismiss),

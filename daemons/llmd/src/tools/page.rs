@@ -199,9 +199,10 @@ fn snapshot(body: &[u8], content_type: &str, url: &str) -> Result<Value, String>
     } else {
         content_type
     };
+    let media = content_type.to_ascii_lowercase();
     let now = humantime::format_rfc3339(std::time::SystemTime::now()).to_string();
     let html = decode(body, content_type);
-    if content_type.to_ascii_lowercase().starts_with("text/plain") {
+    if media.starts_with("text/plain") {
         if html.trim().is_empty() {
             return Err("page contains no text".into());
         }
@@ -209,10 +210,7 @@ fn snapshot(body: &[u8], content_type: &str, url: &str) -> Result<Value, String>
             json!({"url":url,"title":"","text":cut(html.trim(),12000),"interactives":[],"created_at":now,"updated_at":now}),
         );
     }
-    if !content_type.is_empty()
-        && !content_type.starts_with("text/html")
-        && !content_type.starts_with("application/xhtml+xml")
-    {
+    if !media.starts_with("text/html") && !media.starts_with("application/xhtml+xml") {
         return Err("page is not HTML or plain text".into());
     }
     let mut doc = Html::parse_document(&html);
@@ -255,13 +253,12 @@ fn snapshot(body: &[u8], content_type: &str, url: &str) -> Result<Value, String>
     for id in hidden {
         doc.tree.get_mut(id).unwrap().detach();
     }
-    let body_sel = select("body");
-    let visible = doc
-        .select(&body_sel)
+    remove(&mut doc, "nav, aside, body > header, body > footer, [role='navigation'], [role='banner'], [role='contentinfo']");
+    let body = doc
+        .select(&select("body"))
         .next()
-        .map(|e| text(e, false))
-        .unwrap_or_default();
-    if gate(&title, &visible)
+        .ok_or("page contains no body")?;
+    if gate(&title, &text(body, false))
         || doc
             .select(&select(
                 "#challenge-form, #challenge-running, #cf-challenge-running, #anomaly-modal",
@@ -271,13 +268,10 @@ fn snapshot(body: &[u8], content_type: &str, url: &str) -> Result<Value, String>
     {
         return Err("page requires JavaScript or an access challenge".into());
     }
-    remove(&mut doc, "nav, aside, body > header, body > footer, [role='navigation'], [role='banner'], [role='contentinfo']");
-    let mut content = doc
-        .select(&body_sel)
-        .next()
-        .ok_or("page contains no body")?;
+    // Select from the body: the document still finds the children of removed nodes.
+    let mut content = body;
     for selector in ["[itemprop='articleBody'], article", "main, [role='main']"] {
-        if let Some(best) = doc
+        if let Some(best) = body
             .select(&select(selector))
             .max_by_key(|e| text(*e, false).chars().count())
         {
@@ -384,13 +378,21 @@ mod tests {
             decode(b"<meta charset=windows-1252>\x93hello\x94", "text/html"),
             "<meta charset=windows-1252>“hello”"
         );
-        assert!(snapshot(
-            b"<title>Access denied</title><body>verify you are human</body>",
-            "text/html",
-            "https://example.org"
-        )
-        .is_err());
-        assert!(snapshot(b"binary", "application/pdf", "https://example.org").is_err());
+        for (body, content_type, error) in [
+            (
+                "<title>Access denied</title><body>verify you are human</body>",
+                "Text/HTML",
+                "page requires JavaScript or an access challenge",
+            ),
+            (
+                "binary",
+                "application/pdf",
+                "page is not HTML or plain text",
+            ),
+        ] {
+            let result = snapshot(body.as_bytes(), content_type, "https://example.org");
+            assert_eq!(result.unwrap_err(), error);
+        }
         assert!(snapshot(b"<body>short</body>", "text/html", "https://example.org").is_err());
     }
 }

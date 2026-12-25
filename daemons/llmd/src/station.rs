@@ -1,5 +1,5 @@
 //! Mirror maind state without ever waiting on a socket in the voice loop.
-use crate::{set_tz, tools, Daemon, Input, Msg, Place};
+use crate::{tools, Daemon, Input, Msg, Place};
 use ls_ipc::LinkEvent;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -25,6 +25,43 @@ pub(super) struct Refresh {
 pub(super) struct Snapshot {
     generation: u64,
     values: Vec<(&'static str, Value)>,
+}
+
+/// Where the alarms ring, whatever city the user has chosen for the weather.
+pub(super) fn set_home_zone(geo: &Value) {
+    let zone = geo["home_timezone"].as_str();
+    let zone = zone.or_else(|| geo["geo"]["timezone"].as_str());
+    tools::clock::set_home_zone(zone.map(str::to_owned));
+}
+
+impl Place {
+    pub(super) fn from_geo(v: &Value) -> Self {
+        let geo = &v["geo"];
+        if let Some(city) = v["city_override"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // Provider coordinates describe the detected city only.
+            return Self {
+                city: Some(city.into()),
+                tz: v["tz"].as_str().map(str::to_string),
+                ..Self::default()
+            };
+        }
+        // Only retain city-scale precision for local forecasts.
+        let coords = geo["lat"]
+            .as_f64()
+            .zip(geo["lon"].as_f64())
+            .filter(|(lat, lon)| (-90.0..=90.0).contains(lat) && (-180.0..=180.0).contains(lon))
+            .map(|(lat, lon)| ((lat * 10.0).round() / 10.0, (lon * 10.0).round() / 10.0));
+        Self {
+            coords,
+            city: geo["city"].as_str().map(str::to_string),
+            country: geo["country"].as_str().map(str::to_string),
+            tz: v["tz"].as_str().map(str::to_string),
+        }
+    }
 }
 
 impl Daemon {
@@ -122,23 +159,31 @@ impl Daemon {
             "timer.list" => self.timer_ringing = v["ringing"]["id"].as_u64(),
             "alarm.list" => self.sync_clock_alarm(v),
             "geo.get" => {
-                let s = |x: &Value| x.as_str().map(str::to_string);
-                let place = Place {
-                    city: s(&v["geo"]["city"]),
-                    country: s(&v["geo"]["country"]),
-                    tz: s(&v["tz"]),
-                };
-                if let Some(tz) = place
-                    .tz
-                    .as_deref()
-                    .filter(|tz| self.place.tz.as_deref() != Some(*tz))
-                {
-                    set_tz(tz);
-                }
-                tools::clock::set_home_zone(s(&v["geo"]["timezone"]));
-                self.place = place;
+                set_home_zone(v);
+                self.place = Place::from_geo(v);
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn overriding_the_clock_keeps_the_city_and_overriding_the_city_drops_old_coordinates() {
+        let mut v = json!({"geo":{"city":"First","lat":11.123,"lon":-24.562,"country":"AA","timezone":"Europe/Amsterdam"},
+             "tz_source":"config","home_timezone":"Asia/Nicosia","tz":"EET-2EEST,M3.5.0/3,M10.5.0/4"});
+        let p = Place::from_geo(&v);
+        assert_eq!(p.city.as_deref(), Some("First"));
+        assert_eq!(p.coords, Some((11.1, -24.6)));
+        v["city_override"] = json!("Second");
+        let p = Place::from_geo(&v);
+        assert_eq!(p.city.as_deref(), Some("Second"));
+        assert_eq!(p.coords, None);
+        assert_eq!(p.country, None);
+        assert_eq!(p.tz.as_deref(), v["tz"].as_str());
     }
 }

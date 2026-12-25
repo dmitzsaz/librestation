@@ -1,5 +1,4 @@
-//! G.711 μ-law (PCMU, 8 kHz) — what GPT-Live accepts without Opus — and the 16 kHz ↔ 8 kHz
-//! conversions around it.
+//! G.711 μ-law (PCMU, 8 kHz), what GPT-Live accepts without Opus.
 
 const BIAS: i32 = 0x84;
 const CLIP: i32 = 32635;
@@ -28,33 +27,6 @@ pub fn decode(u: u8) -> i16 {
     (if sign != 0 { -v } else { v }) as i16
 }
 
-/// 16 kHz → 8 kHz with a short low-pass FIR (keeps state across calls).
-#[derive(Default)]
-pub struct Down2 {
-    hist: [f32; 6],
-    odd: bool,
-}
-
-/// Half-band-ish low-pass taps (sum = 1), cut-off ≈ 3.4 kHz at 16 kHz.
-const TAPS: [f32; 7] = [-0.0322, 0.0, 0.2822, 0.5, 0.2822, 0.0, -0.0322];
-
-impl Down2 {
-    pub fn push(&mut self, input: &[i16], out: &mut Vec<i16>) {
-        for &x in input {
-            let mut acc = TAPS[6] * x as f32;
-            for (i, h) in self.hist.iter().enumerate() {
-                acc += TAPS[5 - i] * h;
-            }
-            self.hist.rotate_left(1);
-            self.hist[5] = x as f32;
-            if self.odd {
-                out.push(acc.round().clamp(-32768.0, 32767.0) as i16);
-            }
-            self.odd = !self.odd;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,21 +48,5 @@ mod tests {
                 "{s} -> {d}"
             );
         }
-    }
-
-    #[test]
-    fn downsampling_halves_and_keeps_level() {
-        let mut d = Down2::default();
-        let mut out = Vec::new();
-        // 500 Hz tone at 16 kHz.
-        let tone: Vec<i16> = (0..1600)
-            .map(|i| {
-                (10000.0 * (2.0 * std::f32::consts::PI * 500.0 * i as f32 / 16000.0).sin()) as i16
-            })
-            .collect();
-        d.push(&tone, &mut out);
-        assert_eq!(out.len(), 800);
-        let peak = out[100..].iter().map(|v| v.abs()).max().unwrap();
-        assert!((9000..=10500).contains(&peak), "{peak}");
     }
 }

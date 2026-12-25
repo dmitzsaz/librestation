@@ -60,27 +60,24 @@ impl Forecast {
                 .get(format!("{section}_units"))
                 .cloned()
                 .unwrap_or_default();
-            let Some(fields) = data.get_mut(section).and_then(Value::as_object_mut) else {
-                continue;
+            // `current` is one object, the other sections are arrays of rows.
+            let rows = match data.get_mut(section) {
+                Some(Value::Array(rows)) => rows.as_mut_slice(),
+                Some(row) => std::slice::from_mut(row),
+                None => continue,
             };
-            for (key, values) in fields {
+            for (key, v) in rows.iter_mut().filter_map(Value::as_object_mut).flatten() {
                 if !(key.starts_with("temperature_2m") || key.starts_with("apparent_temperature"))
                     || units[key] != "°C"
                 {
                     continue;
                 }
-                let values = match values {
-                    Value::Array(values) => values.as_mut_slice(),
-                    v => std::slice::from_mut(v),
+                let Some(n) = v.as_f64().and_then(whole_degrees) else {
+                    continue;
                 };
-                for v in values {
-                    let Some(n) = v.as_f64().and_then(whole_degrees) else {
-                        continue;
-                    };
-                    self.degrees.insert(n);
-                    *v = json!(n);
-                    changed = true;
-                }
+                self.degrees.insert(n);
+                *v = json!(n);
+                changed = true;
             }
         }
         if changed {
@@ -155,9 +152,6 @@ impl Script {
         home: Option<&Readings>,
     ) -> Option<Self> {
         let data = data.as_array()?;
-        if data.len() > 16 {
-            return None;
-        }
         let words = Words::answer(speech)
             .lexical()
             .map(|(_, w)| w.to_owned())
@@ -165,7 +159,7 @@ impl Script {
         let mut selected = Readings::default();
         let mut cues = vec![];
         let mut cursor = 0;
-        for cue in data {
+        for cue in data.iter().take(64) {
             let (Some(scene), Some(phrase)) = (scene(cue, home.is_some()), cue["phrase"].as_str())
             else {
                 continue;
@@ -301,9 +295,9 @@ mod tests {
         let mut data = json!({
             "current":{"temperature_2m":-50.8,"apparent_temperature":-55.4,"cloud_cover":51},
             "current_units":{"temperature_2m":"°C","apparent_temperature":"°C","cloud_cover":"%"},
-            "daily":{"temperature_2m_max":[null,-21,-32]},
+            "daily":[{"temperature_2m_max":null},{"temperature_2m_max":-21},{"temperature_2m_max":-32}],
             "daily_units":{"temperature_2m_max":"°C"},
-            "hourly":{"temperature_2m":[-0.5,-1,2],"apparent_temperature":[51]},
+            "hourly":[{"temperature_2m":-0.5,"apparent_temperature":51},{"temperature_2m":-1},{"temperature_2m":2}],
             "hourly_units":{"temperature_2m":"°C","apparent_temperature":"°F"}
         })
         .to_string();
@@ -311,7 +305,10 @@ mod tests {
         let rounded: Value = serde_json::from_str(&data).unwrap();
         assert_eq!(rounded["current"]["temperature_2m"], -51);
         assert_eq!(rounded["current"]["apparent_temperature"], -55);
-        assert_eq!(rounded["hourly"]["temperature_2m"], json!([-1, -1, 2]));
+        assert_eq!(
+            rounded["hourly"],
+            json!([{"temperature_2m":-1,"apparent_temperature":51},{"temperature_2m":-1},{"temperature_2m":2}])
+        );
         assert_eq!(f.signed(Temperature(51)), Temperature(-51));
         assert_eq!(f.signed(Temperature(55)), Temperature(-55));
         assert_eq!(f.signed(Temperature(1)), Temperature(-1));
@@ -332,9 +329,9 @@ mod tests {
         let mut report = json!({
             "current":{"temperature_2m":2.3,"apparent_temperature":-0.4,"wind_speed_10m":2.3,"relative_humidity_2m":76},
             "current_units":{"temperature_2m":"°C","apparent_temperature":"°C","wind_speed_10m":"m/s","relative_humidity_2m":"%"},
-            "hourly":{"temperature_2m":[-2.5,-0.5,-0.49,0.49,0.5,2.5,null]},
+            "hourly":[{"temperature_2m":-2.5},{"temperature_2m":-0.5},{"temperature_2m":-0.49},{"temperature_2m":0.49},{"temperature_2m":0.5},{"temperature_2m":2.5},{"temperature_2m":null}],
             "hourly_units":{"temperature_2m":"°C"},
-            "daily":{"temperature_2m_min":[-2.7],"apparent_temperature_max":[10.3],"sunrise":["06:25"]},
+            "daily":[{"temperature_2m_min":-2.7,"apparent_temperature_max":10.3,"sunrise":"06:25"}],
             "daily_units":{"temperature_2m_min":"°C","apparent_temperature_max":"°C","sunrise":"iso8601"}
         }).to_string();
         Forecast::default().prepare(&mut report);
@@ -344,12 +341,12 @@ mod tests {
             json!({"temperature_2m":2,"apparent_temperature":0,"wind_speed_10m":2.3,"relative_humidity_2m":76})
         );
         assert_eq!(
-            data["hourly"]["temperature_2m"],
-            json!([-3, -1, 0, 0, 1, 3, null])
+            data["hourly"],
+            json!([{"temperature_2m":-3},{"temperature_2m":-1},{"temperature_2m":0},{"temperature_2m":0},{"temperature_2m":1},{"temperature_2m":3},{"temperature_2m":null}])
         );
         assert_eq!(
             data["daily"],
-            json!({"temperature_2m_min":[-3],"apparent_temperature_max":[10],"sunrise":["06:25"]})
+            json!([{"temperature_2m_min":-3,"apparent_temperature_max":10,"sunrise":"06:25"}])
         );
         for (n, expected) in [
             (-52.5, -53),
@@ -405,8 +402,12 @@ mod tests {
                 [(1..2, Snow)]
             );
         }
-        let huge = Value::Array(vec![json!({"phrase":"one","show":"rain","value":null}); 17]);
-        assert!(Script::parse("one", &huge, None, None).is_none());
+        let many = Value::Array(vec![
+            json!({"phrase":"one","show":"rain","value":null});
+            100
+        ]);
+        let script = Script::parse(&"one ".repeat(100), &many, None, None).unwrap();
+        assert_eq!(script.cues.len(), 64);
     }
 
     #[test]

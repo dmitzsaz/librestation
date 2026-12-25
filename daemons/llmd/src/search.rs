@@ -3,16 +3,18 @@
 //! instant-answer API; an anti-bot page counts as a failed attempt. Results are cached for two
 //! minutes.
 
+use crate::tools::UA;
 use scraper::{Html, Selector};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 const CACHE_TTL: Duration = Duration::from_secs(120);
+/// How long to leave DuckDuckGo alone after it failed.
+const REST: Duration = Duration::from_secs(3600);
 const MAX_BODY: u64 = 2 << 20;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Hit {
     pub title: String,
     pub url: String,
@@ -23,6 +25,7 @@ pub struct Search {
     agent: ureq::Agent,
     timeout: Duration,
     cache: Mutex<HashMap<String, (Instant, Vec<Hit>)>>,
+    failed: Mutex<Option<Instant>>,
 }
 
 enum Page {
@@ -33,30 +36,40 @@ enum Page {
 }
 
 impl Search {
-    pub fn new(agent: ureq::Agent) -> Self {
+    pub fn new(agent: ureq::Agent, timeout: Duration) -> Self {
         Search {
             agent,
-            timeout: Duration::from_secs(20),
-            cache: Mutex::new(HashMap::new()),
+            timeout,
+            cache: Mutex::default(),
+            failed: Mutex::default(),
         }
     }
 
-    pub fn with_timeout(agent: ureq::Agent, timeout: Duration) -> Self {
-        let mut search = Self::new(agent);
-        search.timeout = timeout;
-        search
+    /// DuckDuckGo refused or found nothing a short while ago, so the model
+    /// gets the search of its own service instead.
+    pub fn down(&self) -> bool {
+        let failed = *self.failed.lock().unwrap();
+        failed.is_some_and(|t| t.elapsed() < REST)
     }
 
     pub fn search(&self, query: &str, max: usize) -> Result<Vec<Hit>, String> {
-        let query = query.trim();
+        if self.down() {
+            return Err("DuckDuckGo does not answer. Use web_search instead".into());
+        }
+        let found = self.look_up(query, max);
+        if let Err(e) = &found {
+            log::warn!("web search: {e}");
+            *self.failed.lock().unwrap() = Some(Instant::now());
+        }
+        found.map_err(|e| format!("{e}. Use web_search instead"))
+    }
+
+    fn look_up(&self, query: &str, max: usize) -> Result<Vec<Hit>, String> {
         let max = max.clamp(1, 10);
         if let Some((t, hits)) = self.cache.lock().unwrap().get(query) {
             if t.elapsed() < CACHE_TTL {
                 return Ok(hits.iter().take(max).cloned().collect());
             }
-        }
-        if query.is_empty() {
-            return Err("query required".into());
         }
         let deadline = Instant::now() + self.timeout;
         let mut errors = Vec::new();
@@ -71,7 +84,8 @@ impl Search {
             match self.fetch(url, query, post, deadline) {
                 Ok(body) => match parse_page(&body, url.contains("lite")) {
                     Page::Hits(h) => return Ok(self.keep(query, h, max)),
-                    Page::NoResults => return Ok(vec![]),
+                    // An unwelcome client gets an empty page as well.
+                    Page::NoResults => return Err("DuckDuckGo found nothing".into()),
                     Page::Blocked => {
                         blocked = true;
                         errors.push(format!("{name}: anti-bot challenge"));
@@ -95,10 +109,9 @@ impl Search {
     }
 
     fn keep(&self, query: &str, hits: Vec<Hit>, max: usize) -> Vec<Hit> {
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(query.to_string(), (Instant::now(), hits.clone()));
+        let mut cache = self.cache.lock().unwrap();
+        cache.retain(|_, (t, _)| t.elapsed() < CACHE_TTL);
+        cache.insert(query.to_string(), (Instant::now(), hits.clone()));
         hits.into_iter().take(max).collect()
     }
 
@@ -109,35 +122,11 @@ impl Search {
         post: bool,
         deadline: Instant,
     ) -> Result<String, String> {
-        let hdr = |r: ureq::RequestBuilder<ureq::typestate::WithoutBody>| {
-            r.header(
-                "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Referer", "https://duckduckgo.com/")
-            .header("User-Agent", UA)
-        };
+        let left = crate::tools::remaining(deadline)?;
         let resp = if post {
-            self.agent
-                .post(url)
-                .header(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                )
-                .header("Accept-Language", "en-US,en;q=0.9")
-                .header("Referer", "https://duckduckgo.com/")
-                .header("User-Agent", UA)
-                .config()
-                .timeout_global(Some(crate::tools::remaining(deadline)?))
-                .build()
-                .send_form([("q", query)])
+            browser(self.agent.post(url), left).send_form([("q", query)])
         } else {
-            hdr(self.agent.get(url).query("q", query))
-                .config()
-                .timeout_global(Some(crate::tools::remaining(deadline)?))
-                .build()
-                .call()
+            browser(self.agent.get(url).query("q", query), left).call()
         };
         let mut r = resp.map_err(|e| e.to_string())?;
         let s = r.status().as_u16();
@@ -225,6 +214,20 @@ impl Search {
     }
 }
 
+fn browser<B>(request: ureq::RequestBuilder<B>, left: Duration) -> ureq::RequestBuilder<B> {
+    request
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Referer", "https://duckduckgo.com/")
+        .header("User-Agent", UA)
+        .config()
+        .timeout_global(Some(left))
+        .build()
+}
+
 fn title_of(text: &str) -> String {
     for sep in [" - ", " — ", ": "] {
         if let Some((p, _)) = text.split_once(sep) {
@@ -243,39 +246,12 @@ fn real_url(href: &str) -> String {
     } else {
         href.to_string()
     };
-    if let Some(q) = href.split_once('?').map(|(_, q)| q) {
-        for kv in q.split('&') {
-            if let Some(v) = kv.strip_prefix("uddg=") {
-                return pct_decode(v);
-            }
-        }
-    }
-    href
-}
-
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'%' if i + 3 <= b.len() => match std::str::from_utf8(&b[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-            {
-                Some(v) => {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-                None => out.push(b'%'),
-            },
-            b'+' => out.push(b' '),
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let target = href.split_once('?').and_then(|(_, q)| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "uddg")
+            .map(|(_, v)| v.into_owned())
+    });
+    target.unwrap_or(href)
 }
 
 fn text_of(e: scraper::ElementRef) -> String {
@@ -356,6 +332,19 @@ fn parse_page(body: &str, lite: bool) -> Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_search_is_not_tried_again_for_a_while() {
+        let search = Search::new(ureq::Agent::new_with_defaults(), Duration::ZERO);
+        assert!(!search.down());
+        assert!(search
+            .search("a song", 5)
+            .unwrap_err()
+            .contains("web_search"));
+        assert!(search.down());
+        *search.failed.lock().unwrap() = Instant::now().checked_sub(REST);
+        assert!(!search.down());
+    }
 
     #[test]
     fn parses_html_and_lite_pages() {

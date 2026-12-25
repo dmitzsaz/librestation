@@ -20,5 +20,5 @@
     "paired_cutoff": 0.93,
     "refractory_ms": 2000
   },
-  "earcon": "/data/librestation/sounds/spotter_start.wav"
+  "earcon": "builtin"
 }

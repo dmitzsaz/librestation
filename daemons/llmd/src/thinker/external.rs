@@ -9,7 +9,8 @@ mod agent;
 pub use agent::cli;
 
 pub enum Action {
-    /// Only a local routing decision can transfer work back to Codex.
+    /// Hand the request to the built-in thinker: explicit station routing, no
+    /// connection before sending, or an agent error before any station tool call.
     Local {
         text: String,
         context: &'static str,

@@ -29,10 +29,7 @@ static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 pub fn holidays(agent: &ureq::Agent, a: &Value, timeout: Duration) -> Result<Value, String> {
     let (url, label) = match string(a, "url") {
         "" => {
-            let region = match string(a, "region") {
-                "" => "russian",
-                r => r,
-            };
+            let region = string(a, "region");
             let lang = match string(a, "lang") {
                 "" => "ru",
                 l => l,
@@ -41,7 +38,7 @@ pub fn holidays(agent: &ureq::Agent, a: &Value, timeout: Duration) -> Result<Val
                 |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             if !ok(region) || !ok(lang) {
                 return Err(
-                    "region and lang are short ids such as russian, jewish, usa / ru, en".into(),
+                    "region is required without url; region and lang are short ids such as russian, jewish, usa / ru, en".into(),
                 );
             }
             (
@@ -119,21 +116,21 @@ fn feed(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<Vec<Event>,
         .call()
         .map_err(|e| format!("calendar: {e}"))?;
     let body = String::from_utf8_lossy(&read(response)?).into_owned();
-    let events = parse(&body);
+    let events = parse(&body)?;
     if events.is_empty() {
         return Err("calendar: no events in the feed (wrong region or not an iCal file?)".into());
     }
-    CACHE
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(url.to_string(), (Instant::now(), events.clone()));
+    let mut cache = CACHE.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    cache.retain(|_, (at, _)| at.elapsed() < TTL);
+    cache.insert(url.to_string(), (Instant::now(), events.clone()));
     Ok(events)
 }
 
 /// VEVENTs with a DTSTART (date or date-time: the date part is used), SUMMARY and the first
 /// line of DESCRIPTION as the kind ("Public holiday", "Observance", "Государственный праздник").
-fn parse(ics: &str) -> Vec<Event> {
+/// A recurring event is an error: only its first date would be found.
+fn parse(ics: &str) -> Result<Vec<Event>, String> {
     // Unfold continuation lines (RFC 5545 §3.1).
     let mut lines: Vec<String> = Vec::new();
     for raw in ics.split('\n') {
@@ -148,6 +145,7 @@ fn parse(ics: &str) -> Vec<Event> {
     }
     let mut out = Vec::new();
     let mut cur: Option<(Option<Date>, Option<Date>, String, String)> = None;
+    let mut alarm = false;
     for l in &lines {
         match l.as_str() {
             "BEGIN:VEVENT" => cur = Some((None, None, String::new(), String::new())),
@@ -164,6 +162,10 @@ fn parse(ics: &str) -> Vec<Event> {
                     });
                 }
             }
+            // An alarm inside the event has its own SUMMARY and DESCRIPTION.
+            "BEGIN:VALARM" => alarm = true,
+            "END:VALARM" => alarm = false,
+            _ if alarm => {}
             _ => {
                 let (Some(c), Some((head, value))) = (cur.as_mut(), l.split_once(':')) else {
                     continue;
@@ -171,7 +173,16 @@ fn parse(ics: &str) -> Vec<Event> {
                 let name = head.split(';').next().unwrap_or("");
                 match name {
                     "DTSTART" => c.0 = ical_date(value),
-                    "DTEND" => c.1 = ical_date(value),
+                    // A time after midnight makes this date the last day, not the day after it.
+                    "DTEND" => {
+                        c.1 = ical_date(value).and_then(|d| match value.get(8..15) {
+                            Some(t) if t != "T000000" => d.tomorrow().ok(),
+                            _ => Some(d),
+                        })
+                    }
+                    "RRULE" => {
+                        return Err("calendar: this feed has recurring events, which are not supported; use a region calendar".into())
+                    }
                     "SUMMARY" => c.2 = unescape(value),
                     "DESCRIPTION" => {
                         c.3 = unescape(value)
@@ -186,7 +197,7 @@ fn parse(ics: &str) -> Vec<Event> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn ical_date(v: &str) -> Option<Date> {
@@ -222,7 +233,7 @@ mod tests {
                    DESCRIPTION:Государственный праздник\r\nSUMMARY:Новогодние каникулы\r\nEND:VEVENT\r\n\
                    BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260223\r\nDESCRIPTION:Observance\\nTo hide observances\\, go\r\n\
                    SUMMARY:День защитника\r\n  Отечества\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let ev = parse(ics);
+        let ev = parse(ics).unwrap();
         assert_eq!(ev.len(), 2);
         assert_eq!(ev[0].start, Date::constant(2026, 1, 1));
         assert_eq!(ev[0].end, Date::constant(2026, 1, 9));
@@ -230,5 +241,30 @@ mod tests {
         assert_eq!(ev[1].title, "День защитника Отечества");
         assert_eq!(ev[1].end, Date::constant(2026, 2, 24));
         assert_eq!(ev[1].kind, "Observance");
+    }
+
+    #[test]
+    fn parses_timed_events_with_alarms_and_refuses_recurring_ones() {
+        let zone = "BEGIN:VTIMEZONE\nBEGIN:STANDARD\nDTSTART:19701025T030000\nRRULE:FREQ=YEARLY\nEND:STANDARD\nEND:VTIMEZONE\n";
+        let event = "BEGIN:VEVENT\nDTSTART:20261224T230000\nDTEND:20261225T010000Z\nSUMMARY:Night service\n\
+                     DESCRIPTION:Observance\nBEGIN:VALARM\nSUMMARY:Mail\nDESCRIPTION:Reminder\nEND:VALARM\nEND:VEVENT\n";
+        let ev = parse(&format!("{zone}{event}")).unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].end, Date::constant(2026, 12, 26));
+        assert_eq!(
+            (ev[0].title.as_str(), ev[0].kind.as_str()),
+            ("Night service", "Observance")
+        );
+        let midnight = parse(&event.replace("T010000Z", "T000000Z")).unwrap();
+        assert_eq!(midnight[0].end, Date::constant(2026, 12, 25));
+        let yearly = event.replace("SUMMARY:Night", "RRULE:FREQ=YEARLY\nSUMMARY:Night");
+        assert!(parse(&yearly).unwrap_err().contains("recurring"));
+    }
+
+    #[test]
+    fn a_calendar_needs_a_region_or_a_url() {
+        let agent = ureq::Agent::new_with_defaults();
+        let error = holidays(&agent, &json!({}), Duration::ZERO).unwrap_err();
+        assert!(error.starts_with("region is required"));
     }
 }

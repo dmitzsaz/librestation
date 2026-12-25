@@ -21,7 +21,7 @@ use crate::net;
 use crate::session::{Channel, LiveSession, SessionEvent, SessionFactory};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -43,8 +43,8 @@ const FRAME: Duration = Duration::from_millis(20);
 const RATE: u32 = 48_000;
 /// RTP timestamp step per 20 ms Opus frame.
 const OPUS_STEP: u64 = 960;
-/// Call setup limit; the microphone is buffered for all of it (the pre-roll plus what the user
-/// said right after the wake word), so nothing said meanwhile is lost.
+/// Media connection limit, counted from the end of the HTTP setup. Also the microphone backlog
+/// kept meanwhile: beyond it the oldest audio, the pre-roll first, is dropped.
 const SETUP_LIMIT: Duration = Duration::from_secs(20);
 /// Backlog (in 20 ms frames) above which frames go out at double speed until the stream is live.
 const CATCH_UP_FRAMES: usize = 5;
@@ -107,7 +107,6 @@ impl SessionFactory for GptLiveFactory {
 enum Cmd {
     Audio(Vec<i16>),
     Append(Value),
-    Close,
 }
 
 pub struct GptLiveSession {
@@ -132,7 +131,6 @@ impl LiveSession for GptLiveSession {
         }
     }
     fn close(&mut self) {
-        let _ = self.cmd.send(Cmd::Close);
         self.stop.store(true, Ordering::SeqCst);
     }
 }
@@ -269,15 +267,11 @@ fn create_call(
 
 /// UDP socket on the address this host uses towards the internet (the host ICE candidate).
 fn direct_socket() -> Result<UdpSocket, String> {
-    UdpSocket::bind(SocketAddr::new(local_ipv4()?, 0)).map_err(|e| format!("udp: {e}"))
-}
-
-/// The address this host uses towards the internet (for the host ICE candidate).
-fn local_ipv4() -> Result<IpAddr, String> {
     let s = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     s.connect("1.1.1.1:53")
         .map_err(|e| format!("no IPv4 route: {e}"))?;
-    Ok(s.local_addr().map_err(|e| e.to_string())?.ip())
+    let ip = s.local_addr().map_err(|e| e.to_string())?.ip();
+    UdpSocket::bind(SocketAddr::new(ip, 0)).map_err(|e| format!("udp: {e}"))
 }
 
 /// Which codec the call ended up with.
@@ -369,7 +363,6 @@ fn run(
             stop.clone(),
             started.clone(),
         );
-        let hdrs: Vec<(&str, String)> = hdrs.iter().map(|(k, v)| (*k, v.clone())).collect();
         let url = format!("{SIDEBAND_URL}{id}");
         std::thread::Builder::new()
             .name("gptlive-ws".into())
@@ -428,8 +421,7 @@ fn media_loop(
         .map_err(|e| e.to_string())?;
     enc.set_bitrate(opus::Bitrate::Bits(32_000)).ok();
     let mut dec = opus::Decoder::new(RATE, opus::Channels::Mono).map_err(|e| e.to_string())?;
-    let mut down = g711::Down2::default();
-    let mut down3 = crate::audio::Down3::default();
+    let mut down = crate::audio::Decimate::new(mic_rate, 8_000);
     let mut mic: VecDeque<i16> = VecDeque::new(); // at mic_rate
                                                   // RTP media time (48 kHz) the next incoming Opus packet should start at.
     let mut expected_in: Option<u64> = None;
@@ -445,7 +437,6 @@ fn media_loop(
     let mut stats = Stats::new();
     loop {
         if stop.load(Ordering::SeqCst) {
-            let _ = side.send(json!({ "type": "session.close" }));
             rtc.disconnect();
             return Ok(());
         }
@@ -543,8 +534,7 @@ fn media_loop(
             match c {
                 Cmd::Audio(pcm) => {
                     mic.extend(pcm);
-                    // Never drop what was said after the wake word: the backlog is sent (faster
-                    // than real time, below) once the session runs. Only a stall past 5 s is cut.
+                    // Sent faster than real time (below) once the session runs.
                     if mic.len() > max_backlog {
                         log::warn!(
                             "gpt-live: microphone backlog over {} s, oldest audio dropped",
@@ -558,7 +548,6 @@ fn media_loop(
                 Cmd::Append(m) => {
                     let _ = side.send(m);
                 }
-                Cmd::Close => stop.store(true, Ordering::SeqCst),
             }
         }
         // Outgoing audio, one 20 ms frame at a time. Before the session runs: silence on the
@@ -604,13 +593,7 @@ fn media_loop(
                         }
                         Audio::Pcmu => {
                             let mut s8 = Vec::with_capacity(160);
-                            if mic_rate == 48_000 {
-                                let mut s16 = Vec::with_capacity(320);
-                                down3.push(&frame, &mut s16);
-                                down.push(&s16, &mut s8);
-                            } else {
-                                down.push(&frame, &mut s8);
-                            }
+                            down.push(&frame, &mut s8);
                             (
                                 s8.iter().map(|&s| g711::encode(s)).collect(),
                                 Frequency::new(8000).unwrap(),
@@ -688,32 +671,19 @@ fn sideband(
     stop: &AtomicBool,
     started: &AtomicBool,
 ) -> Result<(), String> {
-    let wanted = [
-        "Authorization",
-        "ChatGPT-Account-ID",
-        "OpenAI-Alpha",
-        "session-id",
-        "thread-id",
-        "x-session-id",
-        "originator",
-        "User-Agent",
-    ];
-    let h: Vec<(&str, String)> = hdrs
-        .iter()
-        .filter(|(k, _)| wanted.contains(k))
-        .cloned()
-        .collect();
     let mut ws = None;
     let mut last = String::new();
     for attempt in 0..5 {
-        match net::websocket(url, &h, proxy) {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(100 << attempt));
+        }
+        match net::websocket(url, hdrs, proxy) {
             Ok(w) => {
                 ws = Some(w);
                 break;
             }
             Err(e) => last = e,
         }
-        std::thread::sleep(Duration::from_millis(200 << attempt));
     }
     let mut ws = ws.ok_or(last)?;
     net::ws_tcp(&ws)

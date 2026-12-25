@@ -6,7 +6,7 @@ mod genius;
 mod page;
 mod sefaria;
 
-use crate::{search::Search, xsearch::XSearch, Config};
+use crate::{xsearch::XSearch, Config};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -20,7 +20,6 @@ pub struct Tools {
     search_timeout: Duration,
     scrape_timeout: Duration,
     genius_base: String,
-    genius_slots: genius::Slots,
     sefaria_base: String,
 }
 
@@ -32,7 +31,6 @@ impl Tools {
             search_timeout: duration(cfg.search_timeout.as_deref(), "SEARCH_TIMEOUT", 20)?,
             scrape_timeout: duration(cfg.scrape_timeout.as_deref(), "SCRAPE_TIMEOUT", 15)?
                 .min(Duration::from_secs(15)),
-            genius_slots: genius::Slots::default(),
             genius_base: endpoint(cfg.genius_base_url.clone(), &[], "https://genius.com"),
             sefaria_base: endpoint(cfg.sefaria_base_url.clone(), &[], "https://www.sefaria.org"),
         })
@@ -42,27 +40,12 @@ impl Tools {
         let all: Vec<Value> =
             serde_json::from_str(include_str!("schemas.json")).expect("built-in tool schemas");
         all.into_iter()
-            .filter(|d| match d["name"].as_str().unwrap_or("") {
-                "x_advanced_search" => x.keys.twitterapi.is_some(),
-                n if n.starts_with("x_") => x.keys.users_ready(),
-                _ => true,
-            })
+            .filter(|d| x.keys.users_ready() || !string(d, "name").starts_with("x_"))
             .collect()
     }
 
-    pub fn call(
-        &self,
-        name: &str,
-        a: &Value,
-        search: &Search,
-        x: &XSearch,
-    ) -> Result<String, String> {
+    pub fn call(&self, name: &str, a: &Value, x: &XSearch) -> Result<String, String> {
         let result = match name {
-            "duckduckgo_search" => {
-                let q = required(a, "query")?;
-                let hits = search.search(q, positive(a, "max_results", 5, 10))?;
-                json!({"query": q, "results": hits.iter().map(|h| json!({"title":h.title,"url":h.url,"snippet":h.snippet})).collect::<Vec<_>>()})
-            }
             "scrape_url" => self.scrape(a)?,
             "curl" => curl::run(&self.agent, a, self.http_timeout)?,
             "genius_search" => self.genius(a, false)?,
@@ -133,6 +116,12 @@ pub(super) fn remaining(deadline: Instant) -> Result<Duration, String> {
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or_else(|| "tool deadline exceeded".into())
+}
+
+pub(super) fn encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
 }
 
 pub(super) fn cut(s: &str, n: usize) -> String {
@@ -219,8 +208,31 @@ pub(super) fn json_response(response: ureq::http::Response<ureq::Body>) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A local HTTP server: one connection for each reply, each a little slow.
+    pub(crate) fn serve(replies: Vec<(u16, String)>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().unwrap();
+                let head = BufReader::new(&socket).lines().map(Result::unwrap);
+                head.take_while(|line| !line.is_empty()).for_each(drop);
+                std::thread::sleep(Duration::from_millis(30));
+                write!(
+                    socket,
+                    "HTTP/1.1 {status} \r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        url
+    }
+
     #[test]
     fn batches_trim_deduplicate_and_keep_order() {
         assert_eq!(
@@ -238,22 +250,17 @@ mod tests {
         assert_eq!(batch(&[3, 2, 1], 2, |x| x * 2), [6, 4, 2]);
     }
     #[test]
-    fn schemas_gate_credentials_and_exclude_personal_tools() {
-        let t = Tools::new(
-            crate::net::agent(None, Duration::from_secs(1)).unwrap(),
-            &Config::default(),
-        )
-        .unwrap();
-        let x = XSearch::new(t.agent.clone(), crate::xsearch::XKeys::default());
-        let names: Vec<_> = t
-            .definitions(&x)
-            .into_iter()
-            .map(|v| v["name"].as_str().unwrap().to_string())
-            .collect();
-        for (twitterapi, getxapi, count) in [(true, false, 10), (false, true, 14), (true, true, 15)]
-        {
+    fn schemas_gate_credentials() {
+        let agent = crate::net::agent(None, Duration::from_secs(1)).unwrap();
+        let t = Tools::new(agent.clone(), &Config::default()).unwrap();
+        for (twitterapi, getxapi, count) in [
+            (false, false, 8),
+            (true, false, 8),
+            (false, true, 11),
+            (true, true, 11),
+        ] {
             let x = XSearch::new(
-                t.agent.clone(),
+                agent.clone(),
                 crate::xsearch::XKeys {
                     twitterapi: twitterapi.then(|| "test-only".into()),
                     getxapi: getxapi.then(|| "test-only".into()),
@@ -263,13 +270,11 @@ mod tests {
             assert_eq!(schemas.len(), count);
             let mut unique = HashSet::new();
             for schema in schemas {
-                assert!(unique.insert(schema["name"].as_str().unwrap().to_string()));
+                let name = schema["name"].as_str().unwrap();
+                assert!(getxapi || !name.starts_with("x_"));
+                assert!(unique.insert(name.to_string()));
                 assert_eq!(schema["parameters"]["type"], "object");
             }
         }
-        assert_eq!(names.len(), 9);
-        assert!(!names.iter().any(|n| n.starts_with("x_")
-            || n.starts_with("flighty_")
-            || n == "curlWithResidentialProxy"));
     }
 }

@@ -3,7 +3,7 @@
 //! GetXAPI, users via GetXAPI. Cursor pagination, 429 retries (TwitterAPI.io), tweets reduced to
 //! the fields the model needs.
 
-use crate::tools::{batch, cut, duration, endpoint, inputs, positive, remaining, required, string};
+use crate::tools::{cut, duration, endpoint, positive, remaining, required, setting, string};
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
 
@@ -23,13 +23,9 @@ pub struct XKeys {
 impl XKeys {
     /// Config values, else `TWITTERAPI_IO_API_KEY` / `GETXAPI_API_KEY` from the environment.
     pub fn resolve(twitterapi: Option<String>, getxapi: Option<String>) -> XKeys {
-        let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let pick = |cfg: Option<String>, envs: &[&str]| {
-            clean(cfg).or_else(|| envs.iter().find_map(|k| clean(std::env::var(k).ok())))
-        };
         XKeys {
-            twitterapi: pick(twitterapi, &["TWITTERAPI_IO_API_KEY", "TWITTERAPI_API_KEY"]),
-            getxapi: pick(getxapi, &["GETXAPI_API_KEY", "GETXAPI_TOKEN"]),
+            twitterapi: setting(twitterapi, &["TWITTERAPI_IO_API_KEY", "TWITTERAPI_API_KEY"]),
+            getxapi: setting(getxapi, &["GETXAPI_API_KEY", "GETXAPI_TOKEN"]),
         }
     }
     pub fn tweets_ready(&self) -> bool {
@@ -83,15 +79,6 @@ impl XSearch {
         x.timeout = duration(cfg.search_timeout.as_deref(), "SEARCH_TIMEOUT", 20)?
             .max(Duration::from_secs(20));
         Ok(x)
-    }
-
-    fn get(
-        &self,
-        api: &Api,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> Result<Map<String, Value>, String> {
-        self.get_until(api, path, query, Instant::now() + self.timeout)
     }
 
     fn get_until(
@@ -192,15 +179,16 @@ impl XSearch {
         } else {
             "Latest"
         };
+        let deadline = Instant::now() + self.timeout;
         let mut errors = Vec::new();
         if self.keys.twitterapi.is_some() {
             match self.paged(
                 &Api::TwitterApi,
                 "/twitter/tweet/advanced_search",
                 &[("query", query), ("queryType", qt)],
-                "tweets",
-                "has_next_page",
-                pages.clamp(1, MAX_PAGES),
+                ("tweets", |t| compact_tweet(t, 0)),
+                pages,
+                deadline,
             ) {
                 Ok(v) => return ("TwitterAPI.io".into(), Ok(v)),
                 Err(e) => errors.push(e),
@@ -211,9 +199,9 @@ impl XSearch {
                 &Api::GetXApi,
                 "/twitter/tweet/advanced_search",
                 &[("q", query), ("product", qt)],
-                "tweets",
-                "has_more",
-                pages.clamp(1, MAX_PAGES),
+                ("tweets", |t| compact_tweet(t, 0)),
+                pages,
+                deadline,
             ) {
                 Ok(v) => return ("GetXAPI".into(), Ok(v)),
                 Err(e) => errors.push(e),
@@ -230,57 +218,55 @@ impl XSearch {
             &Api::GetXApi,
             "/twitter/user/search",
             &[("q", query)],
-            "users",
-            "has_more",
-            pages.clamp(1, MAX_PAGES),
+            ("users", compact_user),
+            pages,
+            Instant::now() + self.timeout,
         )
     }
 
+    /// Follows the cursor and projects each item of `list` once.
     fn paged(
         &self,
         api: &Api,
         path: &str,
         base: &[(&str, &str)],
-        list: &str,
-        more_key: &str,
+        (list, project): (&str, fn(&Value) -> Value),
         pages: u32,
+        deadline: Instant,
     ) -> Result<Value, String> {
+        let more_key = match api {
+            Api::TwitterApi => "has_next_page",
+            Api::GetXApi => "has_more",
+        };
         let mut items: Vec<Value> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut cursor = String::new();
         let mut done_pages = 0;
         let mut has_more = false;
-        let deadline = Instant::now() + self.timeout;
-        for _ in 0..pages {
-            let mut q: Vec<(&str, &str)> = base.to_vec();
+        for _ in 0..pages.clamp(1, MAX_PAGES) {
+            let mut q = base.to_vec();
             if !cursor.is_empty() {
                 q.push(("cursor", &cursor));
             }
             let v = self.get_until(api, path, &q, deadline)?;
             done_pages += 1;
-            for it in v.get(list).and_then(Value::as_array).into_iter().flatten() {
-                let c = if list == "tweets" {
-                    compact_tweet(it, 0)
-                } else {
-                    compact_user(it)
-                };
-                let id = c["id"].as_str().unwrap_or("").to_string();
-                if c.as_object().is_some_and(|o| !o.is_empty())
-                    && (id.is_empty() || seen.insert(id))
-                {
+            for item in v.get(list).and_then(Value::as_array).into_iter().flatten() {
+                let c = project(item);
+                // The id is a string or a number.
+                let new = c.get("id").is_none_or(|id| seen.insert(id.to_string()));
+                if new && c.as_object().is_some_and(|o| !o.is_empty()) {
                     items.push(c);
                 }
             }
-            has_more = v.get(more_key).and_then(Value::as_bool).unwrap_or(false);
-            let next = v
-                .get("next_cursor")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if !has_more || next.is_empty() {
+            has_more = v.get(more_key).is_some_and(|v| {
+                v.as_bool()
+                    .unwrap_or_else(|| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true")))
+            });
+            let next = v.get("next_cursor").and_then(Value::as_str).unwrap_or("");
+            if !has_more || next.is_empty() || next == cursor {
                 break;
             }
-            cursor = next;
+            cursor = next.into();
         }
         Ok(json!({ "pages": done_pages, "count": items.len(), "has_more": has_more, list: items }))
     }
@@ -379,6 +365,37 @@ mod tests {
         assert!(c["quoted"].get("quoted").is_none() && c.get("entities").is_none());
     }
 
+    fn search(url: String) -> XSearch {
+        let agent = crate::net::agent(None, Duration::from_secs(5)).unwrap();
+        let keys = XKeys::resolve(Some("k1".into()), Some("k2".into()));
+        let mut x = XSearch::new(agent, keys);
+        x.twitterapi_url = url.clone();
+        x.getxapi_url = url;
+        x
+    }
+
+    #[test]
+    fn stops_at_a_repeated_cursor_and_drops_repeated_tweets() {
+        let page = json!({"tweets":[{"id":1}],"has_next_page":"true","next_cursor":"a"});
+        let x = search(crate::tools::tests::serve(vec![(200, page.to_string()); 2]));
+        let (provider, found) = x.tweets("q", "Latest", 5);
+        assert_eq!(provider, "TwitterAPI.io");
+        assert_eq!(
+            found.unwrap(),
+            json!({"pages":2,"count":1,"has_more":true,"tweets":[{"id":1}]})
+        );
+    }
+
+    #[test]
+    fn both_providers_share_one_deadline() {
+        // The connection is accepted by the system, but nobody answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut x = search(format!("http://{}", silent.local_addr().unwrap()));
+        x.timeout = Duration::from_millis(100);
+        let error = x.tweets("q", "Latest", 1).1.unwrap_err();
+        assert!(error.ends_with("; tool deadline exceeded"), "{error}");
+    }
+
     #[test]
     fn keys_from_config_or_env() {
         let k = XKeys::resolve(Some(" k1 ".into()), Some("".into()));
@@ -413,19 +430,12 @@ fn retry_wait(header: &str, body: &str) -> Duration {
 }
 
 fn username(raw: &str) -> String {
-    let raw = raw.trim().trim_start_matches('@');
-    if let Ok(u) = url::Url::parse(raw) {
-        if u.host_str().is_some() {
-            return u
-                .path()
-                .trim_matches('/')
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .into();
-        }
-    }
-    raw.trim_matches(['/', ' ']).into()
+    let raw = raw.trim().trim_matches('/');
+    let raw = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    // In a URL the name is the first path segment.
+    let name = raw.split_once('/').map_or(raw, |(_, path)| path);
+    let name = name.split(['/', '?', '#']).next().unwrap_or("");
+    name.trim_start_matches('@').into()
 }
 
 fn tweet_id(id: &str, raw_url: &str) -> String {
@@ -441,7 +451,7 @@ fn tweet_id(id: &str, raw_url: &str) -> String {
     String::new()
 }
 
-/// Standalone lookups keep the Go field names; parallel_search keeps its existing compact shape.
+/// Fuller than the compact projection: these tools read a few chosen posts, parallel_search many.
 fn lookup_user(u: &Value) -> Value {
     let mut out = Map::new();
     for (to, from) in [
@@ -569,106 +579,20 @@ fn lookup_tweet(t: &Value, depth: u8) -> Value {
 }
 
 impl XSearch {
-    fn lookup_pages(
-        &self,
-        api: &Api,
-        path: &str,
-        base: &[(&str, &str)],
-        users: bool,
-        pages: usize,
-        deadline: Instant,
-    ) -> Result<Value, String> {
-        let mut cursor = String::new();
-        let mut has_more = false;
-        let mut done = 0;
-        let mut items = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..pages {
-            let mut q = base.to_vec();
-            if !cursor.is_empty() {
-                q.push(("cursor", &cursor));
-            }
-            let v = self.get_until(api, path, &q, deadline)?;
-            done += 1;
-            for t in v
-                .get(if users { "users" } else { "tweets" })
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let c = if users {
-                    lookup_user(t)
-                } else {
-                    lookup_tweet(t, 0)
-                };
-                let id = c["id"].as_str().map(str::to_string).unwrap_or_else(|| {
-                    if c["id"].is_number() {
-                        c["id"].to_string()
-                    } else {
-                        String::new()
-                    }
-                });
-                if c.as_object().is_some_and(|m| !m.is_empty())
-                    && (id.is_empty() || seen.insert(id))
-                {
-                    items.push(c);
-                }
-            }
-            has_more = v
-                .get(match api {
-                    Api::TwitterApi => "has_next_page",
-                    Api::GetXApi => "has_more",
-                })
-                .is_some_and(|v| {
-                    v.as_bool().unwrap_or_else(|| {
-                        v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
-                    })
-                });
-            let next = v
-                .get("next_cursor")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let repeated = next == cursor;
-            cursor = next;
-            if !has_more || cursor.is_empty() || repeated {
-                break;
-            }
-        }
-        Ok(
-            json!({"pages":done,if users {"user_count"} else {"tweet_count"}:items.len(),"has_more":has_more,"next_cursor":cursor,if users {"users"} else {"tweets"}:items}),
-        )
-    }
-
     pub fn tool(&self, name: &str, a: &Value) -> Result<Value, String> {
-        let api = if name == "x_advanced_search" {
-            Api::TwitterApi
-        } else {
-            Api::GetXApi
-        };
-        match api {
-            Api::TwitterApi if self.keys.twitterapi.is_none() => {
-                return Err("TwitterAPI.io is not configured".into())
-            }
-            Api::GetXApi if self.keys.getxapi.is_none() => {
-                return Err("GetXAPI is not configured".into())
-            }
-            _ => {}
-        }
         let deadline = Instant::now() + self.timeout;
-        let pages = positive(
-            a,
-            "max_pages",
-            if matches!(api, Api::TwitterApi) { 1 } else { 2 },
-            5,
-        );
         match name {
             "x_get_tweet" => {
                 let id = tweet_id(string(a, "id"), string(a, "url"));
                 if id.is_empty() {
                     return Err("x_get_tweet requires id or tweet url".into());
                 }
-                let v = json!(self.get(&api, "/twitter/tweet/detail", &[("id", &id)])?);
+                let v = json!(self.get_until(
+                    &Api::GetXApi,
+                    "/twitter/tweet/detail",
+                    &[("id", &id)],
+                    deadline
+                )?);
                 Ok(
                     json!({"id":id,"tweet":lookup_tweet(v.get("data").filter(|v|!v.is_null()).unwrap_or(&v),0)}),
                 )
@@ -678,7 +602,12 @@ impl XSearch {
                 if user.is_empty() {
                     return Err("x_user_info requires user_name".into());
                 }
-                let v = json!(self.get(&api, "/twitter/user/info", &[("userName", &user)])?);
+                let v = json!(self.get_until(
+                    &Api::GetXApi,
+                    "/twitter/user/info",
+                    &[("userName", &user)],
+                    deadline
+                )?);
                 Ok(json!({"user":lookup_user(v.get("data").filter(|v|!v.is_null()).unwrap_or(&v))}))
             }
             "x_user_tweets" => {
@@ -693,91 +622,22 @@ impl XSearch {
                 } else {
                     ("userName", user.as_str())
                 };
-                let mut v = self.lookup_pages(
-                    &api,
+                let mut v = self.paged(
+                    &Api::GetXApi,
                     if replies {
                         "/twitter/user/tweets_and_replies"
                     } else {
                         "/twitter/user/tweets"
                     },
                     &[q],
-                    false,
-                    pages,
+                    ("tweets", |t| lookup_tweet(t, 0)),
+                    positive(a, "max_pages", 2, MAX_PAGES as usize) as u32,
                     deadline,
                 )?;
                 v["user_name"] = json!(user);
                 v["user_id"] = json!(id);
                 v["include_replies"] = json!(replies);
                 Ok(v)
-            }
-            "x_search_users" => {
-                let query = required(a, "query")?;
-                let mut v = self.lookup_pages(
-                    &api,
-                    "/twitter/user/search",
-                    &[("q", query)],
-                    true,
-                    pages,
-                    deadline,
-                )?;
-                v["query"] = json!(query);
-                Ok(v)
-            }
-            "x_search_tweets" | "x_advanced_search" => {
-                let queries = inputs(a, "query", "queries", 5, true)?;
-                let order_key = if matches!(api, Api::TwitterApi) {
-                    "query_type"
-                } else {
-                    "product"
-                };
-                let order = if string(a, order_key).eq_ignore_ascii_case("top") {
-                    "Top"
-                } else {
-                    "Latest"
-                };
-                let results = batch(&queries, 5, |query| {
-                    let base = if matches!(api, Api::TwitterApi) {
-                        vec![("query", query.as_str()), ("queryType", order)]
-                    } else {
-                        vec![("q", query.as_str()), ("product", order)]
-                    };
-                    let mut v = match self.lookup_pages(
-                        &api,
-                        "/twitter/tweet/advanced_search",
-                        &base,
-                        false,
-                        pages,
-                        deadline,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            json!({"query":query,order_key:order,"pages":0,"tweet_count":0,"has_more":false,"error":e})
-                        }
-                    };
-                    v["query"] = json!(query);
-                    v[order_key] = json!(order);
-                    v
-                });
-                let ok = results.iter().filter(|r| r.get("error").is_none()).count();
-                if ok == 0 {
-                    return Err(format!(
-                        "{name} failed for all queries: {}",
-                        results
-                            .iter()
-                            .filter_map(|r| r["error"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ));
-                }
-                let count: u64 = results
-                    .iter()
-                    .filter_map(|r| r["tweet_count"].as_u64())
-                    .sum();
-                let mut out = json!({"queries":queries,order_key:order,"max_pages":pages,"success_count":ok,"tweet_count":count,"result_sets":results});
-                if matches!(api, Api::TwitterApi) {
-                    out["note"]=json!("twitterapi.io cursor pagination used; backend waits on 429 rate limits and retries");
-                }
-                Ok(out)
             }
             _ => Err(format!("unknown X tool {name}")),
         }
@@ -791,6 +651,8 @@ mod lookup_tests {
     fn normalizes_users_ids_and_retry_hints() {
         assert_eq!(username(" @alice "), "alice");
         assert_eq!(username("https://x.com/alice/status/1"), "alice");
+        assert_eq!(username("x.com/alice"), "alice");
+        assert_eq!(username("https://x.com/@alice"), "alice");
         assert_eq!(tweet_id("", "https://x.com/a/STATUSES/123?x=1"), "123");
         assert_eq!(tweet_id(" 42 ", "bad"), "42");
         assert_eq!(
@@ -805,7 +667,11 @@ mod lookup_tests {
             &json!({"id":"1","text":"я".repeat(2000),"bookmarks":99,"bookmarkCount":5,"author":{"description":"a".repeat(700)},"entities":{"urls":[{"expanded_url":"https://example.com"}]},"quoted_tweet":{"id":"2","quoted_tweet":{"id":"3"}}}),
             0,
         );
-        assert!(t["text"].as_str().unwrap().starts_with(&"я".repeat(1600)));
+        assert_eq!(t["text"], format!("{}\n...[truncated]", "я".repeat(1600)));
+        assert_eq!(
+            t["author"]["description"],
+            format!("{}\n...[truncated]", "a".repeat(600))
+        );
         assert_eq!(t["metrics"]["bookmarks"], 5);
         assert_eq!(t["expanded_urls"][0]["expanded_url"], "https://example.com");
         assert!(t["quoted_tweet"].get("quoted_tweet").is_none());

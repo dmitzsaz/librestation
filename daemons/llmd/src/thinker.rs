@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const MAX_TOOL_ROUNDS: usize = 6;
@@ -46,7 +46,7 @@ pub struct Turn {
 pub enum Answer {
     Speak(String),
     Directed(String, directed::Script),
-    /// A successful forecast lookup also identifies location-only follow-ups.
+    /// From a forecast lookup, so its numbers are of the weather.
     Forecast(String),
     /// Live room measurements from this delegation only.
     Home(String, hass::Readings),
@@ -81,31 +81,42 @@ fn spoken_answer(
 const MAX_SEARCHES: usize = 10;
 
 /// `parallel_search` combines DuckDuckGo and X queries in one call, run concurrently.
-fn parallel_search_tool(x_tweets: bool, x_users: bool) -> Value {
-    let mut sources = vec!["duckduckgo"];
+/// While DuckDuckGo is down, the hosted search takes its place.
+fn search_tools(down: bool, x_tweets: bool, x_users: bool) -> Vec<Value> {
+    let hosted = down.then(|| json!({ "type": "web_search" }));
+    let mut sources = Vec::new();
+    if !down {
+        sources.push("duckduckgo");
+    }
     if x_tweets {
         sources.push("x");
     }
+    if sources.is_empty() {
+        return hosted.into_iter().collect();
+    }
     let mut props = json!({
-        "query": { "type": "string", "minLength": 1, "description": "Focused search query; X supports exact phrases, from:user, OR, hashtags and filters." },
+        "query": { "type": "string", "minLength": 1, "description": "Focused search query." },
         "source": { "type": "string", "enum": sources, "description": "duckduckgo for web pages, x for X/Twitter." },
         "max_results": { "type": "integer", "minimum": 1, "maximum": 10, "description": "DuckDuckGo results per query; default 5." },
     });
     if x_tweets {
+        props["query"]["description"] = json!(
+            "Focused search query. X supports exact phrases, from:user, OR, hashtags and filters."
+        );
         props["query_type"] = json!({ "type": "string", "enum": ["Latest", "Top"], "description": "X tweet order; default Latest." });
         props["max_pages"] = json!({ "type": "integer", "minimum": 1, "maximum": 5, "description": "X pages per query (~20 tweets each); default 1." });
     }
     if x_users {
         props["search_type"] = json!({ "type": "string", "enum": ["tweets", "users"], "description": "X search target; default tweets." });
     }
-    json!({
+    let searches = json!({
         "type": "function", "name": "parallel_search", "strict": false,
-        "description": "Search DuckDuckGo (web) and X/Twitter concurrently in ONE call: pass a searches array, each entry with query and source. \
-                        Up to 10 searches run at once; results come back in order, each with data or an error. Batch web and X queries together.",
+        "description": "Run up to 10 searches at once: pass a searches array, each entry with a query and one of the listed sources. Results come back in order, each with data or an error.",
         "parameters": { "type": "object", "required": ["searches"], "properties": {
             "searches": { "type": "array", "minItems": 1, "maxItems": MAX_SEARCHES,
                           "items": { "type": "object", "properties": props, "required": ["query", "source"] } } } },
-    })
+    });
+    hosted.into_iter().chain([searches]).collect()
 }
 
 const ALARM_TIME_PATTERN: &str = "^([01][0-9]|2[0-3]):[0-5][0-9]$";
@@ -273,7 +284,7 @@ fn station_tools() -> Vec<Value> {
         ),
         f(
             "music_enqueue",
-            "Add music without interrupting playback, in the active queue, including playback from a phone. Never replace a failed enqueue with play or skip. Use at next for the track \
+            "Add music without interrupting playback, in the active queue, including playback from a phone. Never replace a failed enqueue with play or skip, and never repeat one with an uncertain result. Use at next for the track \
              immediately after the current one and end to append. Give a ref or query+kind as in music_play. \
              For one song by an artist use kind artist and max 1. Returns the number added.",
             json!({
@@ -368,7 +379,11 @@ fn station_tools() -> Vec<Value> {
 }
 
 /// No dynamic service/method forwarding. Unknown names have no station handler.
-fn station_tool(device: &DeviceCall, name: &str, a: &Value) -> Option<Result<Value, String>> {
+pub(crate) fn station_tool(
+    device: &DeviceCall,
+    name: &str,
+    a: &Value,
+) -> Option<Result<Value, String>> {
     Some(match name {
         "timer_start" => crate::timer::start(device, a),
         "timer_list" => device("maind", "timer.list", Value::Null),
@@ -379,11 +394,7 @@ fn station_tool(device: &DeviceCall, name: &str, a: &Value) -> Option<Result<Val
         "alarm_delete" => device("maind", "alarm.delete", a.clone()),
         "alarm_dismiss" => device("maind", "alarm.dismiss", Value::Null),
         "volume_get" => device("maind", "volume.get", Value::Null),
-        "volume_set" => device(
-            "maind",
-            "volume.set",
-            json!({ "level": a["level"].as_u64().unwrap_or(0).min(100) }),
-        ),
+        "volume_set" => device("maind", "volume.set", json!({ "level": a["level"] })),
         "media" => {
             let mut p = json!({ "cmd": a["cmd"], "source": "assistant" });
             for k in ["player", "position_ms", "delta_ms", "on", "mode"] {
@@ -407,7 +418,17 @@ fn station_tool(device: &DeviceCall, name: &str, a: &Value) -> Option<Result<Val
                     p["limit"] = json!(5);
                 }
             }
-            device("mediad", &method, p)
+            let result = device("mediad", &method, p);
+            if let ("music_play", Ok(reply)) = (name, &result) {
+                let (device, item) = (device.clone(), reply["now"]["ref"].clone());
+                if item.is_string() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(STUCK);
+                        press_play(&device, &item);
+                    });
+                }
+            }
+            result
         }
         "music_now" => device("mediad", "media.status", Value::Null).map(|v| {
             json!({ "source": v["source"], "app": v["app"], "context": v["context"],
@@ -427,22 +448,130 @@ fn station_tool(device: &DeviceCall, name: &str, a: &Value) -> Option<Result<Val
             "ambient.next_effect",
             Value::Null,
         ),
+        // Nothing at all would mean the schedule.
+        "dnd_set" if !a["on"].is_boolean() => Err("on must be true or false".into()),
         "dnd_set" => device("maind", "dnd.set", json!({ "on": a["on"] })),
         _ => return None,
     })
 }
 
+/// A track starts within three seconds or so.
+const STUCK: Duration = Duration::from_secs(6);
+
+/// The TIDAL receiver sometimes loads a track and never starts it. The play
+/// button gets it going. Leave everything else alone, above all a pause.
+fn press_play(device: &DeviceCall, item: &Value) -> bool {
+    let Ok(status) = device("mediad", "media.status", Value::Null) else {
+        return false;
+    };
+    let player = status["players"]
+        .as_array()
+        .and_then(|all| all.iter().find(|p| p["id"] == status["active"]));
+    let stuck = status["item"]["ref"] == *item
+        && player.is_some_and(|p| {
+            p["state"] == "buffering" && p["position_ms"].as_u64().unwrap_or(0) == 0
+        });
+    if stuck {
+        log::warn!("music: the track has not started, pressing play");
+        let play = json!({"cmd":"play","player":status["active"],"source":"assistant"});
+        let _ = device("mediad", "media.command", play);
+    }
+    stuck
+}
+
+/// A round of the model takes a few seconds.
+const ROUND: Duration = Duration::from_secs(30);
+/// The same when only its closing words are missing.
+const WRAP_UP: Duration = Duration::from_secs(6);
+
+/// What to say about music that has just been started.
+fn now_playing(out: &str) -> Option<String> {
+    let out: Value = serde_json::from_str(out).ok()?;
+    let name = out["now"]["display"].as_str().filter(|n| !n.is_empty())?;
+    Some(format!("Включаю {name}."))
+}
+
+/// Station tools that change something.
+fn writes(name: &str) -> bool {
+    matches!(
+        name,
+        "timer_start"
+            | "timer_cancel"
+            | "timer_dismiss"
+            | "alarm_set"
+            | "alarm_delete"
+            | "alarm_dismiss"
+            | "volume_set"
+            | "media"
+            | "music_play"
+            | "music_enqueue"
+            | "music_like"
+            | "ring_music_set"
+            | "ambient_set"
+            | "ambient_toggle"
+            | "ambient_next_effect"
+            | "dnd_set"
+            | "hass_control"
+    )
+}
+
+/// Said when a change was made and the model fell silent after it. "It
+/// failed" would invite the user to ask for the same change again.
+const CUT_SHORT: &str = "Команда выполнена, но закончить ответ не удалось.";
+
+const NO_MUSIC: &str = "answer_without_music";
+
+fn no_music_tool() -> Value {
+    json!({
+        "type": "function", "name": NO_MUSIC, "strict": false,
+        "description": "Use it in three cases only. The user did not ask to start any music, for example asked a question about an album, a song or an artist: give the full spoken answer. \
+                        Only the user can choose: no song, artist, album or description was given and there are no personal mixes or favorites, or different songs bear the named title and the conversation does not tell which. Then ask one short question. \
+                        music_now or the queue shows that the requested music is already there: confirm it. Never use it to say that music was not found or cannot be played.",
+        "parameters": { "type": "object", "required": ["answer"], "additionalProperties": false,
+            "properties": { "answer": { "type": "string", "description": "What to say or ask, in the language of the user." } } }
+    })
+}
+
+/// Said when music was asked for and the thinker has not started any.
+const NOT_STARTED: &str = "Найти эту музыку не удалось. Подскажи о ней что-нибудь ещё.";
+/// Failures to start music that another search or ref can cure. Anything else
+/// is uncertain or needs the user.
+const CURABLE: &[&str] = &[
+    "\"not_found\"",
+    "\"unavailable\"",
+    "\"bad_params\"",
+    "\"not_supported\"",
+    "-32602",
+];
+const NOT_STARTED_RULE: &str = "No start has been confirmed yet. This speaker has full access to the music catalog and needs no library, file or permission. \
+     If an earlier attempt may have gone through, check music_now or the queue first and do not repeat it if it did. Otherwise call music_play now with the ref of the requested song or album, or music_enqueue if the user asked to hear it next or later, or search for it once more if you have not found it: by its words or a description on the web, by its title or artist in the catalog. If the song was described and you are not sure which one it is, start the most likely one that fits the words, their language and the other clues, and say so.";
+
+/// One delegated request and what the thinker may use for it.
+pub struct Request<'a> {
+    pub text: &'a str,
+    pub recent: &'a [Turn],
+    /// Facts about the place and time for the instructions.
+    pub context: &'a str,
+    pub mcp: &'a crate::mcp::Catalog,
+    /// Music was asked for, so it must be looked up and started.
+    pub look_up: bool,
+    /// Does this reply give up on music that the user wants to hear?
+    pub refused: &'a dyn Fn(&str) -> bool,
+    pub cancelled: &'a AtomicBool,
+}
+
 impl Thinker {
-    /// Answers one delegated request or ends the current conversation.
-    /// `context`: facts about the place and time for the instructions.
-    pub fn answer(
-        &self,
-        request: &str,
-        recent: &[Turn],
-        context: &str,
-        mcp: &crate::mcp::Catalog,
-        cancelled: &AtomicBool,
-    ) -> Result<Answer, String> {
+    /// Answers the request or ends the current conversation.
+    pub fn answer(&self, request: Request) -> Result<Answer, String> {
+        let Request {
+            text: request,
+            recent,
+            context,
+            mcp,
+            mut look_up,
+            refused,
+            cancelled,
+        } = request;
         let mut prompt = String::new();
         if !recent.is_empty() {
             prompt += "<conversation>\n";
@@ -458,30 +587,42 @@ impl Thinker {
         prompt += &format!("<request>{request}</request>");
         let hass_enabled = hass::configured();
         let mut home: Option<hass::Home> = None;
+        // Without the line about the user's own accounts the model refused half
+        // of the requests for a song: it waited for an authorization that
+        // nobody asks for. Told about them it played 24 of 24.
         let mut instructions = format!(
             "You are the thinking part of a voice assistant in a smart speaker. The voice model hands you the user's request \
              (as it understood it) and the recent conversation; what you write is spoken to the user as the assistant's own words.\n\
              - Answer in the language the user speaks (usually Russian), in one to three short conversational sentences.\n\
+             - The user only talks to the speaker and hears it. There is no chat, no correspondence and no way to type or send anything, so never offer that. \
+             The conversation so far is given to you, as speech recognition heard it.\n\
              - Plain speech only: no markdown, lists, URLs or citations. Say numbers, times and dates the way people say them.\n\
              - Use the tools to act on the speaker (alarms, timers, volume, music, rear light, do-not-disturb) and confirm briefly what you did.\n\
              - For a countdown on this speaker use timer_start once, with total seconds and optional label. Always use timer_list for time remaining or to identify the timer before cancelling. Use timer_dismiss to stop a ringing timer. Ask if the duration or the intended timer is unclear. Never guess or repeat a start after an uncertain result.\n\
              - For a wake-up or an alarm at a local clock time use alarm_set once per requested alarm. Preserve requested dates, repeat days and labels. For today or tomorrow pass the relative date directly. For other relative dates or a request to wake up in a number of minutes, use local_now from alarm_list to calculate the date and time. Ask when the time or schedule is ambiguous. Use alarm_list to identify the right alarm before editing, toggling or deleting, and ask if several match. Use alarm_dismiss to stop a ringing alarm. Confirm the returned schedule and, if enabled, the next local time. Never retry a write with an uncertain result.\n\
              - Use ambient_* for the speaker's own rear strip (подсветка, задняя полоска, амбилайт). If dnd is true, the strip stays dark until do-not-disturb ends. Explain this and leave DND alone unless explicitly asked. If output is sim or error, report the hardware is unavailable.\n\
-             - To add music to the queue use music_enqueue, including during phone playback. For a named artist or song \
-             requested next use at next. For an addition to the end use at end. \
-             For one song by an artist use kind artist and max 1. For a plain skip with no music requested use media next. \
-             Keep the current music playing even if enqueue fails. Never fall back to music_play or retry an uncertain write.\n\
              - For a request to play the song just discussed, resolve its title and artist from the recent conversation. If clear, use both in a track query without naming a provider unless the user chose one. If ambiguous, ask which song. Never substitute the current player item for the discussed track.\n\
-             - To start music immediately use music_play (query or a ref from music_search/music_list); say what started using its display \
-             string, in one short phrase. Continue with similar music (then: radio) only when the user asked for it. On an \
-             error say plainly what happened (nothing found, sign-in required, no network).\n\
+             - Music comes from the services connected to this speaker. All of them are the user's own: accounts they have signed in to and pay for, or their \
+             own files. Everything that music_search returns, from any service, is already authorized for playback here, there is nothing to connect, upload \
+             or ask permission for. music_play is the play button of their player.\n\
+             - When a request combines music with other actions such as a timer, volume or light, do those first and start the music last.\n\
+             - If music cannot be started, say plainly what happened (nothing found, sign-in required, no network).\n\
+             - Titles come from speech recognition and may be misheard: compare them \
+             with the songs of the named album or artist. Never start a different song instead of the requested one.\n\
+             - A song can be described or quoted, even sung, instead of named. The catalog knows titles and artists only, so words from a song \
+             never go to music_search. Find out on the web which song it is, then play or queue it by its title and artist. If the user only wants to know which song it is, just say so. Speech recognition garbles sung words, above all \
+             slang, names and foreign words: work out what was really sung, search for two or three of the clearest short fragments, each on its \
+             own with the word lyrics or текст песни, and compare what you find with everything that was sung. The words are in the language of the song: \
+             Russian words are not from an English one. A song that has only the topic in common is not a match, so search again with other fragments first.\n\
+             - When the user says that the wrong song plays, or asks where the right one is, an apology or the name of what plays is no answer. Rule that song out, \
+             put together every clue from the whole conversation, search again and play the right one.\n\
              - For a named service or personal library, use music_providers to discover available features and library refs. \
              Never invent refs. For unnamed music or a mood, prefer personal mixes (music_list, then music_play) \
              or favorite tracks from that library. If neither is available ask for an artist, song or album. \
              Never send generic words like music or a genre as a track query.\n\
-             - Use parallel_search for anything recent or any fact you are not sure of: batch the queries you need into one call \
-             (web, and X for news, opinions and what people say right now); one round is usually enough.\n\
-             - Read primary pages with scrape_url, inspect X posts with the X lookup tools, use Genius for song lyrics and Sefaria for Jewish primary texts.\n\
+             - For anything recent or any fact you are not sure of use web_search if you have it, otherwise parallel_search: batch the queries \
+             you need into one call (web, and X for news, opinions and what people say right now); one round is usually enough.\n\
+             - Read primary pages with scrape_url when snippets are not enough.\n\
              - If you cannot do the thing, say so plainly.\n{}",
             context
         );
@@ -494,14 +635,20 @@ impl Thinker {
         ];
         let mut forecast = None;
         let mut searched = false;
+        // For a request to play music: what has been done about it.
+        let (mut started, mut failed) = (false, false);
+        let (mut reminded, mut must_call) = (false, look_up);
+        let (mut playing, mut acted) = (None, false);
         for round in 0.. {
             if cancelled.load(Ordering::Acquire) {
                 return Err("conversation closed".into());
             }
             let mut tools = Vec::new();
+            let down = self.search.down();
             if round < MAX_TOOL_ROUNDS {
                 tools = station_tools();
-                tools.push(parallel_search_tool(
+                tools.extend(search_tools(
+                    down,
                     self.x.keys.tweets_ready(),
                     self.x.keys.users_ready(),
                 ));
@@ -511,16 +658,43 @@ impl Thinker {
                 }
                 tools.extend(mcp.definitions());
             }
+            // The classifier can take "расскажи про альбом" for a request to play.
+            if reminded {
+                tools.push(no_music_tool());
+            }
             // Offer a local final answer only after a data lookup. Leave the
             // other tools available for comparisons and multi-room requests.
-            let display =
-                forecast.is_some() || home.as_ref().map_or(searched, hass::Home::has_readings);
+            // Music that is still silent needs no answer yet.
+            let display = !(look_up && !started)
+                && (forecast.is_some() || home.as_ref().map_or(searched, hass::Home::has_readings));
             let mut brief = std::borrow::Cow::Borrowed(instructions.as_str());
             if display {
                 tools.push(directed::tool());
                 brief.to_mut().push_str(directed::INSTRUCTIONS);
             }
-            let items = self.respond(&brief, &input, &tools)?;
+            let required = std::mem::take(&mut must_call);
+            let limit = if playing.is_some() { WRAP_UP } else { ROUND };
+            let asked = Instant::now();
+            let mut reply = self.respond(&brief, &input, &tools, required, limit);
+            if let Err(e) = &reply {
+                // The music plays already. Do not keep the user waiting for words.
+                if let Some(playing) = playing {
+                    log::warn!("thinker: no closing words: {e}");
+                    return Ok(Answer::Speak(playing));
+                }
+                // The service can go silent. Nothing of this round has run yet.
+                if asked.elapsed() >= limit && !cancelled.load(Ordering::Acquire) {
+                    log::warn!("thinker: no reply, asking again: {e}");
+                    reply = self.respond(&brief, &input, &tools, required, limit);
+                }
+            }
+            let items = match reply {
+                Err(e) if acted => {
+                    log::warn!("thinker: no closing words: {e}");
+                    return Ok(Answer::Speak(CUT_SHORT.into()));
+                }
+                reply => reply?,
+            };
             // A generic delegation may convey the user's intent in free text.
             // Terminate locally without a second round trip or spoken confirmation.
             if items
@@ -549,6 +723,11 @@ impl Thinker {
                             it["call_id"].clone(),
                         );
                         let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                        if reminded && name == NO_MUSIC {
+                            let answer = args["answer"].as_str().unwrap_or_default();
+                            log::info!("thinker: no music was asked for");
+                            return spoken_answer(answer, &Value::Null, forecast.as_ref(), home);
+                        }
                         if display && name == directed::NAME {
                             return spoken_answer(
                                 args["speech"].as_str().unwrap_or_default(),
@@ -574,35 +753,78 @@ impl Thinker {
                                 .call(name, &args)
                                 .map(|v| v.to_string()),
                             "parallel_search" => {
-                                let result = self.tool(name, &args);
+                                let result = self.parallel_search(&args);
                                 searched |= result.is_ok();
                                 result
                             }
                             _ => self.tool(name, &args),
                         }
                         .unwrap_or_else(|e| format!("Error: {e}"));
+                        let error = out.starts_with("Error: ");
+                        acted |= !error && writes(name);
+                        started |= !error
+                            && match name {
+                                "music_play" | "music_enqueue" => true,
+                                "media" => !matches!(args["cmd"].as_str(), Some("pause" | "stop")),
+                                _ => false,
+                            };
+                        failed |= error
+                            && matches!(name, "music_play" | "music_enqueue")
+                            && !CURABLE.iter().any(|reason| out.contains(reason));
+                        if name == "music_play" {
+                            playing = now_playing(&out).or(playing);
+                        }
                         // HTTP arguments and responses may contain authorization or private content.
                         log::info!("think tool {name} -> {} characters", out.chars().count());
                         input.push(json!({ "type": "function_call", "call_id": call_id, "name": name, "arguments": it["arguments"] }));
                         input.push(json!({ "type": "function_call_output", "call_id": call_id, "output": out }));
                     }
+                    Some("web_search_call") => {
+                        searched = true;
+                        log::info!("think tool web_search");
+                        input.push(it);
+                    }
+                    Some("reasoning") if down => input.push(it),
                     _ => {}
                 }
             }
+            // Go on in the same exchange, so that finished calls are not repeated.
+            if !called
+                && !(look_up || started || failed || text.trim().is_empty())
+                && forecast.is_none()
+                && home.is_none()
+                && round + 1 < MAX_TOOL_ROUNDS
+                && refused(&text)
+            {
+                log::warn!("thinker: refused to play music, asking again");
+                look_up = true;
+            }
+            // The model can find the song and then claim that it has no access
+            // to it. This is a music speaker, so make it finish the job.
+            if !called && look_up && !started && !failed {
+                if reminded || round + 1 >= MAX_TOOL_ROUNDS {
+                    return Ok(Answer::Speak(NOT_STARTED.into()));
+                }
+                reminded = true;
+                must_call = true;
+                log::info!("thinker: no music started, reminding");
+                input.push(json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": NOT_STARTED_RULE }] }));
+                continue;
+            }
             if !called {
-                return spoken_answer(&text, &Value::Null, forecast.as_ref(), home);
+                return match spoken_answer(&text, &Value::Null, forecast.as_ref(), home) {
+                    Err(_) if acted => Ok(Answer::Speak(CUT_SHORT.into())),
+                    answer => answer,
+                };
             }
         }
         unreachable!()
     }
 
     fn tool(&self, name: &str, a: &Value) -> Result<String, String> {
-        if name == "parallel_search" {
-            return self.parallel_search(a);
-        }
         match station_tool(&self.device, name, a) {
             Some(result) => result.map(|v| v.to_string()),
-            None => self.research.call(name, a, &self.search, &self.x),
+            None => self.research.call(name, a, &self.x),
         }
     }
 
@@ -657,12 +879,7 @@ impl Thinker {
             out["provider"] = json!("DuckDuckGo");
             self.search
                 .search(&query, s["max_results"].as_u64().unwrap_or(5) as usize)
-                .map(|hits| {
-                    json!(hits
-                        .iter()
-                        .map(|h| json!({ "title": h.title, "url": h.url, "snippet": h.snippet }))
-                        .collect::<Vec<_>>())
-                })
+                .map(|hits| json!(hits))
         } else if s["search_type"].as_str() == Some("users") {
             out["provider"] = json!("GetXAPI");
             out["search_type"] = json!("users");
@@ -687,6 +904,8 @@ impl Thinker {
         instructions: &str,
         input: &[Value],
         tools: &[Value],
+        required: bool,
+        limit: Duration,
     ) -> Result<Vec<Value>, String> {
         let mut body = json!({
             "model": self.model, "instructions": instructions, "input": input,
@@ -695,16 +914,21 @@ impl Thinker {
         });
         if !tools.is_empty() {
             body["tools"] = json!(tools);
-            body["tool_choice"] = json!("auto");
+            if tools.iter().any(|t| t["type"] == "web_search") {
+                // What the hosted search found is kept only in there.
+                body["include"] = json!(["reasoning.encrypted_content"]);
+            }
+            body["tool_choice"] = json!(if required { "required" } else { "auto" });
         }
         let mut force = false;
         loop {
             let c = self.tokens.creds(force)?;
+            let asked = Instant::now();
             let r = self
                 .agent
                 .post(RESPONSES_URL)
                 .config()
-                .timeout_global(Some(Duration::from_secs(90)))
+                .timeout_global(Some(limit))
                 .build()
                 .header("Authorization", &format!("Bearer {}", c.token))
                 .header("ChatGPT-Account-ID", &c.account)
@@ -729,17 +953,29 @@ impl Thinker {
                     .unwrap_or_default();
                 return Err(format!("{}: HTTP {status} {}", self.model, detail.trim()));
             }
+            // Where a stalled reply stopped tells the network from the model.
+            let answered = asked.elapsed();
+            let (mut heard, mut last) = (answered, "headers".to_owned());
             let reader = std::io::BufReader::new(r.into_body().into_reader());
             let mut items = Vec::new();
             for line in reader.lines() {
-                let line = line.map_err(|e| e.to_string())?;
+                let line = line.map_err(|e| {
+                    format!(
+                        "{e}, headers after {} ms, last {last} after {} ms",
+                        answered.as_millis(),
+                        heard.as_millis()
+                    )
+                })?;
+                heard = asked.elapsed();
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
                 };
                 let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else {
                     continue;
                 };
-                match ev["type"].as_str().unwrap_or("") {
+                let kind = ev["type"].as_str().unwrap_or("");
+                kind.clone_into(&mut last);
+                match kind {
                     "response.output_item.done" => items.push(ev["item"].clone()),
                     "response.completed" => return Ok(items),
                     "response.failed" | "error" => {
@@ -761,6 +997,64 @@ impl Thinker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hosted_search_stands_in_for_duckduckgo() {
+        let offered = |down, x| {
+            let tools = search_tools(down, x, false);
+            let hosted = tools.iter().any(|t| t["type"] == "web_search");
+            let sources = tools.iter().find(|t| t["name"] == "parallel_search");
+            let sources = sources.map(|t| {
+                t["parameters"]["properties"]["searches"]["items"]["properties"]["source"]["enum"]
+                    .clone()
+            });
+            (hosted, sources)
+        };
+        assert_eq!(offered(false, false), (false, Some(json!(["duckduckgo"]))));
+        assert_eq!(
+            offered(false, true),
+            (false, Some(json!(["duckduckgo", "x"])))
+        );
+        assert_eq!(offered(true, true), (true, Some(json!(["x"]))));
+        assert_eq!(offered(true, false), (true, None));
+    }
+
+    #[test]
+    fn started_music_can_be_announced_without_the_model() {
+        let out = json!({"now":{"display":"Хозяин леса — Король и Шут"}}).to_string();
+        let said = now_playing(&out);
+        assert_eq!(said.unwrap(), "Включаю Хозяин леса — Король и Шут.");
+        assert!(now_playing("Error: not found").is_none());
+    }
+
+    #[test]
+    fn play_is_pressed_only_for_a_track_that_never_started() {
+        let item = json!("tidal:track:1");
+        for (state, position, current, expected) in [
+            ("buffering", json!(0), "tidal:track:1", true),
+            ("buffering", Value::Null, "tidal:track:1", true),
+            ("buffering", json!(9000), "tidal:track:1", false),
+            ("buffering", json!(0), "tidal:track:2", false),
+            ("paused", json!(0), "tidal:track:1", false),
+            ("playing", json!(0), "tidal:track:1", false),
+        ] {
+            let pressed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = pressed.clone();
+            let device: DeviceCall = std::sync::Arc::new(move |_, method, params| {
+                if method == "media.command" {
+                    assert_eq!(
+                        (&params["cmd"], &params["player"]),
+                        (&json!("play"), &json!("tidal"))
+                    );
+                    seen.store(true, Ordering::Relaxed);
+                }
+                Ok(json!({"active":"tidal","item":{"ref":current},
+                    "players":[{"id":"tidal","state":state,"position_ms":position}]}))
+            });
+            assert_eq!(press_play(&device, &item), expected);
+            assert_eq!(pressed.load(Ordering::Relaxed), expected);
+        }
+    }
 
     #[test]
     fn weather_tool_metadata_stays_out_of_the_live_voice_channel() {
@@ -796,29 +1090,12 @@ mod tests {
     }
 
     #[test]
-    fn queue_parameters_reach_the_provider_unchanged() {
-        let device: DeviceCall = Arc::new(|service, method, params| {
-            assert_eq!((service, method), ("mediad", "music.enqueue"));
-            Ok(params)
-        });
-        for (at, count) in [("next", 1), ("end", 3)] {
-            let args = json!({"query":"Artist","kind":"artist","at":at,"max":count});
-            assert_eq!(
-                station_tool(&device, "music_enqueue", &args)
-                    .unwrap()
-                    .unwrap(),
-                args
-            );
-        }
-    }
-
-    #[test]
     fn live_delegations_route_local_tools() {
         let agent = crate::net::agent(None, Duration::from_secs(1)).unwrap();
         let thinker = Thinker {
             agent: agent.clone(),
             tokens: Arc::new(TokenSource::new(Default::default(), agent.clone(), false)),
-            search: Arc::new(Search::new(agent.clone())),
+            search: Arc::new(Search::new(agent.clone(), Duration::from_secs(1))),
             x: Arc::new(XSearch::new(agent.clone(), Default::default())),
             research: crate::tools::Tools::new(agent, &crate::Config::default()).unwrap(),
             device: Arc::new(|svc, method, p| {
@@ -845,6 +1122,11 @@ mod tests {
                 "music_list",
                 "music.list",
                 json!({"ref":"library:playlists:mine"}),
+            ),
+            (
+                "music_enqueue",
+                "music.enqueue",
+                json!({"query":"Artist","kind":"artist","at":"next","max":1}),
             ),
             ("alarm_list", "alarm.list", Value::Null),
             (

@@ -28,7 +28,9 @@ struct Request {
     connect_timeout: Option<Duration>,
     retries: u32,
     retry_delay: Duration,
+    retry_max_time: Option<Duration>,
     retry_all: bool,
+    retry_refused: bool,
     write_out: String,
 }
 
@@ -36,7 +38,8 @@ fn url(raw: &str) -> Result<Url, String> {
     if raw.is_empty() || raw.starts_with('@') || raw.chars().any(|c| c <= ' ' || c == '\u{7f}') {
         return Err("curl URL contains whitespace/control characters or a file reference".into());
     }
-    let raw = if raw.contains(":/") {
+    let head = raw.split(['/', '?', '#']).next().unwrap_or(raw);
+    let raw = if head.ends_with(':') {
         raw.to_string()
     } else {
         format!("http://{raw}")
@@ -61,12 +64,6 @@ fn literal(s: &str) -> Result<(), String> {
         return Err("curl local file input is blocked; pass content itself".into());
     }
     Ok(())
-}
-
-fn encode(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20")
 }
 
 fn named(s: &str) -> Result<String, String> {
@@ -198,7 +195,7 @@ impl Request {
             "--user-agent" => header(self, "User-Agent", v),
             "--referer" => header(self, "Referer", v),
             "--range" => header(self, "Range", &format!("bytes={v}")),
-            "--max-time" | "--retry-max-time" => {
+            "--max-time" => {
                 let d = seconds(v)?;
                 if !d.is_zero() {
                     self.timeout = Some(self.timeout.map(|x| x.min(d)).unwrap_or(d));
@@ -221,10 +218,15 @@ impl Request {
                     .min(10)
             }
             "--retry-delay" => self.retry_delay = seconds(v)?,
-            "--retry-all-errors" | "--retry-connrefused" => self.retry_all = true,
+            "--retry-max-time" => {
+                let d = seconds(v)?;
+                self.retry_max_time = (!d.is_zero()).then_some(d);
+            }
+            "--retry-all-errors" => self.retry_all = true,
+            "--retry-connrefused" => self.retry_refused = true,
             "--write-out" => {
                 literal(v)?;
-                render_format(v, &|_| Some(String::new()))?;
+                render_format(v, &|_| String::new())?;
                 self.write_out = v.into();
             }
             _ => {}
@@ -315,10 +317,7 @@ impl Request {
     }
 }
 
-fn render_format(
-    template: &str,
-    value: &impl Fn(&str) -> Option<String>,
-) -> Result<String, String> {
+fn render_format(template: &str, value: &impl Fn(&str) -> String) -> Result<String, String> {
     if template.contains("%output{") {
         return Err("curl write-out cannot write files".into());
     }
@@ -341,7 +340,7 @@ fn render_format(
             {
                 return Err(format!("unsupported curl write-out variable {key}"));
             }
-            out += &value(key).unwrap_or_default();
+            out += &value(key);
             rest = tail;
         } else if let Some(tail) = rest.strip_prefix("%%") {
             out.push('%');
@@ -485,7 +484,12 @@ fn should_retry(result: &Result<Fetched, String>, request: &Request) -> bool {
             (request.retry_all && request.fail && r.status >= 400)
                 || [408, 429, 500, 502, 503, 504].contains(&r.status)
         }
-        Err(e) => request.retry_all || e.contains("timeout") || e.contains("timed out"),
+        Err(e) => {
+            request.retry_all
+                || (request.retry_refused && e.to_lowercase().contains("connection refused"))
+                || e.contains("timeout")
+                || e.contains("timed out")
+        }
     }
 }
 
@@ -539,7 +543,10 @@ pub(super) fn run(agent: &ureq::Agent, a: &Value, timeout: Duration) -> Result<V
                     .as_ref()
                     .map(|r| r.retry_after.max(delay))
                     .unwrap_or(delay);
-                if remaining(deadline).is_ok_and(|time| delay < time) {
+                let in_time = r
+                    .retry_max_time
+                    .is_none_or(|max| transfer_start.elapsed() + delay < max);
+                if in_time && remaining(deadline).is_ok_and(|time| delay < time) {
                     std::thread::sleep(delay);
                     continue;
                 }
@@ -566,17 +573,15 @@ pub(super) fn run(agent: &ureq::Agent, a: &Value, timeout: Duration) -> Result<V
             }
             break;
         }
-        let format = render_format(&r.write_out, &|key| {
-            Some(match key {
-                "http_code" | "response_code" => format!("{status:03}"),
-                "url_effective" => effective.clone(),
-                "content_type" => content_type.clone(),
-                "size_download" => size.to_string(),
-                "time_total" => format!("{:.6}", transfer_start.elapsed().as_secs_f64()),
-                "exitcode" => exit_code.to_string(),
-                "errormsg" => stderr.clone(),
-                _ => String::new(),
-            })
+        let format = render_format(&r.write_out, &|key| match key {
+            "http_code" | "response_code" => format!("{status:03}"),
+            "url_effective" => effective.clone(),
+            "content_type" => content_type.clone(),
+            "size_download" => size.to_string(),
+            "time_total" => format!("{:.6}", transfer_start.elapsed().as_secs_f64()),
+            "exitcode" => exit_code.to_string(),
+            "errormsg" if exit_code != 0 => stderr.clone(),
+            _ => String::new(),
         })?;
         append(&mut stdout, format.as_bytes(), &mut truncated);
         if Instant::now() >= deadline {
@@ -592,7 +597,10 @@ pub(super) fn run(agent: &ureq::Agent, a: &Value, timeout: Duration) -> Result<V
         "=http,https".into(),
     ];
     command.extend(args);
-    let mut out = json!({"command":command,"stdout":cut(String::from_utf8_lossy(&stdout).trim(),12000),"stderr":cut(stderr.trim(),12000),"stdout_truncated":truncated,"stderr_truncated":false});
+    let text = String::from_utf8_lossy(&stdout);
+    let text = text.trim();
+    truncated |= text.chars().count() > 12000;
+    let mut out = json!({"command":command,"stdout":cut(text,12000),"stderr":cut(stderr.trim(),12000),"stdout_truncated":truncated,"stderr_truncated":false});
     if exit_code != 0 {
         out["exit_code"] = json!(exit_code);
         out["error"] = json!(format!("curl exited with code {exit_code}"));
@@ -622,7 +630,7 @@ mod tests {
         let r = parse(&["--form-string", "a=@literal", "https://example.com"]).unwrap();
         assert!(r.body().contains("@literal"));
         assert_eq!(
-            render_format("%{http_code}\\n%%", &|_| Some("200".into())).unwrap(),
+            render_format("%{http_code}\\n%%", &|_| "200".into()).unwrap(),
             "200\n%"
         );
     }
@@ -659,6 +667,20 @@ mod tests {
         append(&mut bytes, &vec![b'a'; OUTPUT_LIMIT + 5], &mut truncated);
         assert_eq!(bytes.len(), OUTPUT_LIMIT);
         assert!(truncated);
+        let mut request = Request {
+            retry_refused: true,
+            fail: true,
+            ..Request::default()
+        };
+        let missing = Fetched {
+            status: 404,
+            ..Fetched::default()
+        };
+        assert!(!should_retry(&Ok(missing), &request));
+        let refused = Err("io: Connection refused".into());
+        assert!(should_retry(&refused, &request));
+        request.retry_refused = false;
+        assert!(!should_retry(&refused, &request));
         assert!(parse(&[
             "--retry-delay",
             "0",
@@ -667,6 +689,19 @@ mod tests {
             "https://example.com"
         ])
         .is_ok());
+    }
+    #[test]
+    fn retry_max_time_stops_only_retries_and_each_url_has_its_own_error() {
+        let long = "x".repeat(13000);
+        let url =
+            crate::tools::tests::serve(vec![(503, "".into()), (200, "ok".into()), (200, long)]);
+        let agent = crate::net::agent(None, Duration::from_secs(5)).unwrap();
+        let format = "[%{exitcode} %{errormsg}]";
+        let args = json!({"args": ["--fail", "--retry", "1", "--retry-max-time", "0.01", "-w", format, url, url, url]});
+        let out = run(&agent, &args, Duration::from_secs(5)).unwrap();
+        let stdout = out["stdout"].as_str().unwrap();
+        assert!(stdout.starts_with("[22 HTTP 503]ok[0 ]xxx"));
+        assert_eq!(out["stdout_truncated"], true);
     }
     #[test]
     fn rejects_files_environment_routing_and_unknown_options() {
@@ -694,5 +729,6 @@ mod tests {
         assert!(parse(&["--data-raw", "@literal", "https://example.com"]).is_ok());
         assert!(parse(&["-H", "x:\0", "https://example.com"]).is_err());
         assert!(seconds("NaN").is_err());
+        assert!(url("example.com/r?to=https://a.com").is_ok());
     }
 }

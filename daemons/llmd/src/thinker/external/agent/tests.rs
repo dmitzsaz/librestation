@@ -61,13 +61,18 @@ fn result(c: &mut Client, rx: &Receiver<Command>) -> Value {
     }
 }
 
+fn offer(tx: &Sender<Update>, device: crate::thinker::DeviceCall) -> Arc<station::Catalog> {
+    let catalog = Arc::new(station::Catalog::new(device, true));
+    tx.send(Update::Online(Arc::downgrade(&catalog))).unwrap();
+    catalog
+}
+
 fn online(
     c: &mut Client,
     tx: &Sender<Update>,
     device: crate::thinker::DeviceCall,
 ) -> Arc<station::Catalog> {
-    let catalog = Arc::new(station::Catalog::new(device, true));
-    tx.send(Update::Online(Arc::downgrade(&catalog))).unwrap();
+    let catalog = offer(tx, device);
     c.poll(Instant::now());
     assert_eq!(c.status()["station_tools"], catalog.len());
     catalog
@@ -286,6 +291,34 @@ fn no_second_action_during_ipc_or_after_an_uncertain_result() {
     assert!(calls.try_recv().is_err());
 }
 
+#[test]
+fn a_rejected_call_can_be_corrected_in_the_same_request() {
+    let (mut c, tx, rx) = fixture();
+    let (used, calls) = mpsc::channel();
+    let _catalog = online(
+        &mut c,
+        &tx,
+        Arc::new(move |_, _, args| {
+            used.send(args.clone()).unwrap();
+            Ok(args)
+        }),
+    );
+    c.submit(1, Some("d".into()), "Громкость 50", Default::default())
+        .unwrap();
+    let rid = &frame(&rx)["request_id"];
+    send(&tx, json!({"type":"accepted","request_id":rid}));
+    let unlisted = json!({"entity_ids":["light.desk"],"action":"turn_on"});
+    for (id, name, args, field) in [
+        ("a", "volume_set", json!({"level":101}), "error"),
+        ("b", "hass_control", unlisted, "error"),
+        ("c", "volume_set", json!({"level":50}), "result"),
+    ] {
+        tx.send(tool_call(rid, id, name, args)).unwrap();
+        assert!(result(&mut c, &rx).get(field).is_some(), "{id}");
+    }
+    assert_eq!(calls.try_iter().count(), 1);
+}
+
 fn daemon() -> (tempfile::TempDir, Daemon, Sender<Update>, Receiver<Command>) {
     // No station, network, audio device or real clock waits.
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -304,7 +337,7 @@ fn daemon() -> (tempfile::TempDir, Daemon, Sender<Update>, Receiver<Command>) {
         link.clone(),
         link,
         tx,
-        Box::new(LoopbackFactory),
+        Box::new(LoopbackFactory { mic_rate: 16_000 }),
         16_000,
     );
     let (client, updates, commands) = fixture();
@@ -313,6 +346,33 @@ fn daemon() -> (tempfile::TempDir, Daemon, Sender<Update>, Receiver<Command>) {
     assert_eq!(d.thinker_status()["active_backend"], "agent");
     d.dnd = false;
     (dir, d, updates, commands)
+}
+
+#[track_caller]
+fn poll_while(d: &mut Daemon, busy: impl Fn(&Daemon) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while busy(d) {
+        assert!(Instant::now() < deadline);
+        d.poll_decisions(Instant::now());
+        std::thread::yield_now();
+    }
+}
+
+/// Waits for the decision about `request` and speaks its only result.
+#[track_caller]
+fn finish(d: &mut Daemon, rx: &Receiver<Msg>, request: &str) -> String {
+    poll_while(d, |d| d.deciding.is_some());
+    let Msg::Thought {
+        gen,
+        id,
+        result: Ok(Answer::Speak(text)),
+    } = rx.recv_timeout(Duration::from_secs(1)).unwrap()
+    else {
+        panic!("expected a spoken result")
+    };
+    assert_eq!(id.as_deref(), Some(request));
+    d.on_thought(gen, id, Ok(Answer::Speak(text.clone())));
+    text
 }
 
 fn batch(events: Vec<SessionEvent>) -> Option<Box<dyn LiveSession>> {
@@ -342,13 +402,7 @@ fn new_input_preempts_a_stale_end_session() {
         (SessionEvent::InputProgress, true),
     ] {
         let (_dir, mut d, updates, commands) = daemon();
-        let catalog = Arc::new(station::Catalog::new(
-            Arc::new(|_, _, _| unreachable!()),
-            false,
-        ));
-        updates
-            .send(Update::Online(Arc::downgrade(&catalog)))
-            .unwrap();
+        let _catalog = offer(&updates, Arc::new(|_, _, _| unreachable!()));
         let now = Instant::now();
         d.input(Input::Activate);
         d.tick(now);
@@ -471,13 +525,7 @@ fn interrupting_one_notice_preserves_retries_for_the_next() {
 fn station_stop_is_silent_and_bound_to_the_current_request() {
     let (_dir, mut d, updates, commands) = daemon();
     let now = Instant::now();
-    let _catalog = Arc::new(station::Catalog::new(
-        Arc::new(|_, _, _| unreachable!()),
-        false,
-    ));
-    updates
-        .send(Update::Online(Arc::downgrade(&_catalog)))
-        .unwrap();
+    let _catalog = offer(&updates, Arc::new(|_, _, _| unreachable!()));
     d.input(Input::Activate);
     d.tick(now);
     d.delegation("live".into(), "Текст запроса".into());
@@ -674,4 +722,598 @@ fn clarification_round_trip_across_sessions_and_telegram_race() {
         )
         .is_err());
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_question_replayed_during_its_announcement_is_not_queued_again() {
+    let (mut c, tx, _rx) = fixture();
+    let question =
+        json!({"type":"clarification","request_id":"r","clarification_id":"q","text":"Когда?"});
+    send(&tx, question.clone());
+    c.poll(Instant::now());
+    assert!(c.take_notice().is_some());
+    tx.send(Update::Offline("down".into())).unwrap();
+    tx.send(Update::Online(Weak::new())).unwrap();
+    send(&tx, question);
+    c.poll(Instant::now());
+    c.finish_notice(true);
+    assert!(c.take_notice().is_none());
+}
+
+const STOP: &[(&str, &str)] = &[("source", "sound"), ("sound_op", "stop")];
+
+#[test]
+fn decisions_own_the_only_write_for_either_backend_even_if_confirmation_is_lost() {
+    for paired in [true, false] {
+        let (_dir, mut d, _updates, commands) = daemon();
+        if !paired {
+            d.external = None;
+        }
+        let (tx, rx) = mpsc::channel();
+        d.tx = tx;
+        let (write, writes) = mpsc::channel();
+        d.decisions = Some(crate::decisions::Router::scripted(
+            Arc::new(move |svc, method, params| {
+                assert_eq!(svc, "mediad");
+                match method {
+                    "media.status" => Ok(
+                        json!({"active":"p","players":[{"id":"p","state":"playing","caps":["stop"]}]}),
+                    ),
+                    "media.command" => {
+                        write.send(params).unwrap();
+                        Err("timeout".into())
+                    }
+                    _ => panic!("unexpected {method}"),
+                }
+            }),
+            |_| STOP,
+        ));
+        d.input(Input::Activate);
+        d.tick(Instant::now());
+        for _ in 0..2 {
+            d.delegation("same".into(), "Выключи музыку".into());
+        }
+        assert_eq!(d.assistant.delegations(), 1);
+        assert!(finish(&mut d, &rx, "same").contains("Подтверждения нет"));
+        assert_eq!(d.assistant.delegations(), 0);
+        d.delegation("same".into(), "Выключи музыку".into());
+        assert!(d.deciding.is_none() && d.assistant.delegations() == 0);
+        assert_eq!(writes.try_recv().unwrap()["cmd"], "stop");
+        assert!(
+            writes.try_recv().is_err() && commands.try_recv().is_err() && rx.try_recv().is_err()
+        );
+    }
+}
+
+#[test]
+fn late_decisions_are_discarded_on_timeout_or_cancellation() {
+    for mode in ["timeout", "cancel", "declined"] {
+        let (_dir, mut d, _updates, commands) = daemon();
+        let (tx, rx) = mpsc::channel();
+        d.tx = tx;
+        let (release, wait) = mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let (finished, done) = mpsc::channel();
+        let (write, writes) = mpsc::channel();
+        d.decisions = Some(crate::decisions::Router::scripted(
+            Arc::new(move |_, method, _| {
+                if method != "media.status" {
+                    write.send(method.to_owned()).unwrap();
+                    return Err("unexpected write".into());
+                }
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                finished.send(()).unwrap();
+                Ok(json!({"active":"p","players":[{"id":"p","state":"playing","caps":["stop"]}]}))
+            }),
+            move |_| if mode == "declined" { &[] } else { STOP },
+        ));
+        d.input(Input::Activate);
+        d.tick(Instant::now());
+        let (tx, said) = mpsc::channel();
+        d.session = Some(Box::new(Sink(tx)));
+        let request = "Выключи музыку";
+        d.delegation("one".into(), request.into());
+        assert!(d.deciding.is_some() && commands.try_recv().is_err());
+        if mode == "cancel" {
+            d.input(Input::Cancel);
+            assert!(d.deciding.is_none());
+            d.input(Input::Activate);
+        } else if mode == "timeout" {
+            d.poll_decisions(Instant::now() + Duration::from_secs(6));
+            assert!(d.deciding.is_none());
+            // Said at once, before the lookup has finished.
+            let (text, _, id) = said.try_recv().unwrap();
+            assert_eq!(id, "one");
+            assert!(text.contains("не выполнен"));
+            assert_eq!(d.assistant.delegations(), 0);
+        }
+        if mode != "declined" {
+            release.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        poll_while(&mut d, |d| d.deciding.is_some());
+        if mode == "declined" {
+            assert_eq!(frame(&commands)["text"], request);
+        }
+        d.poll_decisions(Instant::now());
+        assert!(rx.try_recv().is_err());
+        assert!(commands.try_recv().is_err() && writes.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_question_repeated_after_a_short_fact_reaches_the_thinker_once() {
+    for told in [false, true] {
+        let (_dir, mut d, _updates, commands) = daemon();
+        d.decisions = Some(crate::decisions::Router::scripted(
+            Arc::new(|_, _, _| panic!("unexpected device call")),
+            |_| &[],
+        ));
+        d.input(Input::Activate);
+        d.tick(Instant::now());
+        d.routing.speech();
+        let request = "Расскажи про этот трек";
+        let now = Instant::now();
+        assert!(d.routing.begin(d.gen, 1, "one", request, now));
+        if told {
+            d.routing.told("one");
+        }
+        d.delegation("two".into(), request.into());
+        if told {
+            assert_eq!(frame(&commands)["text"], request);
+            assert_eq!(d.assistant.delegations(), 1);
+        }
+        d.delegation("three".into(), request.into());
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn an_answer_to_the_question_about_a_timer_runs_once() {
+    for cancel in [false, true] {
+        let (_dir, mut d, _updates, commands) = daemon();
+        let (tx, rx) = mpsc::channel();
+        d.tx = tx;
+        let (write, writes) = mpsc::channel();
+        d.decisions = Some(crate::decisions::Router::scripted(
+            Arc::new(move |svc, method, p| {
+                assert_eq!(svc, "maind");
+                match method {
+                    "timer.list" => Ok(
+                        json!({"timers":[{"id":11,"duration_ms":300000},{"id":22,"duration_ms":600000}],"ringing":null}),
+                    ),
+                    "timer.cancel" => {
+                        write.send(p).unwrap();
+                        Ok(json!({"cancelled":[{"id":11}]}))
+                    }
+                    _ => panic!("unexpected {method}"),
+                }
+            }),
+            |_| &[("source", "schedule"), ("schedule_op", "timer_cancel")],
+        ));
+        d.input(Input::Activate);
+        d.tick(Instant::now());
+        d.delegation("a".into(), "Выключи таймер".into());
+        assert!(finish(&mut d, &rx, "a").contains("Какой"));
+        assert!(writes.try_recv().is_err());
+        if cancel {
+            d.input(Input::Cancel);
+            continue;
+        }
+        d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+        d.session_event(SessionEvent::UserTurn("test".into()), Instant::now(), false);
+        for _ in 0..2 {
+            d.delegation("b".into(), "На пять минут".into());
+        }
+        assert!(finish(&mut d, &rx, "b").contains("отменён"));
+        assert_eq!(writes.try_recv().unwrap(), json!({"id":11}));
+        assert!(writes.try_recv().is_err() && commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn an_answer_about_the_city_keeps_the_day_and_the_next_question_keeps_the_city() {
+    let (_dir, mut d, _updates, commands) = daemon();
+    d.decisions = Some(crate::decisions::Router::scripted(
+        Arc::new(|_, _, _| panic!("a read cannot write")),
+        |text| match text {
+            "Какая погода завтра?" => {
+                &[("source", "weather"), ("period", "tomorrow")]
+            }
+            "В Лиссабоне" => &[
+                ("source", "weather"),
+                ("place", "named"),
+                ("city_first", "Лиссабоне"),
+                ("city_last", "Лиссабоне"),
+            ],
+            _ => &[("source", "rain_protection")],
+        },
+    ));
+    let (lookup, requests) = mpsc::channel();
+    d.mcp.mock_weather(move |tool, args| {
+        lookup.send((tool.to_owned(), args)).unwrap();
+        match tool {
+            "openmeteo_search_locations" => json!({"results":[
+                {"name":"Лиссабон","latitude":38.72,"longitude":-9.14}]}),
+            _ => json!({
+                "daily":[{},{"temperature_2m_min":8,"temperature_2m_max":13,"weather_code":1,"precipitation_probability_max":8}],
+                "daily_units":{"temperature_2m_min":"°C","temperature_2m_max":"°C","precipitation_probability_max":"%"}}),
+        }
+    });
+    d.input(Input::Activate);
+    d.tick(Instant::now());
+    let (tx, replies) = mpsc::channel();
+    d.session = Some(Box::new(Sink(tx)));
+    let mut ask = |id: &str, text: &str| {
+        d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+        d.session_event(SessionEvent::UserTurn(text.into()), Instant::now(), false);
+        d.delegation(id.into(), text.into());
+        poll_while(&mut d, |d| d.assistant.delegations() != 0);
+        let (text, channel, answered) = replies.try_recv().unwrap();
+        assert_eq!((channel, answered.as_str()), (Channel::Speak, id));
+        assert!(replies.try_recv().is_err());
+        text
+    };
+    assert!(ask("a", "Какая погода завтра?").contains("города"));
+    assert!(requests.try_recv().is_err());
+    for (id, text) in [("b", "В Лиссабоне"), ("c", "А зонт брать?")] {
+        let answer = ask(id, text);
+        assert!(
+            answer.contains("Завтра") && answer.contains("Лиссабон"),
+            "{answer}"
+        );
+        let (tools, args): (Vec<_>, Vec<_>) = requests.try_iter().unzip();
+        assert_eq!(
+            tools,
+            ["openmeteo_search_locations", "openmeteo_get_forecast"]
+        );
+        assert_eq!(args[1]["latitude"], 38.72);
+    }
+    assert!(commands.try_recv().is_err());
+    d.input(Input::Cancel);
+    assert!(d.forecast.is_none() && d.recent.is_none());
+}
+
+#[test]
+fn overlapping_station_actions_wait_for_each_other_and_never_resubmit() {
+    for cancel in [false, true] {
+        let (_dir, mut d, _updates, external) = daemon();
+        let (tx, rx) = mpsc::channel();
+        d.tx = tx;
+        let (write, writes) = mpsc::channel();
+        d.decisions = Some(crate::decisions::Router::scripted(
+            Arc::new(move |svc, method, args| {
+                assert_eq!((svc, method), ("ambilightd", "ambient.set"));
+                write.send(args["on"].clone()).unwrap();
+                Ok(json!({"on":args["on"],"output":"device"}))
+            }),
+            |text| match text.contains("Включи") {
+                true => &[("source", "home"), ("home_op", "strip_on")],
+                false => &[("source", "home"), ("home_op", "strip_off")],
+            },
+        ));
+        d.input(Input::Activate);
+        d.tick(Instant::now());
+        d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+        d.delegation("a".into(), "Включи подсветку".into());
+        d.session_event(SessionEvent::UserTurn("test".into()), Instant::now(), false);
+        d.poll_decisions(Instant::now());
+        d.delegation("same-turn".into(), "Включи подсветку.".into());
+        d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+        d.delegation("b".into(), "Выключи подсветку".into());
+        assert_eq!(d.assistant.delegations(), 2);
+        assert!(external.try_recv().is_err() && writes.try_recv().is_err());
+        if cancel {
+            d.input(Input::Cancel);
+            assert!(d.deciding.is_none() && d.deferred.is_empty());
+            d.poll_decisions(Instant::now());
+            assert!(writes.try_recv().is_err());
+            continue;
+        }
+        let limit = Instant::now() + Duration::from_secs(2);
+        for (request, on) in [("a", true), ("b", false)] {
+            loop {
+                assert!(Instant::now() < limit);
+                d.poll_decisions(Instant::now());
+                if let Ok(Msg::Thought { gen, id, result }) = rx.try_recv() {
+                    assert_eq!(id.as_deref(), Some(request));
+                    assert_eq!(writes.try_recv().unwrap(), json!(on));
+                    assert!(writes.try_recv().is_err());
+                    d.on_thought(gen, id, result);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(d.assistant.delegations(), 0);
+        assert!(external.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_forecast_waits_for_the_words_of_the_user_but_new_speech_does_not_drop_it() {
+    const DELEGATION: &str = "Погода в Никосии сегодня";
+    const SPOKEN: &str = "Какая погода в Никосии послезавтра?";
+    for (late, interrupt) in [(true, false), (false, false), (true, true)] {
+        let (_dir, mut d, _updates, commands) = daemon();
+        d.decisions = Some(crate::decisions::Router::scripted(
+            Arc::new(|_, _, _| panic!("a read cannot write")),
+            |text| match text.contains(SPOKEN) {
+                true => &[
+                    ("source", "weather"),
+                    ("period", "day_after_tomorrow"),
+                    ("place", "named"),
+                    ("city_first", "Никосии"),
+                    ("city_last", "Никосии"),
+                ],
+                false => &[("source", "weather"), ("period", "today")],
+            },
+        ));
+        let (lookup, requests) = mpsc::channel();
+        d.mcp.mock_weather(move |tool, args| {
+            lookup.send(args).unwrap();
+            match tool {
+                "openmeteo_search_locations" => json!({"results":[
+                    {"name":"Никосия","latitude":35.17,"longitude":33.36}]}),
+                _ => json!({
+                    "daily":[{},{},{"temperature_2m_min":6,"temperature_2m_max":17,"weather_code":1,"precipitation_probability_max":8}],
+                    "daily_units":{"temperature_2m_min":"°C","temperature_2m_max":"°C","precipitation_probability_max":"%"}}),
+            }
+        });
+        d.input(Input::Activate);
+        d.tick(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        d.session = Some(Box::new(Sink(tx)));
+        let event = |d: &mut Daemon, e| d.session_event(e, Instant::now(), false);
+        let done = || SessionEvent::UserTurn(SPOKEN.into());
+        event(&mut d, SessionEvent::UserSpeaking);
+        event(&mut d, SessionEvent::InputProgress);
+        if !late {
+            event(&mut d, done());
+        }
+        for _ in 0..2 {
+            let (id, text) = ("one".into(), DELEGATION.into());
+            event(&mut d, SessionEvent::Delegation { id, text });
+        }
+        if late {
+            std::thread::sleep(Duration::from_millis(30));
+            d.poll_decisions(Instant::now());
+            assert!(d.deciding.is_none() && d.forecast.is_none());
+            if interrupt {
+                event(&mut d, SessionEvent::UserSpeaking);
+                poll_while(&mut d, |d| d.assistant.delegations() != 0);
+                let (_, channel, id) = rx.try_recv().unwrap();
+                assert_eq!((channel, id.as_str()), (Channel::Speak, "one"));
+                assert!(rx.try_recv().is_err());
+                continue;
+            }
+            event(&mut d, done());
+        }
+        poll_while(&mut d, |d| d.assistant.delegations() != 0);
+        let (text, channel, id) = rx.try_recv().unwrap();
+        assert_eq!((channel, id.as_str()), (Channel::Speak, "one"));
+        assert!(
+            text.contains("Послезавтра") && text.contains("17"),
+            "{text}"
+        );
+        assert_eq!(requests.try_iter().count(), 2);
+        assert!(commands.try_recv().is_err() && rx.try_recv().is_err());
+    }
+}
+
+struct Sink(Sender<(String, Channel, String)>);
+impl LiveSession for Sink {
+    fn poll(&mut self) -> Vec<SessionEvent> {
+        vec![]
+    }
+    fn send_audio(&mut self, _: &[i16]) {}
+    fn output_rate(&self) -> u32 {
+        16_000
+    }
+    fn append(&mut self, text: &str, ch: Channel, id: Option<&str>) {
+        self.0.send((text.into(), ch, id.unwrap().into())).unwrap();
+    }
+    fn close(&mut self) {}
+}
+
+#[test]
+fn an_agent_failure_moves_only_untouched_requests_to_the_built_in_thinker() {
+    for (text, call, local) in [
+        ("Потуши свет", false, true),
+        ("station Потуши свет", false, true),
+        ("Громкость", true, false),
+        ("agent_telegram пришли сводку", false, false),
+    ] {
+        let (mut c, tx, rx) = fixture();
+        let _catalog = online(&mut c, &tx, Arc::new(|_, _, _| Ok(json!({"level":15}))));
+        assert!(c
+            .dispatch(1, Some("d".into()), text, Default::default())
+            .is_none());
+        let rid = frame(&rx)["request_id"].clone();
+        send(&tx, json!({"type":"accepted","request_id":rid}));
+        if call {
+            tx.send(tool_call(&rid, "a", "volume_get", json!({})))
+                .unwrap();
+            result(&mut c, &rx);
+        }
+        send(
+            &tx,
+            json!({"type":"error","code":"request_failed","request_id":rid}),
+        );
+        let replies = c.poll(Instant::now());
+        assert_eq!(replies.len(), 1, "{text}");
+        assert_eq!(replies[0].id.as_deref(), Some("d"));
+        match &replies[0].action {
+            Action::Local { text: moved, .. } => assert!(local && moved == "Потуши свет", "{text}"),
+            Action::Done(Answer::Speak(_)) => assert!(!local, "{text}"),
+            _ => panic!("{text}"),
+        }
+        assert!(c.pending.is_none());
+    }
+}
+
+#[test]
+fn a_failing_agent_still_gets_every_request() {
+    let (mut c, tx, rx) = fixture();
+    let _catalog = online(&mut c, &tx, Arc::new(|_, _, _| Ok(json!({}))));
+    for _ in 0..5 {
+        assert!(c
+            .dispatch(1, Some("d".into()), "Новости", Default::default())
+            .is_none());
+        let rid = frame(&rx)["request_id"].clone();
+        send(
+            &tx,
+            json!({"type":"error","code":"","text":"","request_id":rid}),
+        );
+        let reply = c.poll(Instant::now()).remove(0);
+        assert!(matches!(reply.action, Action::Local { .. }));
+        assert_eq!(c.status()["active_backend"], "agent");
+    }
+}
+
+#[test]
+fn an_operation_runs_from_the_delegation_without_waiting_for_the_transcript() {
+    for interrupt in [false, true] {
+        operation_without_a_transcript(interrupt);
+    }
+}
+
+fn operation_without_a_transcript(interrupt: bool) {
+    let (_dir, mut d, _updates, commands) = daemon();
+    let (tx, rx) = mpsc::channel();
+    d.tx = tx;
+    let (write, writes) = mpsc::channel();
+    d.decisions = Some(crate::decisions::Router::scripted(
+        Arc::new(move |_, method, args| {
+            write.send((method.to_owned(), args)).unwrap();
+            Ok(json!({"output":"device","on":false}))
+        }),
+        |_| &[("source", "home"), ("home_op", "strip_off")],
+    ));
+    d.input(Input::Activate);
+    d.tick(Instant::now());
+    let (tx, _said) = mpsc::channel();
+    d.session = Some(Box::new(Sink(tx)));
+    d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+    d.session_event(SessionEvent::InputProgress, Instant::now(), false);
+    d.delegation("one".into(), "Гаси эту иллюминацию".into());
+    assert!(d.early.is_some());
+    if interrupt {
+        d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+    }
+    let deadline = Instant::now() + Duration::from_millis(900);
+    while d.early.is_some() || d.deciding.is_some() {
+        d.poll_decisions(Instant::now());
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    finish(&mut d, &rx, "one");
+    let off = ("ambient.set".to_owned(), json!({"on":false}));
+    assert_eq!(writes.try_recv().unwrap(), off);
+    // The held request is gone, so a late transcript cannot run it again.
+    let transcript = SessionEvent::UserTurn("Гаси эту иллюминацию".into());
+    d.session_event(transcript, Instant::now(), false);
+    d.poll_decisions(deadline + Duration::from_secs(5));
+    assert!(d.deciding.is_none() && d.assistant.delegations() == 0);
+    assert!(writes.try_recv().is_err() && commands.try_recv().is_err());
+    d.input(Input::Cancel);
+}
+
+#[test]
+fn a_goodbye_waits_for_the_command_and_gives_way_to_new_words() {
+    let (_dir, mut d, _updates, _commands) = daemon();
+    d.decisions = Some(crate::decisions::Router::scripted(
+        Arc::new(|_, _, _| panic!("unexpected device call")),
+        |_| &[],
+    ));
+    d.input(Input::Activate);
+    d.tick(Instant::now());
+    let (tx, _rx) = mpsc::channel();
+    d.session = Some(Box::new(Sink(tx)));
+    let now = Instant::now();
+    d.input(Input::Ready);
+    d.session_event(SessionEvent::UserSpeaking, now, false);
+    d.input(Input::DelegationStarted);
+    d.routing.begin(d.gen, 1, "light", "Выключи свет", now);
+    d.delegation("bye".into(), "conversation finished".into());
+    d.update_playback(now);
+    assert!(d.session.is_some(), "the command was cancelled");
+    d.settle_silently("light", "");
+    // An unheard goodbye does not matter once the user goes on.
+    d.session_event(SessionEvent::UserSpeaking, now, false);
+    d.update_playback(now);
+    assert!(d.session.is_some(), "the user was cut off");
+    d.delegation("bye again".into(), "conversation finished".into());
+    d.update_playback(now);
+    assert!(d.session.is_none());
+}
+
+#[test]
+fn a_late_end_of_the_conversation_does_not_cancel_newer_words() {
+    for newer in [false, true] {
+        let (_dir, mut d, _updates, _commands) = daemon();
+        d.input(Input::Activate);
+        d.tick(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        d.session = Some(Box::new(Sink(tx)));
+        let now = Instant::now();
+        d.session_event(SessionEvent::UserSpeaking, now, false);
+        d.routing.begin(d.gen, 1, "stop", "Ну всё, хватит", now);
+        d.input(Input::DelegationStarted);
+        if newer {
+            d.session_event(SessionEvent::UserSpeaking, now, false);
+        }
+        d.on_thought(d.gen, Some("stop".into()), Ok(Answer::EndSession));
+        assert_eq!(d.session.is_some(), newer);
+        assert_eq!(rx.try_recv().is_ok_and(|m| m.1 == Channel::Silent), newer);
+    }
+}
+
+#[test]
+fn the_dialogue_is_always_on_record() {
+    let (dir, mut d, _updates, _commands) = daemon();
+    let path = dir.path().join("dialogue.jsonl");
+    d.journal = crate::routing_log::Journal::new(Some(path.clone()));
+    d.decisions = Some(crate::decisions::Router::scripted(
+        Arc::new(|_, _, _| panic!("No writes")),
+        |_| &[("when", "later")],
+    ));
+    d.input(Input::Activate);
+    d.tick(Instant::now());
+    let (tx, _rx) = mpsc::channel();
+    d.session = Some(Box::new(Sink(tx)));
+    d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+    d.delegation("one".into(), "Включи свет и музыку через час".into());
+    d.session_event(
+        SessionEvent::UserTurn("Вруби, пожалуйста, свет и музыку через час".into()),
+        Instant::now(),
+        false,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let rows = loop {
+        d.poll_decisions(Instant::now());
+        let rows: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        if rows.iter().any(|r| r["event"] == "route") {
+            break rows;
+        }
+        assert!(Instant::now() < deadline, "{rows:?}");
+        std::thread::yield_now();
+    };
+    let find = |event: &str| rows.iter().find(|r| r["event"] == event).unwrap();
+    assert_eq!(find("delegation")["text"], "Включи свет и музыку через час");
+    assert_eq!(find("delegation")["seq"], 1);
+    assert_eq!(
+        find("user")["text"],
+        "Вруби, пожалуйста, свет и музыку через час"
+    );
+    assert_eq!(find("route")["reason"], "other");
+    assert_eq!(find("route")["route"], "thinker");
+    d.input(Input::Cancel);
 }

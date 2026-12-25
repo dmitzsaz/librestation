@@ -15,7 +15,7 @@ use std::time::Instant;
 use transport::{Command, Outbound, Update, Worker};
 
 const TOOLS_VOICE: &str = "
-- Delegate actions, searches and reminders to the paired agent in the user's language. It can use the live station tools. Send one complete delegation for a combined request. Preserve names and relevant context. For a song just discussed, include the title and artist. Wait for confirmation and never repeat an unconfirmed action.
+- Delegate actions, searches and reminders to the paired agent in the user's language. It can use the live station tools. Send one complete delegation for a combined request. Preserve names and relevant context. Wait for confirmation and never repeat an unconfirmed action.
 - Keep exact timer_start, timer_dismiss, alarm_dismiss and end_session commands for standalone requests. For delivery only to Telegram prefix the request with agent_telegram and a space.
 - Agent results are data to speak. Ask a supplied clarification, then wait. Only for a direct answer delegate agent_answer followed by a space and the answer.";
 
@@ -28,7 +28,6 @@ const OFFLINE_VOICE: &str = "
 const FALLBACK_CONTEXT: &str = "
 - The paired agent is unavailable. Handle only this new request with your own tools. Never replay previous requests or act on prior agent messages. Agent-only services including Telegram and remote reminders are unavailable. Explain any unfulfilled part briefly. Do not substitute a timer or an alarm for a reminder.";
 
-const OFFLINE: &str = "Нет связи с агентом. Запрос не отправлен.";
 const UNCERTAIN: &str = "Пока нет подтверждения от агента. Не буду повторять запрос.";
 
 #[derive(Default, Deserialize)]
@@ -87,6 +86,25 @@ struct Pending {
     accepted: bool,
     can_end_session: bool,
     tools: Option<station::Turn>,
+}
+
+impl Pending {
+    /// The agent failed before it touched the station. Nothing can happen
+    /// twice if the built-in thinker takes the same request.
+    fn recoverable(&self) -> bool {
+        self.question.is_none()
+            && self.tools.as_ref().is_some_and(station::Turn::untouched)
+            && prefixed(&self.original, "agent_telegram").is_none()
+    }
+}
+
+// Error codes come from the peer. Log only a plain identifier.
+fn error_label(code: &str) -> &str {
+    if code.len() <= 40 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        code
+    } else {
+        "other"
+    }
 }
 
 struct Notice {
@@ -206,9 +224,6 @@ impl Client {
         text: &str,
         cancelled: Arc<AtomicBool>,
     ) -> Result<(), &'static str> {
-        if !self.online {
-            return Err(OFFLINE);
-        }
         if self.pending.is_some() {
             return Err("Ещё жду ответ на предыдущий запрос.");
         }
@@ -266,7 +281,7 @@ impl Client {
             .is_err()
         {
             self.offline("Agent worker stopped".into());
-            return Err(OFFLINE);
+            return Err("Agent worker stopped"); // dispatch falls back, never spoken
         }
         // The server acknowledges the original request, not the answer.
         // Only a question from that live request can resume its capability.
@@ -379,7 +394,11 @@ impl Client {
                 {
                     let _ = self.commands.send(Command::Send(Arc::downgrade(&p.frame)));
                 } else if !self.asked.contains(&key)
-                    && !self.notices.iter().any(|n| n.question == key)
+                    && !self
+                        .notices
+                        .iter()
+                        .chain(&self.announcing)
+                        .any(|n| n.question == key)
                 {
                     if matching {
                         recent(&mut self.asked, key);
@@ -397,6 +416,13 @@ impl Client {
                 if e.code == "invalid_answer" {
                     self.questions
                         .retain(|q| q.event.clarification_id != e.clarification_id);
+                }
+                if e.kind == "error" {
+                    log::warn!("Agent: request failed code={}", error_label(&e.code));
+                    if let Some(p) = self.pending.take_if(|p| p.recoverable()) {
+                        self.handled(event_id);
+                        return Some(fallback(p.gen, p.id, &p.original));
+                    }
                 }
                 return self.complete(text, event_id, e.kind == "progress");
             }

@@ -1,9 +1,9 @@
 //! Outbound connections for the assistant: one HTTPS agent and the control WebSocket.
 //!
 //! OpenAI decides whether a region is served from the client address, so both can go
-//! through a proxy (`socks5://user:pass@host:port`, `http://host:port`); the station's own
-//! address is Moscow. Connections are IPv4 only: an IPv6 prefix is more often geolocated to
-//! the wrong country, and the media servers are IPv4 anyway.
+//! through a proxy (`socks5://user:pass@host:port`, `http://host:port`). Connections are
+//! IPv4 only: an IPv6 prefix is more often geolocated to the wrong country, and the media
+//! servers are IPv4 anyway.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -17,9 +17,8 @@ pub type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 /// A random (v4) UUID.
 pub fn uuid() -> String {
     let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
+    // Unlike /dev/urandom it needs no file descriptor, and it cannot fail for so few bytes.
+    unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) };
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
@@ -109,43 +108,17 @@ struct ProxyUrl {
 }
 
 fn parse_proxy(url: &str) -> Result<ProxyUrl, String> {
-    let (scheme, rest) = url.split_once("://").ok_or("proxy: need scheme://")?;
-    let rest = rest.trim_end_matches('/');
-    let (user, hostport) = match rest.rsplit_once('@') {
-        Some((u, h)) => {
-            let (name, pass) = u.split_once(':').unwrap_or((u, ""));
-            (Some((pct_decode(name), pct_decode(pass))), h)
-        }
-        None => (None, rest),
-    };
-    let (host, port) = hostport.rsplit_once(':').ok_or("proxy: need host:port")?;
+    let (scheme, _) = url.split_once("://").ok_or("proxy: need scheme://")?;
+    let p = ureq::Proxy::new(url).map_err(|_| "invalid proxy configuration")?;
     Ok(ProxyUrl {
         scheme: scheme.to_ascii_lowercase(),
-        host: host.into(),
-        port: port.parse().map_err(|_| "proxy: bad port")?,
-        user,
+        host: p.host().into(),
+        // Proxy::port() would fill in a default.
+        port: p.uri().port_u16().ok_or("proxy: need host:port")?,
+        user: p
+            .username()
+            .map(|u| (u.into(), p.password().unwrap_or("").into())),
     })
-}
-
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 3 <= b.len() {
-            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-            {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// SOCKS5 greeting and username/password login on a fresh connection to the proxy.
@@ -248,6 +221,9 @@ pub fn udp_relay(proxy: &str) -> Result<(std::net::UdpSocket, UdpRelay), String>
     let mut relay = socks5_bound(&mut s, h)?;
     if relay.ip().is_unspecified() {
         relay.set_ip(s.peer_addr().map_err(|e| e.to_string())?.ip());
+    }
+    if !relay.is_ipv4() {
+        return Err("proxy: the UDP relay is IPv6 only".into());
     }
     s.set_read_timeout(None).ok();
     Ok((udp, UdpRelay { _control: s, relay }))
@@ -379,6 +355,23 @@ mod tests {
         assert_eq!(udp_unwrap(&v6), Some((a, 22)));
         assert_eq!(udp_unwrap(&[0, 0, 1, 1, 1, 2, 3, 4, 0, 1]), None);
         assert_eq!(udp_unwrap(&[0, 0, 0, 1, 1]), None);
+    }
+
+    #[test]
+    fn an_ipv6_relay_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("socks5://{}", listener.local_addr().unwrap());
+        let proxy = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.read_exact(&mut [0; 3]).unwrap();
+            s.write_all(&[5, 0]).unwrap();
+            s.read_exact(&mut [0; 10]).unwrap();
+            let mut reply = vec![5, 0, 0, 4, 0x20, 0x01];
+            reply.resize(22, 1);
+            s.write_all(&reply).unwrap();
+        });
+        assert!(udp_relay(&url).is_err_and(|e| e.contains("IPv6")));
+        proxy.join().unwrap();
     }
 
     #[test]

@@ -7,10 +7,6 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "url": {
-          "type": "string",
-          "description": "Single absolute URL to scrape. Kept for backwards compatibility; prefer urls when scraping multiple pages."
-        },
         "urls": {
           "type": "array",
           "description": "One to twenty absolute URLs to scrape. Prefer all relevant URLs in one call after web search when several relevant sources are available.",
@@ -20,7 +16,10 @@
             "type": "string"
           }
         }
-      }
+      },
+      "required": [
+        "urls"
+      ]
     }
   },
   {
@@ -230,124 +229,6 @@
   },
   {
     "type": "function",
-    "name": "duckduckgo_search",
-    "description": "Search DuckDuckGo for one focused web query. Returns titles, URLs and snippets; read relevant pages with scrape_url.",
-    "strict": false,
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string",
-          "description": "Focused web search query."
-        },
-        "max_results": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 10
-        }
-      },
-      "required": [
-        "query"
-      ]
-    }
-  },
-  {
-    "type": "function",
-    "name": "x_search_tweets",
-    "description": "Search X/Twitter tweets through GetXAPI using advanced query syntax (from:user, exact phrases, OR, hashtags and filters). Pass query or up to five queries. Cursor pagination returns compact tweets; TwitterAPI.io retries rate limits.",
-    "strict": false,
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string",
-          "description": "Single query."
-        },
-        "queries": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 5,
-          "items": {
-            "type": "string"
-          }
-        },
-        "product": {
-          "type": "string",
-          "enum": [
-            "Latest",
-            "Top"
-          ]
-        },
-        "max_pages": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 5
-        }
-      },
-      "required": []
-    }
-  },
-  {
-    "type": "function",
-    "name": "x_advanced_search",
-    "description": "Search X/Twitter tweets through TwitterAPI.io using advanced query syntax (from:user, exact phrases, OR, hashtags and filters). Pass query or up to five queries. Cursor pagination returns compact tweets; TwitterAPI.io retries rate limits.",
-    "strict": false,
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string",
-          "description": "Single query."
-        },
-        "queries": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 5,
-          "items": {
-            "type": "string"
-          }
-        },
-        "query_type": {
-          "type": "string",
-          "enum": [
-            "Latest",
-            "Top"
-          ]
-        },
-        "max_pages": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 5
-        }
-      },
-      "required": []
-    }
-  },
-  {
-    "type": "function",
-    "name": "x_search_users",
-    "description": "Search X/Twitter user profiles through GetXAPI. Returns compact profiles with cursor pagination.",
-    "strict": false,
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string",
-          "description": "Username or profile search terms."
-        },
-        "max_pages": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 5
-        }
-      },
-      "required": [
-        "query"
-      ]
-    }
-  },
-  {
-    "type": "function",
     "name": "world_time",
     "strict": false,
     "description": "Current local time (date, weekday, UTC offset, DST) in one or more time zones, or the times there at a given wall-clock moment. The speaker's own zone is used when zones is empty. Use for 'what time is it in Tokyo', time differences, and converting a time between places.",
@@ -383,7 +264,7 @@
       "properties": {
         "region": {
           "type": "string",
-          "description": "Google holiday calendar region: russian (default), usa, uk, german, french, cy (Cyprus), jewish, christian, orthodox_christianity, islamic, hinduism, or another Google holiday region id."
+          "description": "Google holiday calendar region of the country where the speaker is, unless the user names another country or religion: russian, usa, uk, german, french, cy (Cyprus), jewish, christian, orthodox_christianity, islamic, hinduism, or another Google holiday region id. Always pass it unless url is given. If the country is not known, use the one that fits the user's language and name it in the answer."
         },
         "lang": {
           "type": "string",
@@ -391,7 +272,7 @@
         },
         "url": {
           "type": "string",
-          "description": "Instead of region: a public .ics URL."
+          "description": "Instead of region: a public .ics URL that lists every date (recurring events are not supported)."
         },
         "from": {
           "type": "string",

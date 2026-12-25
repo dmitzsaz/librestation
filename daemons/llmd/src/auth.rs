@@ -169,6 +169,8 @@ impl TokenSource {
         } else {
             &c.client_id
         };
+        // The exchange spends the refresh token: do not start it if the result cannot be saved.
+        self.write(file)?;
         let mut r = self
             .agent
             .post(&format!("{ISSUER}/oauth/token"))
@@ -352,6 +354,19 @@ mod tests {
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn the_refresh_token_is_not_spent_when_the_file_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        // No file can replace a directory. The proxy is closed, so nothing is sent.
+        let agent = crate::net::agent(Some("http://127.0.0.1:1"), Duration::from_secs(1)).unwrap();
+        let source = TokenSource::new(dir.path().into(), agent, true);
+        let tokens = Map::from_iter([("refresh_token".into(), json!("old"))]);
+        let error = source
+            .refresh(&mut Map::new(), &tokens, &Claims::default())
+            .unwrap_err();
+        assert!(!error.starts_with("token refresh"), "{error}");
     }
 
     #[test]

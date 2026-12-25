@@ -5,14 +5,8 @@ use url::Url;
 fn ref_url(reference: &str) -> String {
     format!(
         "https://www.sefaria.org/{}",
-        escape(&reference.replace(' ', "_"))
+        encode(&reference.replace(' ', "_"))
     )
-}
-
-fn escape(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20")
 }
 
 fn limit_text(v: &Value, budget: &mut usize, truncated: &mut bool) -> Value {
@@ -109,16 +103,11 @@ impl Tools {
 
     pub(super) fn sefaria_search(&self, a: &Value) -> Result<Value, String> {
         let query = required(a, "query")?;
-        let corpus = match a["corpus"].as_str().unwrap_or("") {
-            "" | "all" => "all",
-            "torah" => "torah",
-            "halakha" => "halakha",
+        let (corpus, filters) = match string(a, "corpus") {
+            "" | "all" => ("all", vec![]),
+            "torah" => ("torah", vec!["Tanakh/Torah"]),
+            "halakha" => ("halakha", vec!["Halakhah"]),
             _ => return Err("sefaria_search corpus must be torah, halakha or all".into()),
-        };
-        let filters = match corpus {
-            "torah" => vec!["Tanakh/Torah"],
-            "halakha" => vec!["Halakhah"],
-            _ => vec![],
         };
         let max = positive(a, "max_results", 5, 10);
         let body = json!({"query":query,"type":"text","field":"naive_lemmatizer","size":max,"slop":10,"sort_method":"score","sort_fields":["pagesheetrank"],"filters":filters,"source_proj":true});
@@ -143,7 +132,7 @@ impl Tools {
         let mut url = Url::parse(&format!(
             "{}/api/v3/texts/{}",
             self.sefaria_base,
-            escape(reference)
+            encode(reference)
         ))
         .map_err(|_| "invalid Sefaria base URL")?;
         url.query_pairs_mut()

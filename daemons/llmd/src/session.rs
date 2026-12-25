@@ -54,7 +54,7 @@ pub enum Channel {
 }
 
 pub trait LiveSession: Send {
-    /// Microphone: mono S16 at 16 kHz.
+    /// Microphone: mono S16 at the configured input rate.
     fn send_audio(&mut self, pcm: &[i16]);
     fn poll(&mut self) -> Vec<SessionEvent>;
     fn output_rate(&self) -> u32;
@@ -71,15 +71,21 @@ pub trait SessionFactory: Send {
     fn open(&mut self, brief: &str) -> Result<Box<dyn LiveSession>, String>;
 }
 
-pub struct LoopbackFactory;
+pub struct LoopbackFactory {
+    pub mic_rate: u32,
+}
 
 impl SessionFactory for LoopbackFactory {
     fn open(&mut self, _brief: &str) -> Result<Box<dyn LiveSession>, String> {
-        Ok(Box::new(LoopbackSession::default()))
+        Ok(Box::new(LoopbackSession {
+            ready_sent: false,
+            vad: Vad::new(self.mic_rate),
+            pending: Vec::new(),
+            closed: false,
+        }))
     }
 }
 
-#[derive(Default)]
 pub struct LoopbackSession {
     ready_sent: bool,
     vad: Vad,
@@ -94,11 +100,11 @@ impl LiveSession for LoopbackSession {
         }
         match self.vad.feed(pcm) {
             Some(VadEvent::Start) => self.pending.push(SessionEvent::UserSpeaking),
-            Some(VadEvent::EndAfter(800)) => {
+            Some(VadEvent::End) => {
                 self.pending.push(SessionEvent::UserTurn(String::new()));
                 self.append("", Channel::Speak, None);
             }
-            _ => {}
+            None => {}
         }
     }
     fn poll(&mut self) -> Vec<SessionEvent> {
@@ -109,13 +115,13 @@ impl LiveSession for LoopbackSession {
         std::mem::take(&mut self.pending)
     }
     fn output_rate(&self) -> u32 {
-        24000
+        48_000
     }
     fn append(&mut self, _text: &str, channel: Channel, _delegation: Option<&str>) {
         if !self.closed && channel == Channel::Speak {
             self.pending.push(SessionEvent::AssistantSpeaking);
             self.pending
-                .push(SessionEvent::Audio(chime(self.output_rate())));
+                .push(SessionEvent::Audio(crate::two_notes(660., 880.)));
             self.pending
                 .push(SessionEvent::AssistantTurn("(chime)".into()));
         }
@@ -124,16 +130,4 @@ impl LiveSession for LoopbackSession {
         self.closed = true;
         self.pending.clear();
     }
-}
-
-fn chime(rate: u32) -> Vec<i16> {
-    let r = rate as f32;
-    (0..(rate as usize * 6 / 10))
-        .map(|i| {
-            let t = i as f32 / r;
-            let f = if t < 0.3 { 660.0 } else { 880.0 };
-            let env = (t * 20.0).min(1.0) * ((0.6 - t) * 20.0).clamp(0.0, 1.0);
-            (env * 0.2 * (2.0 * std::f32::consts::PI * f * t).sin() * 32767.0) as i16
-        })
-        .collect()
 }

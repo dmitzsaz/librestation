@@ -9,15 +9,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 #[cfg(feature = "wake-samples")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender, TrySendError};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct WakeInput {
     pub dropped: u64,
     pub block: Block,
+    /// When the block was captured, the same as in [`Capture`].
+    pub at: Instant,
     // Audio queued during a conversation stays excluded even if the
     // conversation has ended by the time the detector catches up.
     #[cfg(feature = "wake-samples")]
@@ -25,32 +25,33 @@ pub struct WakeInput {
 }
 
 /// The detector reads from the capture thread even if the voice loop falls behind.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Tap {
     pub wake: Option<SyncSender<WakeInput>>,
     #[cfg(feature = "wake-samples")]
-    pub in_conversation: Arc<AtomicBool>,
+    pub in_conversation: std::sync::Arc<AtomicBool>,
     pub dual: bool,
     /// Blocks the wake-word thread could not take (it fell behind).
-    pub wake_dropped: Arc<AtomicU64>,
+    pub wake_dropped: u64,
 }
 
 impl Tap {
     /// The stream has a hole (overrun, reconnect): the detector must not join the two sides.
-    fn gap(&self) {
-        self.send_to_wake(&Block::default());
+    fn gap(&mut self) {
+        self.send_to_wake(&Block::default(), Instant::now());
     }
 
-    fn send_to_wake(&self, block: &Block) {
+    fn send_to_wake(&mut self, block: &Block, at: Instant) {
         if let Some(w) = &self.wake {
             let input = WakeInput {
-                dropped: self.wake_dropped.load(Ordering::Relaxed),
+                dropped: self.wake_dropped,
                 block: block.clone(),
+                at,
                 #[cfg(feature = "wake-samples")]
                 in_conversation: self.in_conversation.load(Ordering::Acquire),
             };
             if w.try_send(input).is_err() {
-                self.wake_dropped.fetch_add(1, Ordering::Relaxed);
+                self.wake_dropped += 1;
             }
         }
     }
@@ -59,7 +60,7 @@ impl Tap {
 pub struct Capture {
     pub block: Block,
     pub gap: bool,
-    at: Instant,
+    pub at: Instant,
 }
 
 impl Capture {
@@ -92,11 +93,12 @@ impl Input {
     }
 
     fn feed(&mut self, block: Block) -> bool {
-        self.tap.send_to_wake(&block);
+        let at = Instant::now();
+        self.tap.send_to_wake(&block, at);
         let frame = Capture {
             block,
             gap: self.gap,
-            at: Instant::now(),
+            at,
         };
         match self.blocks.try_send(frame) {
             Ok(()) => {
@@ -215,6 +217,29 @@ pub fn spawn_alsa_reader(device: String, rate: u32, channel: Option<usize>, mut 
         .expect("spawn mic reader");
 }
 
+/// The detector fires 50 to 300 ms after the end of the wake word, sometimes
+/// when the request has already begun. The quietest moment before that separates
+/// the two. Returns where the request starts in `pcm`, given the samples that
+/// arrived since the detection.
+pub fn after_wake_word(pcm: &[i16], rate: u32, since: usize) -> usize {
+    const SEARCH_MS: usize = 240;
+    let step = rate as usize / 100;
+    let hit = pcm.len().saturating_sub(since);
+    let start = hit.saturating_sub(rate as usize * SEARCH_MS / 1000);
+    let power = |i: usize| -> f64 {
+        // 30 ms around the step. A single pitch period can look quiet.
+        let frame = &pcm[i.saturating_sub(step)..(i + 2 * step).min(hit)];
+        let mean = frame.iter().map(|&x| x as f64).sum::<f64>() / frame.len() as f64;
+        let sum: f64 = frame.iter().map(|&x| (x as f64 - mean).powi(2)).sum();
+        sum / frame.len() as f64
+    };
+    (start..(hit + 1).saturating_sub(step))
+        .step_by(step)
+        .map(|i| (i, power(i)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(hit, |(i, _)| i)
+}
+
 /// The network gets one mono signal. Use the extra cancellation while
 /// the speaker references are live, with a 10 ms transition. Keep the
 /// original unamplified planes for the two wake detectors.
@@ -242,18 +267,19 @@ impl SpeechInput {
     }
 }
 
-/// 48 kHz → 16 kHz for the wake word: windowed-sinc low-pass (cut-off 7 kHz), every third
-/// sample; keeps its history across calls.
-pub struct Down3 {
+/// Integer-factor decimation: windowed-sinc low-pass cut off at 7/16 of the output rate.
+/// Keeps its history across calls.
+pub struct Decimate {
     taps: Vec<f32>,
     hist: VecDeque<f32>,
     phase: usize,
+    by: usize,
 }
 
-impl Default for Down3 {
-    fn default() -> Self {
+impl Decimate {
+    pub fn new(from: u32, to: u32) -> Self {
         const N: usize = 63;
-        let fc = 7000.0 / 48000.0;
+        let fc = 7.0 * to as f32 / (16.0 * from as f32);
         let mut taps: Vec<f32> = (0..N)
             .map(|i| {
                 let x = i as f32 - (N - 1) as f32 / 2.0;
@@ -269,21 +295,20 @@ impl Default for Down3 {
             .collect();
         let sum: f32 = taps.iter().sum();
         taps.iter_mut().for_each(|t| *t /= sum);
-        Down3 {
+        Decimate {
             hist: std::iter::repeat_n(0.0, N).collect(),
             taps,
             phase: 0,
+            by: (from / to) as usize,
         }
     }
-}
 
-impl Down3 {
     pub fn push(&mut self, input: &[i16], out: &mut Vec<i16>) {
         for &x in input {
             self.hist.pop_front();
             self.hist.push_back(x as f32);
             self.phase += 1;
-            if self.phase == 3 {
+            if self.phase == self.by {
                 self.phase = 0;
                 let y: f32 = self.hist.iter().zip(&self.taps).map(|(h, t)| h * t).sum();
                 out.push(y.round().clamp(-32768.0, 32767.0) as i16);
@@ -294,31 +319,31 @@ impl Down3 {
 
 /// Energy VAD with an adaptive noise floor.
 pub struct Vad {
+    rate: u32,
     floor_db: f32,
-    pub speaking: bool,
+    speaking: bool,
     silence_ms: u32,
     speech_ms: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VadEvent {
     Start,
-    EndAfter(u32),
+    End,
 }
 
-impl Default for Vad {
-    fn default() -> Self {
+impl Vad {
+    pub fn new(rate: u32) -> Self {
         Vad {
+            rate,
             floor_db: -60.0,
             speaking: false,
             silence_ms: 0,
             speech_ms: 0,
         }
     }
-}
 
-impl Vad {
-    /// One 20 ms block.
+    /// One block of any length at the configured rate.
     pub fn feed(&mut self, pcm: &[i16]) -> Option<VadEvent> {
         let e = pcm
             .iter()
@@ -332,7 +357,7 @@ impl Vad {
             let k = if db < self.floor_db { 0.2 } else { 0.01 };
             self.floor_db += k * (db - self.floor_db);
         }
-        let ms = (pcm.len() as u32 * 1000) / 16000;
+        let ms = pcm.len() as u32 * 1000 / self.rate;
         if loud {
             self.speech_ms += ms;
             self.silence_ms = 0;
@@ -344,7 +369,10 @@ impl Vad {
             self.speech_ms = 0;
             if self.speaking {
                 self.silence_ms += ms;
-                return Some(VadEvent::EndAfter(self.silence_ms));
+                if self.silence_ms >= 800 {
+                    self.speaking = false;
+                    return Some(VadEvent::End);
+                }
             }
         }
         None
@@ -374,6 +402,36 @@ pub fn apply_gain(pcm: &mut [i16], gain_db: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_is_kept_and_the_wake_word_is_not() {
+        const RATE: usize = 16_000;
+        let ms = |n: usize| n * RATE / 1000;
+        let part = |level: f64, n: usize| {
+            (0..ms(n)).map(move |i| ((i as f64 * 0.35).sin() * level) as i16)
+        };
+        // Name, pause, start of the request, audio after the detection.
+        for (pause, request, since) in [
+            (150, 0, 0),
+            (60, 90, 0),
+            (60, 90, 64),
+            (230, 0, 96),
+            (300, 200, 32),
+        ] {
+            let mut pcm: Vec<i16> = part(9000., 500).collect();
+            pcm.extend(part(20., pause));
+            pcm.extend(part(7000., request + since));
+            let start = after_wake_word(&pcm, RATE as u32, ms(since));
+            // Nothing of the name, everything of the request.
+            assert!(start >= ms(490), "{pause} {request} {since}: {start}");
+            assert!(
+                start <= ms(500 + pause),
+                "{pause} {request} {since}: {start}"
+            );
+        }
+        assert_eq!(after_wake_word(&[], 16_000, 0), 0);
+        assert_eq!(after_wake_word(&[1; 100], 16_000, 500), 0);
+    }
 
     #[test]
     fn stalled_conversation_does_not_block_wake_or_queue_stale_audio() {
@@ -424,46 +482,45 @@ mod tests {
     }
 
     #[test]
-    fn decimation_by_three_keeps_speech_band_and_removes_aliases() {
-        let tone = |f: f32| -> Vec<i16> {
-            (0..4800)
-                .map(|i| {
-                    (10000.0 * (2.0 * std::f32::consts::PI * f * i as f32 / 48000.0).sin()) as i16
-                })
-                .collect()
-        };
-        let peak = |f: f32| {
-            let mut d = Down3::default();
-            let mut out = Vec::new();
-            d.push(&tone(f), &mut out);
-            assert_eq!(out.len(), 1600);
-            out[200..].iter().map(|v| v.abs()).max().unwrap()
-        };
-        assert!(peak(1000.0) > 9500, "{}", peak(1000.0)); // passband
-        assert!(peak(12000.0) < 300, "{}", peak(12000.0)); // would alias to 4 kHz
+    fn decimation_keeps_speech_band_and_removes_aliases() {
+        for (from, to, alias) in [
+            (48_000, 16_000, 12_000.0),
+            (16_000, 8_000, 6_000.0),
+            (48_000, 8_000, 5_000.0),
+        ] {
+            let peak = |f: f32| {
+                let tone: Vec<i16> = (0..4800)
+                    .map(|i| {
+                        let t = i as f32 / from as f32;
+                        (10000.0 * (2.0 * std::f32::consts::PI * f * t).sin()) as i16
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                Decimate::new(from, to).push(&tone, &mut out);
+                assert_eq!(out.len(), 4800 * to as usize / from as usize);
+                out[200..].iter().map(|v| v.abs()).max().unwrap()
+            };
+            assert!(peak(1000.0) > 9500, "{from} {to}: {}", peak(1000.0));
+            assert!(peak(alias) < 300, "{from} {to}: {}", peak(alias));
+        }
     }
 
     #[test]
-    fn vad_start_and_end() {
-        let mut v = Vad::default();
-        let quiet = vec![10i16; 320];
-        let loud: Vec<i16> = (0..320)
-            .map(|i| if i % 2 == 0 { 8000 } else { -8000 })
-            .collect();
-        for _ in 0..20 {
-            assert_eq!(v.feed(&quiet), None);
-        }
-        let mut started = false;
-        for _ in 0..10 {
-            if v.feed(&loud) == Some(VadEvent::Start) {
-                started = true;
+    fn vad_reports_every_utterance_at_any_rate() {
+        for rate in [16_000, 48_000] {
+            let mut v = Vad::new(rate);
+            let block = rate as usize / 50;
+            let quiet = vec![10i16; block];
+            let loud = [8000, -8000].repeat(block / 2);
+            let mut events = Vec::new();
+            for _ in 0..2 {
+                for (pcm, blocks) in [(&quiet, 20), (&loud, 10), (&quiet, 60)] {
+                    events.extend((1..=blocks).filter_map(|n| Some((v.feed(pcm)?, n * 20))));
+                }
             }
+            use VadEvent::{End, Start};
+            let turn = [(Start, 100), (End, 800)];
+            assert_eq!(events, [turn, turn].concat(), "{rate}");
         }
-        assert!(started);
-        let mut last = None;
-        for _ in 0..40 {
-            last = v.feed(&quiet);
-        }
-        assert_eq!(last, Some(VadEvent::EndAfter(800)));
     }
 }

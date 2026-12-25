@@ -5,7 +5,7 @@ mod analysis;
 use analysis::{Analysis, Estimate};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub enabled: bool,
@@ -119,6 +119,13 @@ impl Reply {
         self.last_speech = None;
         self.hinted = false;
         self.reset_meter();
+    }
+
+    /// A part of the user's speech is lost: what was measured before it no longer fits.
+    pub fn gap(&mut self) {
+        if self.analysis.is_some() {
+            self.analysis = Some(Analysis::default());
+        }
     }
 
     /// A spoken preamble and a tool result share the user's style decision,

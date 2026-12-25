@@ -30,7 +30,8 @@ impl Daemon {
                 "live_model": (self.cfg.session == "gpt-live").then_some(&self.cfg.live_model),
                 "session_model": self.session_model,
                 // This status also reaches HTTP clients. Keep paired conversations private.
-                "history": self.history.iter().filter(|_| self.external.is_none())
+                "history": self.history.iter().rev().take(12).rev()
+                    .filter(|_| self.external.is_none())
                     .map(|t| json!({ "user": t.user, "text": t.text })).collect::<Vec<_>>(),
             })),
             "assistant.activate" => {

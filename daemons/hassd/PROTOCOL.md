@@ -25,15 +25,23 @@ The Unix socket is restricted to the service owner. Use `lsctl hassd` with the f
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `hass.status` | none | `connected` reports an authenticated session |
-| `hass.list` | optional `domain`, `platform`, `area`, `query`, `offset` | `total`, `entities`, optional `next_offset` |
-| `hass.control` | `entity_ids`, `action`, optional `data` | `accepted` and current states after the service returns |
+| `hass.list` | optional `domain`, `platform`, `area`, `query`, `offset`, `station_area` | `total`, `entities`, optional `next_offset`, `station_area_id` |
+| `hass.control` | `entity_ids`, `action`, optional `data`, `station_area_id` | `accepted` and current states after the service returns |
 
 ```sh
 lsctl hassd hass.list '{"platform":"matter","domain":"light"}'
 lsctl hassd hass.control '{"entity_ids":["light.desk"],"action":"turn_on","data":{"brightness_pct":45}}'
 ```
 
-GPT Live delegates smart home requests to the thinker. It must discover every target during the current delegation. Home Assistant checks exposure, entity availability and the action allowlist again at execution. A successful service call can precede physical completion. A lost response means the outcome is unknown. Never automatically replay writes.
+LLMD must discover every target during the current delegation. Home Assistant checks exposure, entity availability and the action allowlist again at execution. A successful service call can precede physical completion. A lost response means the outcome is unknown. Never automatically replay writes.
+
+### Lights in the speaker's room
+
+The Decisions route for a bare room-light command uses `hass.list {"domain":"light","station_area":true}`. Component 0.3.0 resolves the device associated with this connection's config entry in Home Assistant. Only `offset` can accompany this filter. Every page includes the device's `station_area_id`, and each matching entity includes its effective `area_id`. An unassigned station yields a null id and an empty page. Older components reject the filter. LLMD asks for the room in either case. For an explicit room LLMD reads all lights and compares the area names and aliases itself.
+
+The bridge handles up to eight requests at once and refuses the rest with `Home Assistant busy`.
+
+The scoped `hass.control` includes the discovered `station_area_id` and the complete list of light ids. Home Assistant rechecks the room and the set of exposed lights before dispatch. The speaker's own entities stay excluded. This extension uses the existing v1 transport and requires no new pairing.
 
 ### Room temperature and humidity on the speaker display
 

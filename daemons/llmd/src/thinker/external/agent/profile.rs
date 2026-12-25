@@ -105,6 +105,8 @@ impl Device {
             if !p.enabled || p.device != *self {
                 return Err("Agent profile changed".into());
             }
+            // The exchange spends the old token. Fail first if nothing can be saved.
+            p.save(path)?;
             let t = tokens(
                 self.addr,
                 "refresh",
@@ -118,7 +120,7 @@ impl Device {
         })
     }
 
-    pub fn remember(&self, path: &Path, id: u64) -> Result<(), String> {
+    pub fn remember(&self, path: &Path, id: u64) -> Result<VecDeque<u64>, String> {
         Profile::update(path, |p| {
             if p.device != *self {
                 return Err("Agent profile changed".into());
@@ -127,7 +129,7 @@ impl Device {
             while p.processed.len() > 1024 {
                 p.processed.pop_front();
             }
-            Ok(())
+            Ok(p.processed.clone())
         })
     }
 }
@@ -163,8 +165,8 @@ fn tokens(addr: SocketAddr, endpoint: &str, body: Value) -> Result<Tokens, Strin
 }
 
 fn pair(path: &Path, addr: SocketAddr, code: &str) -> Result<(), String> {
-    if !tailnet(addr) || code.is_empty() {
-        return Err("need a Tailscale IP:port and a pairing code".into());
+    if code.is_empty() {
+        return Err("need a pairing code".into());
     }
     let _guard = lock(path)?;
     if Profile::load(path)?.is_some_and(|p| p.enabled) {
@@ -315,6 +317,34 @@ mod tests {
         assert_eq!(loaded.refresh_token, "two");
         assert!(loaded.processed.contains(&102));
         assert!(loaded.device.refresh(&path).is_err());
+    }
+
+    #[test]
+    fn the_token_is_not_spent_when_the_profile_cannot_be_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("agent.json");
+        let device = Device {
+            addr: "100.65.0.1:8092".parse().unwrap(),
+            device_id: 9,
+            name: "station".into(),
+        };
+        let profile = Profile {
+            enabled: true,
+            device: device.clone(),
+            refresh_token: "one".into(),
+            processed: VecDeque::new(),
+        };
+        profile.save(&path).unwrap();
+        drop(lock(&path).unwrap());
+        let access = |mode| {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        access(0o500);
+        // Root ignores the mode, and refresh would then go to the network.
+        assert!(profile.save(&path).is_err(), "run as a normal user");
+        let error = device.refresh(&path).unwrap_err();
+        access(0o700);
+        assert!(error.contains("agent.json"), "{error}");
     }
 
     #[test]

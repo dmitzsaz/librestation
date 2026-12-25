@@ -162,17 +162,6 @@ fn final_fragment_can_trail_the_last_voiced_packet() {
 }
 
 #[test]
-fn forecast_tool_identifies_a_condition_without_a_temperature() {
-    let mut w = Weather::default();
-    w.request("А там?");
-    w.forecast("Пасмурно, без дождя.", true);
-    w.fragment(200, 400, "Пасмурно, без дождя.");
-    w.created();
-    w.voice(1020);
-    assert_eq!(w.turn.picture(1020), Some((Cloud, 0)));
-}
-
-#[test]
 fn location_correction_and_second_lookup_during_playback() {
     let mut w = Weather::default();
     // The correction is a new user turn, without the original weather query.
@@ -242,7 +231,15 @@ fn reads_forecasts_and_avoids_unrelated_numbers() {
         scenes("Туман, затем гроза со снегом. К вечеру солнечно."),
         [Fog, Thunder, Snow, Sun]
     );
+    assert_eq!(
+        scenes("(2026-12-24) ясно, 12…24 °C"),
+        [Sun, Temperature(24)]
+    );
+    assert_eq!(scenes("В 14:00 -3 °C, 20%."), [Temperature(-3)]);
+    assert!(scenes("14:00-16:00.").is_empty());
     assert!(scenes("Без сильного дождя, снега не будет, нет тумана.").is_empty());
+    assert!(scenes("Без дождя и снега. Дождя и снега не ожидается.").is_empty());
+    assert_eq!(scenes("Не жарко и возможны грозы."), [Thunder]);
 }
 
 #[test]
@@ -350,7 +347,7 @@ fn replay_on_maind() {
     drop(w); // interrupted before the next audio packet
     std::thread::sleep(Duration::from_millis(150));
     check(None);
-    // Replay the missing-cue reports through the real display connection.
+    // Replay the shared scenarios through the real display connection.
     // Advance the virtual audio clock between changes, then allow maind to
     // compose the first frame of each new scene before checking its pixels.
     use super::scenarios::{

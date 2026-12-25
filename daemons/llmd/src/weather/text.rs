@@ -71,10 +71,8 @@ pub(super) fn weather_request(text: &str) -> bool {
         "жарко",
         "мороз",
         "морозы",
-        "морозило",
         "похолодает",
         "потеплеет",
-        "метеостанции",
         "пасмурно",
         "облачно",
         "солнечно",
@@ -278,27 +276,46 @@ impl Words {
     }
 
     fn negated(&self, i: usize) -> bool {
-        self.tokens[..i]
-            .iter()
+        let genitive = |j: usize| {
+            matches!(
+                self.word(j),
+                "осадков"
+                    | "дождя"
+                    | "дождей"
+                    | "снега"
+                    | "гроз"
+                    | "грозы"
+                    | "тумана"
+                    | "ветра"
+            )
+        };
+        // Genitives joined by "и" share one negation: "без дождя и снега".
+        let same_clause = |j: &usize| match self.word(*j) {
+            "." | "но" | "а" => false,
+            "и" => genitive(j.wrapping_sub(1)) && genitive(j + 1),
+            _ => true,
+        };
+        // "Не исключён дождь" means that rain is possible.
+        let excluded = |j: usize| {
+            matches!(
+                self.word(j),
+                "исключен" | "исключена" | "исключено" | "исключены"
+            )
+        };
+        let denied = |j: usize| match self.word(j) {
+            "нет" => true,
+            "не" => !excluded(j + 1),
+            w => {
+                w.starts_with("маловероят") || (excluded(j) && self.word(j.wrapping_sub(1)) != "не")
+            }
+        };
+        (i.saturating_sub(4)..i)
             .rev()
-            .take(4)
-            .take_while(|(_, w)| !matches!(w.as_str(), "." | "но" | "а" | "и"))
-            .any(|(_, w)| {
-                matches!(
-                    w.as_str(),
-                    "без" | "нет" | "ни" | "не" | "никаких" | "no" | "without"
-                )
+            .take_while(same_clause)
+            .any(|j| {
+                denied(j) || matches!(self.word(j), "без" | "ни" | "никаких" | "no" | "without")
             })
-            || self.tokens[i + 1..]
-                .iter()
-                .take(4)
-                .take_while(|(_, w)| !matches!(w.as_str(), "." | "но" | "а" | "и"))
-                .any(|(_, w)| {
-                    matches!(
-                        w.as_str(),
-                        "нет" | "не" | "исключен" | "маловероятен" | "маловероятны"
-                    )
-                })
+            || (i + 1..i + 5).take_while(same_clause).any(denied)
     }
 
     // A value without a unit is common in speech, especially after "ощущается"
@@ -405,6 +422,9 @@ impl Words {
                 | "облаками"
                 | "давление"
                 | "ветер"
+                | "порывы"
+                | "порывами"
+                | "скорость"
                 | "chance"
                 | "probability"
                 | "cloud"
@@ -576,10 +596,21 @@ impl Words {
         let word = self.word(i);
         let signed = sign(word);
         let prev = self.word(i.wrapping_sub(1));
-        if word == "-" && number(prev).is_some() {
-            return None; // a range, not a negative temperature
+        let after_clock = word == "-" && self.word(i.wrapping_sub(2)) == ":";
+        if word == "-"
+            && !after_clock
+            && (prev.starts_with(|c: char| c.is_ascii_digit()) || number(prev).is_some())
+        {
+            return None; // a range or a date, not a negative temperature
         }
-        if signed.is_none() && (sign(prev).is_some() || is_tens(prev)) {
+        // The digit in "два запятая четыре" belongs to the preceding number.
+        let fractional = matches!(prev, "целая" | "целых" | "целую" | "запятая" | "точка")
+            && number(self.word(i.wrapping_sub(2))).is_some();
+        if signed.is_none() && (fractional || sign(prev).is_some() || is_tens(prev)) {
+            return None;
+        }
+        // "Десять градусов ниже нуля" gives the direction, not another reading.
+        if matches!(prev, "выше" | "ниже") && degree(self.word(i.wrapping_sub(2))) {
             return None;
         }
         let start = i + usize::from(signed.is_some());
@@ -604,6 +635,9 @@ impl Words {
             }
             return Some((at, unique_temperature(plan, |v| v.signum() == sign)?));
         };
+        if home.is_none() && signed.is_none() && prev == "на" {
+            return None; // "на пять градусов теплее" is a change, not a temperature
+        }
         let mut end = start + 1;
         let label = self.reading_label(i);
         let context = self.temperature_context(i);
@@ -634,8 +668,22 @@ impl Words {
             .or_else(|| self.fraction(&mut end, home.is_some()))
             .unwrap_or((0, end - 1));
         let next = self.word(end);
-        let frost = next == "мороза" || self.word(end + 1) == "мороза";
-        let sign = signed.unwrap_or(if frost { -1 } else { 1 });
+        if after_clock && !degree(next) {
+            return None; // "14:00-16:00"
+        }
+        // "От десяти до пяти градусов мороза" names the unit once, after the upper end.
+        let range = prev == "от" && next == "до";
+        let unit = (end..end + 4)
+            .take_while(|&j| range && self.word(j) != ".")
+            .find(|&j| degree(self.word(j)))
+            .unwrap_or(end);
+        // The sign can follow the number: "мороза" or "ниже нуля".
+        let frost = (unit..unit + 2)
+            .find(|&j| self.word(j) == "мороза")
+            .or_else(|| {
+                (self.word(unit + 1) == "ниже" && self.word(unit + 2) == "нуля").then_some(unit + 2)
+            });
+        let sign = signed.unwrap_or(if frost.is_some() { -1 } else { 1 });
         let value = n * sign;
         let scene = if fraction == 0 {
             Scene::Temperature(value)
@@ -662,7 +710,7 @@ impl Words {
         // A trailing sign ("... градус мороза") can arrive long after
         // the number. Do not commit the opposite of the complete answer.
         if signed.is_none()
-            && !frost
+            && frost.is_none()
             && !planned
             && plan
                 .iter()
@@ -670,14 +718,17 @@ impl Words {
         {
             return None;
         }
-        let at = if frost {
-            self.tokens[if next == "мороза" { end } else { end + 1 }].0
+        let at = if let Some(j) = frost {
+            self.tokens[j].0
         } else if fraction != 0 {
             self.tokens[last_digit].0
         } else {
             at
         };
-        if signed.is_none() && !degree(next) {
+        if signed.is_none()
+            && !degree(self.word(unit))
+            && !(range && planned && label != Label::Other)
+        {
             let boundary = matches!(next, "." | "утром" | "днем" | "вечером" | "ночью");
             let around_zero =
                 n == 0 && matches!(prev, "около" | "до" | "выше" | "ниже" | "примерно");

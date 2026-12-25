@@ -1,8 +1,8 @@
 //! `llmd` — the assistant. Independent of the platform: it may crash or restart at any time;
 //! maind keeps the device working and mediad releases its focus when it disconnects.
 //!
-//! A conversation is one GPT-Live session (WebRTC, `gptlive.rs`): opened by the action button
-//! (`assistant.activate` from maind) or `lsctl llmd assistant.activate`, kept while the user and
+//! A conversation is one GPT-Live session (WebRTC, `gptlive.rs`): opened by the wake word,
+//! the action button (`assistant.activate` from maind) or `lsctl llmd assistant.activate`, kept while the user and
 //! the assistant talk — the server detects turns — and closed after a pause. The voice
 //! delegates requests to the built-in Codex thinker or an optional paired backend.
 //! The live voice speaks the result.
@@ -11,15 +11,14 @@
 //! (`voice_source: "alsa:default"`); `assistant.*` / `mic.muted` events from maind. Outputs:
 //! ring state to maind, focus (ducking) to mediad, answer audio to the speakers.
 //!
-//! Usage: `llmd [--config llmd.json]`, `llmd login [--config llmd.json]` (ChatGPT sign-in).
-//! API (`llmd.sock`): `assistant.status`, `assistant.activate`, `assistant.cancel`,
-//! `assistant.say {text, context?}` (typed input / silent context, for testing).
+//! The command line is parsed in `startup.rs`, the API (`llmd.sock`) is in `api.rs`.
 
 mod api;
 mod assistant;
 mod audio;
 mod auth;
 mod config;
+mod decisions;
 mod delegation;
 mod g711;
 mod gptlive;
@@ -28,6 +27,7 @@ mod mcp;
 mod net;
 mod prompts;
 mod reply;
+mod routing_log;
 mod search;
 mod session;
 mod startup;
@@ -35,6 +35,7 @@ mod station;
 mod thinker;
 mod timer;
 mod tools;
+mod voice_request;
 mod wake;
 mod weather;
 mod xsearch;
@@ -72,11 +73,15 @@ enum Msg {
     Wake {
         word: String,
         probability: Option<f32>,
+        /// Capture time of the last audio the detector had. Unknown for the
+        /// words detected by the firmware.
+        heard: Option<Instant>,
     },
 }
 
 #[derive(Default, Clone)]
 struct Place {
+    coords: Option<(f64, f64)>,
     city: Option<String>,
     country: Option<String>,
     /// POSIX TZ rule from maind (e.g. `MSK-3`).
@@ -108,6 +113,18 @@ struct Daemon {
     assistant: Assistant,
     factory: Box<dyn SessionFactory>,
     thinker: Option<Arc<Thinker>>,
+    decisions: Option<decisions::Router>,
+    deciding: Option<decisions::Pending>,
+    reading: Option<decisions::Pending>,
+    deferred: VecDeque<(String, String, Instant)>,
+    routing: routing_log::Trace,
+    voice_request: voice_request::Turn,
+    /// Classifies the delegation alone while its transcript is still arriving.
+    early: Option<decisions::Pending>,
+    journal: routing_log::Journal,
+    user_turn_open: bool,
+    recent: Option<delegation::Recent>,
+    forecast: Option<decisions::forecast::Lookup>,
     mcp: mcp::Registry,
     external: Option<Box<dyn external::Backend>>,
     reload_after_session: bool,
@@ -130,10 +147,14 @@ struct Daemon {
     /// mediad focus token and the mediad connection generation it belongs to.
     focus_token: Option<(u64, u64)>,
     preroll: VecDeque<i16>,
+    /// Capture time of the end of `preroll`.
+    preroll_at: Option<Instant>,
     reply: reply::Reply,
     wake: wake::Monitor,
     speech_input: audio::SpeechInput,
     history: VecDeque<Turn>,
+    /// Requests for which the thinker must look for music, not answer at once.
+    find_music: std::collections::HashSet<String>,
     place: Place,
     call_started: Option<Instant>,
     /// The voice reported the conversation finished: close once it stops talking.
@@ -157,57 +178,15 @@ const VOICE_OUT_RMS: f32 = 150.0;
 /// heard; the answer counts as played this long after its last loud sample.
 const PLAYBACK_SLACK: Duration = Duration::from_millis(150);
 
-/// Local time as people say it (the process TZ: maind's zone once known, else the system's).
-fn local_time() -> String {
-    // SAFETY: plain libc time conversion into a local struct.
-    let tm = unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        tm
-    };
-    const DAYS: [&str; 7] = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    format!(
-        "{}, {} {} {}, {:02}:{:02}",
-        DAYS[(tm.tm_wday as usize) % 7],
-        tm.tm_mday,
-        MONTHS[(tm.tm_mon as usize) % 12],
-        tm.tm_year + 1900,
-        tm.tm_hour,
-        tm.tm_min
-    )
-}
-
-/// Uses maind's POSIX TZ rule for local time (set once per change, from the main thread).
-fn set_tz(tz: &str) {
-    extern "C" {
-        fn tzset();
-    }
-    std::env::set_var("TZ", tz);
-    // SAFETY: re-reads TZ; called from the main thread only.
-    unsafe { tzset() };
+/// Use maind's clock without mutating the process environment on a live update.
+fn local_time(rule: Option<&str>) -> String {
+    let zone = rule
+        .and_then(|tz| jiff::tz::TimeZone::posix(tz).ok())
+        .unwrap_or_else(jiff::tz::TimeZone::system);
+    jiff::Timestamp::now()
+        .to_zoned(zone)
+        .strftime("%A, %-d %B %Y, %H:%M")
+        .to_string()
 }
 
 impl Daemon {
@@ -222,6 +201,7 @@ impl Daemon {
     ) -> Self {
         let mut reply_config = cfg.reply.clone();
         reply_config.enabled &= mic_rate == 16_000;
+        let journal = routing_log::Journal::new(cfg.dialogue_log.clone().map(Into::into));
         Self {
             config_path: None,
             reply: reply::Reply::new(reply_config),
@@ -236,6 +216,17 @@ impl Daemon {
             assistant: Assistant::default(),
             factory,
             thinker: None,
+            decisions: None,
+            deciding: None,
+            reading: None,
+            deferred: VecDeque::new(),
+            routing: Default::default(),
+            voice_request: Default::default(),
+            early: None,
+            journal,
+            user_turn_open: false,
+            recent: None,
+            forecast: None,
             external: None,
             reload_after_session: false,
             mcp: mcp::Registry::default(),
@@ -255,7 +246,9 @@ impl Daemon {
             weather: weather::Weather::default(),
             focus_token: None,
             preroll: VecDeque::new(),
+            preroll_at: None,
             history: VecDeque::new(),
+            find_music: Default::default(),
             place: Place::default(),
             call_started: None,
             finish_pending: false,
@@ -276,7 +269,7 @@ impl Daemon {
             }
             s += ". ";
         }
-        s += &format!("Local time now: {}.", local_time());
+        s += &format!("Local time now: {}.", local_time(self.place.tz.as_deref()));
         if self.alarm_ringing {
             s += "\n";
             s += timer::RINGING;
@@ -298,6 +291,23 @@ impl Daemon {
         }
     }
 
+    /// The name must not reach the voice model. It is not a word of any
+    /// language, so the transcript replaces it with a random phrase, which
+    /// then counts as a part of the request.
+    fn drop_wake_word(&mut self, heard: Instant) {
+        let since = self
+            .preroll_at
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(heard));
+        let since = (since.as_secs_f64() * self.mic_rate as f64) as usize;
+        let start = audio::after_wake_word(self.preroll.make_contiguous(), self.mic_rate, since);
+        self.preroll.drain(..start);
+        log::info!(
+            "wake: kept_ms={} since_ms={}",
+            self.preroll.len() * 1000 / self.mic_rate as usize,
+            since * 1000 / self.mic_rate as usize
+        );
+    }
+
     fn clear_audio(&mut self) {
         self.preroll.clear();
         self.speech_input = audio::SpeechInput::default();
@@ -315,6 +325,7 @@ impl Daemon {
 
     fn input(&mut self, i: Input) {
         if i == Input::Activate {
+            self.recent = None;
             self.new_turn();
         }
         if i == Input::MicMuted(true) {
@@ -326,6 +337,10 @@ impl Daemon {
         {
             // Button/wake word starts a normal conversation, with its own session.
             self.input(Input::Cancel);
+        }
+        if matches!(i, Input::Activate | Input::UserSpeaking) && self.announcement.is_none() {
+            // The user has more to say after the goodbye.
+            self.finish_pending = false;
         }
         let before = self.assistant.state;
         let cmds = self.assistant.input(i.clone());
@@ -418,6 +433,21 @@ impl Daemon {
             }
             Cmd::CloseSession => {
                 self.cancelled.store(true, Ordering::Release);
+                self.recent = None;
+                self.routing = Default::default();
+                self.voice_request = Default::default();
+                self.user_turn_open = false;
+                self.forecast = None;
+                self.deferred.clear();
+                self.reading = None;
+                self.early = None;
+                if self.deciding.take().is_some() {
+                    log::info!(
+                        "decisions: session={} seq={} route=cancelled",
+                        self.gen,
+                        self.handled_ids.len()
+                    );
+                }
                 if let Some(mut s) = self.session.take() {
                     s.close();
                 }
@@ -527,6 +557,12 @@ impl Daemon {
             if let Some(backend) = &self.external {
                 brief.push_str(backend.voice());
             }
+            if let Some(router) = &self.decisions {
+                if self.thinker.is_some() {
+                    router.warm_up();
+                }
+                brief.push_str(prompts::FAST_VOICE);
+            }
             brief
         };
         match self.factory.open(&brief) {
@@ -540,6 +576,7 @@ impl Daemon {
                 }
                 self.session = Some(s);
                 self.handled_ids.clear();
+                self.find_music.clear();
                 self.history.clear();
                 self.call_started = Some(Instant::now());
                 self.suppress_answer = false;
@@ -592,6 +629,9 @@ impl Daemon {
         let quiet = !gate
             && !self.voice_out_recent(now)
             && self.assistant.quiet_mic(now, &pcm, self.mic_rate);
+        if self.user_turn_open && !gate && !quiet && rms(&pcm) >= 104.0 {
+            self.routing.voice(now);
+        }
         if gate || quiet {
             pcm.fill(0);
         }
@@ -630,7 +670,9 @@ impl Daemon {
             return;
         }
         self.history.push_back(Turn { user, text });
-        while self.history.len() > 12 {
+        // One conversation, cleared when it ends. A song quoted at its start
+        // is still being looked for many short phrases later.
+        while self.history.len() > 80 {
             self.history.pop_front();
         }
     }
@@ -647,12 +689,36 @@ impl Daemon {
             self.finish_pending = true;
             return;
         }
+        if self.decisions.is_some()
+            && !self
+                .routing
+                .begin(self.gen, self.handled_ids.len(), &id, &text, Instant::now())
+        {
+            if self.routing.wants_more(&text) {
+                self.journal_text("delegation", Some(&id), &text);
+                return self.think_deeper(id, text);
+            }
+            self.repeated(&id);
+            return;
+        }
+        self.journal_text("delegation", Some(&id), &text);
         self.think(Some(id), text);
     }
 
     fn on_thought(&mut self, gen: u64, id: Option<String>, result: Result<Answer, String>) {
         if gen != self.gen || self.session.is_none() {
             return;
+        }
+        if let Some(id) = &id {
+            if result.is_err() {
+                self.record_failure(id, "lookup_failed");
+            }
+        }
+        if let (Ok(Answer::EndSession), Some(id)) = (&result, &id) {
+            let asked = self.routing.turn_of(id);
+            if asked.is_some_and(|turn| turn < self.routing.turn()) {
+                return self.settle_silently(id, delegation::OVERTAKEN);
+            }
         }
         let text = match result {
             Ok(Answer::EndSession) => return self.input(Input::Finished),
@@ -676,6 +742,10 @@ impl Daemon {
                 "Tell the user that looking this up failed, so you cannot answer right now.".into()
             }
         };
+        if let Some(id) = &id {
+            self.journal_text("result", Some(id), &text);
+            self.routing.result(gen, id, true, Instant::now());
+        }
         if let Some(s) = self.session.as_mut() {
             s.append(&text, Channel::Speak, id.as_deref());
         }
@@ -700,14 +770,12 @@ impl Daemon {
     fn announce(&mut self, now: Instant) {
         if !self.assistant.can_announce(self.announcements_blocked())
             || now < self.next_announcement
+            // Nobody would hear it.
+            || self.reply.level() == Some(0)
         {
             return;
         }
-        let notice = self
-            .external
-            .as_mut()
-            .filter(|_| self.reply.level() != Some(0))
-            .and_then(|b| b.take_notice());
+        let notice = self.external.as_mut().and_then(|b| b.take_notice());
         let announcement = if let Some(text) = notice {
             Announcement::External(text)
         } else if let Some(outcome) = self.mcp.take_notice() {
@@ -783,10 +851,17 @@ impl Daemon {
                 return;
             }
         }
+        // Observe close/cancel events in this batch before committing a decision.
+        self.poll_decisions(now);
         self.update_playback(now);
     }
 
     fn session_event(&mut self, e: SessionEvent, now: Instant, newer_input: bool) {
+        // Some turns arrive without a preceding user turn.created.
+        let turn_created = self.user_turn_open;
+        if matches!(e, SessionEvent::UserSpeaking | SessionEvent::UserTurn(_)) {
+            self.user_turn_open = matches!(e, SessionEvent::UserSpeaking);
+        }
         match e {
             SessionEvent::ContentFiltered => unreachable!(),
             SessionEvent::Model(model) => {
@@ -809,25 +884,37 @@ impl Daemon {
                     session.append(&question, Channel::Silent, None);
                 }
             }
-            SessionEvent::UserSpeaking => self.input(Input::UserSpeaking),
+            SessionEvent::UserSpeaking => {
+                self.begin_voice_request();
+                self.routing.speech();
+                self.input(Input::UserSpeaking);
+            }
             SessionEvent::InputProgress => {
                 if self.announcement.is_none() {
+                    self.voice_request.progress();
                     self.assistant.input_progress(now);
                 }
             }
             SessionEvent::UserTurn(t) => {
-                if self.assistant.state == State::Listening && !self.assistant.user_speaking() {
-                    // Some turns arrive without a preceding user turn.created.
+                self.routing.end();
+                if self.decisions.is_some() && self.announcement.is_none() {
+                    self.voice_request.finish(&t, now);
+                }
+                if self.assistant.state == State::Listening && !turn_created {
                     self.weather = weather::Weather::default();
                 }
                 self.weather.request(&t);
                 if self.announcement.is_none() && self.reply.decide() {
                     self.whisper_hint();
                 }
+                if self.announcement.is_none() {
+                    self.journal_text("user", None, &t);
+                }
                 self.remember(true, t);
                 self.input(Input::UserTurn);
             }
             SessionEvent::AssistantSpeaking => {
+                self.routing.assistant_turn(true);
                 self.suppress_answer = false; // a new answer
                 self.weather.created();
                 self.input(Input::AssistantSpeaking);
@@ -837,9 +924,13 @@ impl Daemon {
                 end_ms,
                 text,
             } => {
+                if self.assistant.output_fragment(&text) {
+                    self.routing.assistant_turn(true);
+                }
                 self.weather.fragment(start_ms, end_ms, &text);
             }
             SessionEvent::AssistantTurn(t) => {
+                self.routing.assistant_turn(false);
                 self.weather.done();
                 if let Some(p) = &self.player {
                     log::info!(
@@ -849,6 +940,7 @@ impl Daemon {
                     );
                 }
                 if self.announcement.is_none() {
+                    self.journal_text("assistant", None, &t);
                     self.remember(false, t);
                 }
                 self.input(Input::AssistantTurn);
@@ -904,6 +996,7 @@ impl Daemon {
             p.enqueue_reply(pcm, loud);
         }
         if loud {
+            self.routing.audio(self.gen, Instant::now());
             self.input(Input::AnswerAudio);
         }
     }
@@ -920,6 +1013,7 @@ impl Daemon {
         }
         if self.finish_pending
             && !playing
+            && !self.routing.outstanding()
             && matches!(self.assistant.state, State::Listening | State::Thinking)
         {
             self.finish_pending = false;
@@ -1087,19 +1181,29 @@ impl Daemon {
                     if let Ok(frame) = blocks.try_recv() {
                         let stale = frame.stale();
                         if frame.gap || stale {
-                            self.clear_audio();
+                            self.preroll.clear();
+                            self.speech_input = audio::SpeechInput::default();
+                            self.reply.gap();
                         }
                         if !stale {
+                            self.preroll_at = Some(frame.at);
                             self.on_voice(frame.block);
                         }
                     }
                 }
-                Ok(Msg::Wake { word, probability }) => {
+                Ok(Msg::Wake {
+                    word,
+                    probability,
+                    heard,
+                }) => {
                     log::info!("wake word «{word}»");
                     self.api.emit(
                         "assistant.wake",
                         json!({ "word": word, "probability": probability }),
                     );
+                    if let Some(heard) = heard {
+                        self.drop_wake_word(heard);
+                    }
                     self.input(Input::Activate);
                 }
                 Ok(Msg::VoiceUp(up)) => {

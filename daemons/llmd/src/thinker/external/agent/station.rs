@@ -122,7 +122,7 @@ pub(super) struct Call {
 }
 
 impl Call {
-    fn result(&self, result: Result<Value, &'static str>) -> (String, bool) {
+    fn result(&self, result: Result<Value, &'static str>) -> String {
         let mut frame =
             json!({"type":"tool_result","request_id":self.request_id,"call_id":self.call_id});
         let message = match result {
@@ -131,7 +131,7 @@ impl Call {
                 frame["result"] = data;
                 let wire = frame.to_string();
                 if wire.len() <= MAX_FRAME {
-                    return (wire, true);
+                    return wire;
                 }
                 frame.as_object_mut().unwrap().remove("result");
                 "Result too large. Narrow the filter for reads. Do not repeat writes."
@@ -139,7 +139,7 @@ impl Call {
             Err(message) => message,
         };
         frame["error"] = json!(message);
-        (frame.to_string(), false)
+        frame.to_string()
     }
 }
 
@@ -155,6 +155,7 @@ fn compact(data: &mut Value) {
                     "url"
                         | "uri"
                         | "artwork"
+                        | "image"
                         | "api_key"
                         | "secret"
                         | "headers"
@@ -238,7 +239,7 @@ impl Turn {
                 return None;
             }
             if tools.validate(&call.name, &call.arguments).is_ok() {
-                let (json, _) = call.result(Ok(json!({"ended":true})));
+                let json = call.result(Ok(json!({"ended":true})));
                 return Some(SessionEnded {
                     catalog,
                     deadline: deadline.min(request.deadline),
@@ -262,14 +263,21 @@ impl Turn {
             {
                 return;
             }
+            let mut reusable = true;
             let result = valid.and_then(|_| {
                 if call.name == END_SESSION {
                     return Err("Session control unavailable for this turn");
                 }
+                if call.name == "hass_control" && !state.targets_known(&call.arguments) {
+                    return Err("Identify every target with hass_list first");
+                }
                 log::info!("Agent: station tool {}", call.name);
-                execute(&mut state, &device, &call)
+                let result = execute(&mut state, &device, &call);
+                // A failed call may still have written. A rejected one has not.
+                reusable = result.is_ok();
+                result
             });
-            let (json, confirmed) = call.result(result);
+            let json = call.result(result);
             if Instant::now() < deadline {
                 // Capture the original socket and delegation, even if a
                 // clarification is answered while the IPC call is in flight.
@@ -279,16 +287,21 @@ impl Turn {
                     frame,
                     json,
                 };
-                let _ = tx.send((confirmed.then_some(state), command));
+                let _ = tx.send((reusable.then_some(state), command));
             }
         });
         None
     }
 
+    /// The agent has not asked the station for anything yet.
+    pub fn untouched(&self) -> bool {
+        self.seen.is_empty()
+    }
+
     pub fn poll(&mut self) -> Option<Command> {
         let (state, command) = self.running.as_ref()?.try_recv().ok()?;
         self.running = None;
-        // An error may follow a completed write. No more calls for this turn.
+        // A failed call may follow a completed write. No more calls for this turn.
         self.state = state;
         Some(command)
     }
@@ -416,14 +429,14 @@ mod tests {
         assert!(execute(&mut home, &tools.device, &call)
             .unwrap_err()
             .contains("hass_list"));
-        let (wire, _) = call.result(Ok(
-            json!({"tracks":[{"ref":"a","art_url":"private","access_token":"secret"}]}),
+        let wire = call.result(Ok(
+            json!({"tracks":[{"ref":"a","art_url":"private","image":"private","access_token":"secret"}]}),
         ));
         assert_eq!(
             serde_json::from_str::<Value>(&wire).unwrap()["result"],
             json!({"tracks":[{"ref":"a"}]})
         );
-        let (wire, _) = call.result(Ok(json!({"large":"x".repeat(MAX_FRAME)})));
+        let wire = call.result(Ok(json!({"large":"x".repeat(MAX_FRAME)})));
         assert!(wire.len() < MAX_FRAME);
         let data: Value = serde_json::from_str(&wire).unwrap();
         assert!(data.get("result").is_none() && data["error"].is_string());

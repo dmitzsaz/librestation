@@ -2,6 +2,7 @@
 //! Audio stays in RAM until a detector event. No post-trigger audio is needed.
 mod store;
 
+use super::rank;
 use ls_wake::dual::Scores;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -55,15 +56,6 @@ pub(super) struct Decision {
     pub playback: bool,
     pub accepted: bool,
     pub background: bool,
-}
-
-impl Decision {
-    fn rank(self) -> (f32, f32) {
-        (
-            self.score.omni.max(self.score.bnr),
-            self.score.omni.min(self.score.bnr),
-        )
-    }
 }
 
 struct Clip {
@@ -145,7 +137,7 @@ impl Recorder {
                 .is_some_and(|p| self.samples - p.end > RETRY_WINDOW)
         {
             let p = self.previous.pop_front().unwrap();
-            if p.decision.rank().0 >= BORDERLINE {
+            if rank(p.decision.score).0 >= BORDERLINE {
                 self.send(vec![p]);
             }
         }
@@ -156,12 +148,12 @@ impl Recorder {
             group.push(self.snapshot(decision));
             self.send(group);
             self.reset();
-        } else if decision.rank().0 >= RETRY {
+        } else if rank(decision.score).0 >= RETRY {
             self.last_above = self.samples;
             if self
                 .peak
                 .as_ref()
-                .is_none_or(|p| decision.rank() > p.decision.rank())
+                .is_none_or(|p| rank(decision.score) > rank(p.decision.score))
             {
                 self.peak = Some(self.snapshot(decision));
             }

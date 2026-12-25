@@ -47,6 +47,11 @@ struct Peak {
     low_contrast: bool,
 }
 
+/// The stronger plane decides, then the weaker one.
+fn rank(s: Scores) -> (f32, f32) {
+    (s.omni.max(s.bnr), s.omni.min(s.bnr))
+}
+
 pub fn start(
     w: &WakeCfg,
     tap: &mut audio::Tap,
@@ -105,7 +110,7 @@ pub fn start(
     };
     let (wtx, wrx) = mpsc::sync_channel::<audio::WakeInput>(250);
     let worker = move || {
-        let mut down = audio::Down3::default();
+        let mut down = audio::Decimate::new(48_000, 16_000);
         let mut last_report = Instant::now();
         let mut fired = false;
         let mut lost = 0;
@@ -113,7 +118,7 @@ pub fn start(
         let mut word = WakeWord::Custom;
         let mut last_native: Option<Instant> = None;
         for input in wrx {
-            let (dropped, block) = (input.dropped, input.block);
+            let (dropped, block, at) = (input.dropped, input.block, input.at);
             let gap = block.omni.is_empty();
             if gap || block.muted != muted || dropped != lost || word != block.wake.word {
                 word = block.wake.word;
@@ -128,7 +133,7 @@ pub fn start(
                     }
                     *peak = Peak::default();
                 }
-                down = audio::Down3::default();
+                down = audio::Decimate::new(48_000, 16_000);
                 if dropped != lost {
                     log::warn!(
                         "wake word fell behind: {} audio blocks dropped",
@@ -174,6 +179,7 @@ pub fn start(
                         .send(Msg::Wake {
                             word: word.id().to_owned(),
                             probability: None,
+                            heard: None,
                         })
                         .is_err()
                     {
@@ -207,7 +213,6 @@ pub fn start(
                             );
                         }
                         // Keep the actual pair and playback mode at the peak.
-                        let rank = |s: Scores| (s.omni.max(s.bnr), s.omni.min(s.bnr));
                         if (rank(score), d.verification(), d.overlap_logit())
                             > (rank(peak.scores), peak.word_logit, peak.overlap_logit)
                         {
@@ -244,6 +249,7 @@ pub fn start(
                                 .send(Msg::Wake {
                                     word: hit.word,
                                     probability: Some(hit.probability),
+                                    heard: Some(at),
                                 })
                                 .is_err()
                             {
@@ -317,6 +323,7 @@ mod tests {
                 .send(audio::WakeInput {
                     block,
                     dropped: 0,
+                    at: Instant::now(),
                     #[cfg(feature = "wake-samples")]
                     in_conversation: false,
                 })
@@ -329,7 +336,7 @@ mod tests {
         send(WakeWord::Yasmina, true, false);
         for expected in ["alisa", "yasmina"] {
             assert!(
-                matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Msg::Wake { word, probability: None }) if word == expected)
+                matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Msg::Wake { word, probability: None, heard: None }) if word == expected)
             );
         }
     }

@@ -1,9 +1,9 @@
 use crate::{auth, gptlive, reply};
 use ls_hal::{HwMode, OutputPolicy};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub(super) struct Config {
     pub(super) mode: HwMode,
@@ -17,7 +17,7 @@ pub(super) struct Config {
     /// GPT-Live voice model on the ChatGPT/Codex endpoint.
     pub(super) live_model: String,
     pub(super) focus_mode: String,
-    /// Microphone audio sent before the activation (the wake word itself).
+    /// Microphone audio sent before the activation. After the wake word only what follows it.
     pub(super) preroll_ms: u32,
     /// Gain (dB) on what goes to the session, with a soft limiter. The station's far-field VQE
     /// output is quiet (speech around -60 dBFS), too quiet for GPT-Live to hear reliably.
@@ -59,6 +59,11 @@ pub(super) struct Config {
     /// Refresh the sign-in when it nears expiry. Turn off only when `auth_file` is shared with
     /// the Codex CLI (`~/.codex/auth.json`): refresh tokens rotate, one holder signs the other out.
     pub(super) auth_refresh: bool,
+    /// Opt in to Decisions with a separate, private OpenAI API key file.
+    pub(super) decisions_key_file: Option<String>,
+    /// Append the dialogue (transcripts, delegations, routes, results) to this private file.
+    /// Unset: nothing is stored.
+    pub(super) dialogue_log: Option<String>,
     /// Codex model answering delegations.
     pub(super) think_model: String,
     pub(super) think_effort: String,
@@ -81,7 +86,7 @@ pub(super) struct Config {
     pub(super) wake_word: Option<WakeCfg>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub(super) struct WakeCfg {
     /// Model manifests (`<name>.json` next to `<name>.tflite`), e.g. `wakeword/irina.json`.
@@ -142,6 +147,8 @@ impl Default for Config {
             proxy: None,
             auth_file: None,
             auth_refresh: true,
+            decisions_key_file: None,
+            dialogue_log: None,
             think_model: "gpt-6.1-terra".into(),
             think_effort: "low".into(),
             twitterapi_key: None,

@@ -20,14 +20,20 @@ pub(super) fn run() -> Result<(), String> {
     if args.first().is_some_and(|s| s == "thinker") {
         return external::cli(&args[1..]);
     }
-    let (login, options) = match args.as_slice() {
-        [command, rest @ ..] if command == "login" => (true, rest),
-        options => (false, options),
+    let (command, options) = match args.as_slice() {
+        [command, rest @ ..] if matches!(command.as_str(), "login" | "decisions-check") => {
+            (command.as_str(), rest)
+        }
+        options => ("", options),
     };
     let config_path = match options {
         [] => None,
         [flag, path] if flag == "--config" => Some(PathBuf::from(path)),
-        _ => return Err("usage: llmd [login] [--config FILE] | llmd thinker …".into()),
+        _ => {
+            return Err(
+                "usage: llmd [login|decisions-check] [--config FILE] | llmd thinker …".into(),
+            )
+        }
     };
     let cfg: Config = match config_path.as_ref() {
         Some(path) => {
@@ -38,7 +44,10 @@ pub(super) fn run() -> Result<(), String> {
     };
     ls_hal::playback::handle_signals();
     let agent = net::agent(cfg.proxy.as_deref(), Duration::from_secs(30))?;
-    if login {
+    if command == "decisions-check" {
+        return crate::decisions::check(&cfg, agent);
+    }
+    if command == "login" {
         return auth::device_login(&agent, &cfg.auth_path());
     }
     let (tx, rx) = mpsc::channel();
@@ -91,7 +100,13 @@ pub(super) fn run() -> Result<(), String> {
     d.config_path = config_path;
     d.wake = wake;
     d.thinker = thinker;
-    if d.thinker.is_some() {
+    if let Some(t) = &d.thinker {
+        if let Some(path) = &d.cfg.decisions_key_file {
+            match crate::decisions::Router::new(t.agent.clone(), path, t.device.clone()) {
+                Ok(router) => d.decisions = Some(router),
+                Err(e) => log::warn!("decisions disabled: {e}"),
+            }
+        }
         if let Err(e) = d.reload_thinker() {
             log::warn!("external thinker disabled: {e}");
         }
@@ -152,7 +167,7 @@ fn sessions(
     mediad: &Link,
 ) -> Result<Sessions, String> {
     match cfg.session.as_str() {
-        "loopback" => return Ok((Box::new(LoopbackFactory), None)),
+        "loopback" => return Ok((Box::new(LoopbackFactory { mic_rate }), None)),
         "gpt-live" => {}
         other => return Err(format!("unknown session backend {other}")),
     }
@@ -167,7 +182,7 @@ fn sessions(
     let thinker = Thinker {
         agent: agent.clone(),
         tokens: tokens.clone(),
-        search: Arc::new(search::Search::with_timeout(
+        search: Arc::new(search::Search::new(
             agent.clone(),
             tools::duration(cfg.search_timeout.as_deref(), "SEARCH_TIMEOUT", 20)?,
         )),

@@ -181,8 +181,8 @@ impl Weather {
         // Re-evaluate unfinished words ("двадцать" → "двадцать три",
         // "дождя" → "дождя не будет"). Already queued cues stay committed.
         let mut earliest = 0;
-        // Keep full precision inside the legacy parser until the complete
-        // number is known. Only room sensors display fractional degrees.
+        // Keep tenths in the word parser until the complete number is known.
+        // Only room sensors display fractional degrees.
         let indoor = matches!(
             &turn.plan,
             Some(Plan::Home(_) | Plan::Directed(Script { home: Some(_), .. }))

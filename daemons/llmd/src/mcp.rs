@@ -6,13 +6,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-const VOICE: &str = "Delegate matching requests with the service name, the user's full request and any constraints. Wait for the result before confirming. For weather reports use whole degrees outdoors, including feels-like. Read the supplied forecast in order and stop cleanly at the end of its final sentence. Do not start a follow-up or add filler sounds. Keep outdoor humidity when provided. Say its label and percentage together.";
+const VOICE: &str = "Delegate matching requests with the service name, the user's full request and any constraints. Wait for the result before confirming.";
+const WEATHER_VOICE: &str = "- For weather reports use whole degrees outdoors, including feels-like. Read the supplied forecast in order and stop cleanly at the end of its final sentence. Do not start a follow-up or add filler sounds. Keep outdoor humidity when provided. Say its label and percentage together.\n";
 const THINK: &str = "Use the matching mcp__<server>__ tools. Check access with the available tools before saying you lack it. Resolve names with search or list tools, following pagination as needed. Large lists may omit details. Fetch a specific record if needed. Never guess IDs. Ask if ambiguous. Only act on explicit user requests. Never invent success or repeat a write after an uncertain failure. For a background job, report that it started and return immediately. Do not wait or poll for completion.";
 
 struct Call {
     name: String,
     args: Value,
     deadline: Instant,
+    fast_weather: bool,
     reply: mpsc::Sender<Result<String>>,
 }
 
@@ -105,14 +107,6 @@ impl Runs {
     }
 }
 
-fn weather_lookup(server: &str, tool: &str) -> bool {
-    server == "open-meteo"
-        && matches!(
-            tool,
-            "openmeteo_search_locations" | "openmeteo_get_forecast"
-        )
-}
-
 // Request humidity in the same current-conditions lookup. Leave requests for
 // other dates, historical series and other servers untouched.
 fn include_humidity(args: &mut Value) {
@@ -124,6 +118,60 @@ fn include_humidity(args: &mut Value) {
     };
     if !current.is_empty() && !current.iter().any(|v| v == "relative_humidity_2m") {
         current.push(json!("relative_humidity_2m"));
+    }
+}
+
+// Scoped to an approved server session. Only cache the two fast-path reads,
+// never agent traffic. Exact arguments include country, coordinates and units.
+#[derive(Default)]
+struct WeatherCache(VecDeque<(Instant, String, Value, String)>);
+
+impl WeatherCache {
+    fn get(&mut self, call: &Call, now: Instant) -> Option<String> {
+        self.0
+            .retain(|(at, ..)| now.saturating_duration_since(*at) < Duration::from_secs(120));
+        let (_, _, _, text) = self
+            .0
+            .iter()
+            .rev()
+            .find(|(_, name, args, _)| name == &call.name && args == &call.args)?;
+        if call.name == "openmeteo_get_forecast" {
+            // "Tomorrow" must advance at midnight in the requested location.
+            let v: Value = serde_json::from_str(text).ok()?;
+            let today = jiff::Timestamp::now()
+                .in_tz(v["timezone"].as_str()?)
+                .ok()?
+                .date();
+            if v["daily"][0]["time"] != today.to_string() {
+                return None;
+            }
+        }
+        Some(text.clone())
+    }
+
+    fn put(&mut self, call: &Call, text: &str) {
+        if text.len() <= 32 * 1024 {
+            let Ok(data) = serde_json::from_str::<Value>(text) else {
+                return;
+            };
+            let rows = if call.name == "openmeteo_search_locations" {
+                "results"
+            } else {
+                "daily"
+            };
+            if data.get("error").is_some() || data[rows].as_array().is_none_or(Vec::is_empty) {
+                return;
+            }
+            if self.0.len() >= 8 {
+                self.0.pop_front();
+            }
+            self.0.push_back((
+                Instant::now(),
+                call.name.clone(),
+                call.args.clone(),
+                text.to_owned(),
+            ));
+        }
     }
 }
 
@@ -153,6 +201,7 @@ fn serve(
         if !ready {
             session = None;
         }
+        let mut weather_cache = WeatherCache::default();
         let refresh_at = Instant::now() + Duration::from_secs(if ready { 300 } else { 30 });
         loop {
             let mut call =
@@ -169,14 +218,34 @@ fn serve(
             if Instant::now() >= call.deadline {
                 continue;
             }
-            let result = if weather_lookup(&name, &call.name) {
-                if call.name == "openmeteo_get_forecast" {
-                    include_humidity(&mut call.args);
+            if name == "open-meteo" && call.name == "openmeteo_get_forecast" {
+                include_humidity(&mut call.args);
+            }
+            let result = if call.fast_weather {
+                if let Some(text) = weather_cache.get(&call, Instant::now()) {
+                    log::info!("weather: cache_hit tool={}", call.name);
+                    let _ = call.reply.send(Ok(text));
+                    continue;
                 }
-                s.read_only_until(&call.name, &call.args, call.deadline)
-                    .map(|text| (text, None))
+                // Seven days of hourly samples exceed the voice context limit.
+                // The MCP client owns the retry policy for all call formats.
+                match s.call_data_until(&call.name, &call.args, call.deadline) {
+                    Ok(text) => {
+                        weather_cache.put(&call, &text);
+                        Ok((text, None))
+                    }
+                    Err(ls_mcp::DataError::Tool(data))
+                        if call.name == "openmeteo_search_locations"
+                            && data["error"]["data"]["reason"] == "no_results" =>
+                    {
+                        log::info!("weather: geocode=no_results");
+                        Ok((json!({"results":[]}).to_string(), None))
+                    }
+                    Err(ls_mcp::DataError::Tool(_)) => Err("MCP tool failed".into()),
+                    Err(ls_mcp::DataError::Call(e)) => Err(e),
+                }
             } else {
-                s.call_tracked(&call.name, &call.args)
+                s.call_tracked_until(&call.name, &call.args, call.deadline)
             };
             let result = result.map(|(text, run)| {
                 if let Some(id) = run.filter(|_| server.wake.tracks_launch(&call.name)) {
@@ -224,7 +293,11 @@ impl Registry {
         for (name, server) in store.read()?.servers {
             // Keep the live subscription, cursor and pending run IDs when
             // lsctl edits an unrelated server.
-            if let Some(w) = self.0.get(&name).filter(|w| w.config == server) {
+            if let Some(w) = self
+                .0
+                .get(&name)
+                .filter(|w| w.config.same_settings(&server))
+            {
                 next.insert(name, w.clone());
                 continue;
             }
@@ -298,7 +371,12 @@ impl Registry {
     }
 
     pub fn brief(&self) -> String {
-        self.snapshot().context(VOICE)
+        let catalog = self.snapshot();
+        let mut brief = catalog.context(VOICE);
+        if catalog.forecast_available() {
+            brief.push_str(WEATHER_VOICE);
+        }
+        brief
     }
 
     /// Keep a stable mapping for one delegation. Dropping a server invalidates
@@ -370,6 +448,12 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub fn forecast_available(&self) -> bool {
+        ["openmeteo_search_locations", "openmeteo_get_forecast"]
+            .iter()
+            .all(|tool| self.routes.contains_key(&alias("open-meteo", tool)))
+    }
+
     fn context(&self, rules: &str) -> String {
         if self.servers.is_empty() {
             return String::new();
@@ -395,20 +479,34 @@ impl Catalog {
     }
 
     pub fn call(&self, name: &str, args: &Value) -> Result<String> {
+        self.call_until(name, args, None)
+    }
+
+    pub(super) fn call_until(
+        &self,
+        name: &str,
+        args: &Value,
+        until: Option<Instant>,
+    ) -> Result<String> {
         let route = self.routes.get(name).ok_or("unknown MCP tool")?;
         let w = route.worker.upgrade().ok_or("MCP configuration changed")?;
         let (reply, rx) = mpsc::channel();
-        let timeout = w.config.timeout();
+        let end = Instant::now() + w.config.timeout();
+        let deadline = until.map_or(end, |limit| limit.min(end));
+        if deadline <= Instant::now() {
+            return Err("MCP deadline expired".into());
+        }
         w.calls
             .try_send(Call {
                 name: route.name.clone(),
                 args: args.clone(),
-                deadline: Instant::now() + timeout,
+                deadline,
+                fast_weather: until.is_some(),
                 reply,
             })
             .map_err(|_| "MCP server busy or unavailable")?;
         drop(w);
-        rx.recv_timeout(timeout)
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "MCP timeout, outcome unknown, do not repeat".to_string())?
     }
 }
@@ -435,15 +533,6 @@ mod tests {
             include_humidity(&mut request);
             assert_eq!(request, before);
         }
-    }
-
-    #[test]
-    fn only_known_open_meteo_reads_can_reconnect() {
-        assert!(weather_lookup("open-meteo", "openmeteo_get_forecast"));
-        assert!(weather_lookup("open-meteo", "openmeteo_search_locations"));
-        assert!(!weather_lookup("other", "openmeteo_get_forecast"));
-        assert!(!weather_lookup("open-meteo", "openmeteo_set_location"));
-        assert!(!weather_lookup("open-meteo", "t3_thread_launch"));
     }
 
     #[test]
@@ -508,6 +597,79 @@ mod tests {
         rx
     }
 
+    impl Registry {
+        pub(crate) fn mock_weather(
+            &mut self,
+            mock: impl Fn(&str, Value) -> Value + Send + 'static,
+        ) {
+            let tools = ["openmeteo_search_locations", "openmeteo_get_forecast"].map(|name| Tool {
+                name: name.into(),
+                description: name.into(),
+                schema: json!({"type":"object"}),
+            });
+            let calls = add_server(self, "open-meteo", "weather", &tools);
+            std::thread::spawn(move || {
+                for call in calls {
+                    assert!(call.fast_weather);
+                    assert!(call.deadline <= Instant::now() + Duration::from_secs(5));
+                    let response = mock(&call.name, call.args);
+                    let _ = call.reply.send(Ok(response.to_string()));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn fast_weather_deadline_and_cache_are_scoped_to_the_request() {
+        let mut registry = Registry::default();
+        registry.mock_weather(|_, _| panic!("already expired"));
+        let tool = "mcp__open-meteo__openmeteo_get_forecast";
+        assert_eq!(
+            registry
+                .snapshot()
+                .call_until(tool, &Value::Null, Some(Instant::now()))
+                .unwrap_err(),
+            "MCP deadline expired"
+        );
+        let mut cache = WeatherCache::default();
+        let mut call = Call {
+            name: "openmeteo_get_forecast".into(),
+            args: json!({"latitude":12}),
+            deadline: Instant::now(),
+            fast_weather: true,
+            reply: mpsc::channel().0,
+        };
+        let today = jiff::Timestamp::now()
+            .in_tz("Europe/Berlin")
+            .unwrap()
+            .date()
+            .to_string();
+        let text = json!({"timezone":"Europe/Berlin","daily":[{"time":today}]}).to_string();
+        cache.put(&call, &text);
+        assert_eq!(cache.get(&call, Instant::now()), Some(text));
+        call.args["latitude"] = json!(13);
+        assert_eq!(cache.get(&call, Instant::now()), None);
+        call.args["latitude"] = json!(12);
+        assert_eq!(
+            cache.get(&call, Instant::now() + Duration::from_secs(121)),
+            None
+        );
+        cache.put(
+            &call,
+            &json!({"timezone":"Europe/Berlin","daily":[{"time":"2020-01-01"}]}).to_string(),
+        );
+        assert_eq!(cache.get(&call, Instant::now()), None);
+        call.name = "openmeteo_search_locations".into();
+        for rejected in [
+            "not JSON",
+            r#"{"error":{},"results":[{}]}"#,
+            r#"{"results":[]}"#,
+        ] {
+            cache.put(&call, rejected);
+            assert_eq!(cache.get(&call, Instant::now()), None);
+        }
+    }
+
     #[test]
     fn both_models_only_see_descriptions_for_usable_routes() {
         let mut registry = Registry::default();
@@ -547,6 +709,9 @@ mod tests {
         registry.0.remove("home");
         assert!(!registry.brief().contains("Personal notes"));
         assert!(catalog.instructions().contains("Personal notes"));
+        assert!(!registry.brief().contains(WEATHER_VOICE));
+        registry.mock_weather(|_, _| Value::Null);
+        assert!(registry.brief().contains(WEATHER_VOICE));
     }
 
     #[test]

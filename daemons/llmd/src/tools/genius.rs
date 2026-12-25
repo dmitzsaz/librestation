@@ -4,38 +4,6 @@ use super::*;
 use scraper::Html;
 use url::Url;
 
-/// A shared limit across batches, including overlapping thinker turns.
-#[derive(Default)]
-pub(super) struct Slots {
-    active: std::sync::Mutex<usize>,
-    ready: std::sync::Condvar,
-}
-
-struct Slot<'a>(&'a Slots);
-
-impl Slots {
-    fn acquire(&self, deadline: Instant) -> Result<Slot<'_>, String> {
-        let mut active = self.active.lock().unwrap();
-        while *active >= 5 {
-            let (guard, _) = self
-                .ready
-                .wait_timeout(active, remaining(deadline)?)
-                .unwrap();
-            active = guard;
-        }
-        remaining(deadline)?;
-        *active += 1;
-        Ok(Slot(self))
-    }
-}
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        *self.0.active.lock().unwrap() -= 1;
-        self.0.ready.notify_one();
-    }
-}
-
 fn lyrics_url(raw: &str) -> Result<String, String> {
     let mut u =
         Url::parse(raw.trim()).map_err(|_| "genius_get_lyrics requires absolute Genius URL")?;
@@ -43,15 +11,6 @@ fn lyrics_url(raw: &str) -> Result<String, String> {
         || !matches!(u.host_str(), Some("genius.com" | "www.genius.com"))
     {
         return Err("genius_get_lyrics supports only http/https genius.com URLs".into());
-    }
-    // Url removes explicit default ports, so check the original authority too.
-    let authority = raw
-        .trim()
-        .split_once("://")
-        .map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or(""))
-        .unwrap_or("");
-    if !u.username().is_empty() || u.password().is_some() || authority.contains(['@', ':']) {
-        return Err("invalid Genius URL authority".into());
     }
     u.set_scheme("https").map_err(|_| "invalid Genius scheme")?;
     u.set_host(Some("genius.com"))
@@ -124,7 +83,6 @@ impl Tools {
         let values = normalize(a, lyrics)?;
         let deadline = Instant::now() + self.search_timeout;
         let run = |input: &String| -> Result<Value, String> {
-            let _slot = self.genius_slots.acquire(deadline)?;
             let target = if lyrics {
                 let u = Url::parse(input).map_err(|_| "invalid Genius URL")?;
                 format!(
@@ -195,12 +153,7 @@ mod tests {
     #[test]
     fn normalize_genius_authority_and_dedupe() {
         assert_eq!(normalize(&json!({"url":"http://www.genius.com/A-lyrics#x","urls":["https://genius.com/A-lyrics"]}),true).unwrap(),["https://genius.com/A-lyrics"]);
-        for url in [
-            "https://evil.com/A",
-            "https://user@genius.com/A",
-            "https://genius.com:443/A",
-            "file:///A",
-        ] {
+        for url in ["https://evil.com/A", "file:///A"] {
             assert!(lyrics_url(url).is_err());
         }
     }

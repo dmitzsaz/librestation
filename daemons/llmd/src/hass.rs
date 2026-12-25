@@ -4,7 +4,7 @@
 use ls_ipc::{services, socket_path, Client};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const VOICE: &str = "- Home Assistant (HASS) is configured. Delegate any smart home request, including Matter, rooms, lights, sensors, indoor temperature and humidity, scenes and questions about devices. Preserve device names, rooms and requested settings. For room readings delegate again on each follow-up. Say the measured degrees including tenths and humidity as a whole percent. Wait for the result, never invent a state or claim success in advance.\n";
 
@@ -68,6 +68,19 @@ pub struct Home {
 
 impl Home {
     pub fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        self.call_timeout(name, args, Duration::from_secs(12))
+    }
+
+    pub fn list_with_timeout(&mut self, args: &Value, timeout: Duration) -> Result<Value, String> {
+        self.call_timeout("hass_list", args, timeout)
+    }
+
+    fn call_timeout(
+        &mut self,
+        name: &str,
+        args: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let method = match name {
             "hass_list" => "hass.list",
             "hass_control" if self.targets_known(args) => {
@@ -78,9 +91,16 @@ impl Home {
         };
         let client = Client::connect(socket_path(services::HASSD), |_| {}, || {})
             .map_err(|_| "Home Assistant unavailable")?;
-        let mut data = client
-            .call(method, args.clone(), Duration::from_secs(12))
-            .map_err(|e| e.message)?;
+        let start = Instant::now();
+        let result = client.call(method, args.clone(), timeout);
+        if method == "hass.control" {
+            log::info!(
+                "hass.control: elapsed_ms={} accepted={}",
+                start.elapsed().as_millis(),
+                result.as_ref().is_ok_and(|v| v["accepted"] == true)
+            );
+        }
+        let mut data = result.map_err(|e| e.message)?;
         if name == "hass_list" {
             self.remember(&mut data);
         }
@@ -124,7 +144,7 @@ impl Home {
         readings
     }
 
-    fn targets_known(&self, args: &Value) -> bool {
+    pub fn targets_known(&self, args: &Value) -> bool {
         args["entity_ids"].as_array().is_some_and(|ids| {
             (1..=32).contains(&ids.len())
                 && ids
@@ -278,7 +298,7 @@ mod tests {
     fn humidity_refresh_and_control_never_reuse_the_previous_value() {
         let mut home = Home::default();
         let mut page = json!({"entities":[
-            {"entity_id":"climate.room","state":"heat","current_humidity":43}
+            {"entity_id":"climate.room","state":"heat","current_temperature":20.6,"current_humidity":43}
         ]});
         home.remember(&mut page);
         home.remember(&mut json!({"entities":[
@@ -290,7 +310,7 @@ mod tests {
         let mut home = Home::default();
         home.remember(&mut page);
         home.controlled = true;
-        assert!(home.readings().humidity.is_empty());
+        assert_eq!(home.readings(), Readings::default());
     }
 
     #[test]
@@ -312,12 +332,11 @@ mod tests {
     }
 
     #[test]
-    fn refresh_replaces_each_sensor_and_commands_suppress_readings() {
+    fn refresh_replaces_each_sensor() {
         let mut home = Home::default();
-        let mut page = json!({"entities":[
+        home.remember(&mut json!({"entities":[
             {"entity_id":"sensor.room","unit_of_measurement":"°C","state":"20.6"}
-        ]});
-        home.remember(&mut page);
+        ]}));
         home.remember(&mut json!({"entities":[
             {"entity_id":"sensor.other","unit_of_measurement":"°C","state":"22"}
         ]}));
@@ -325,10 +344,5 @@ mod tests {
             {"entity_id":"sensor.room","unit_of_measurement":"°C","state":"unavailable"}
         ]}));
         assert_eq!(home.readings().temperatures, [220]);
-        let mut home = Home::default();
-        home.remember(&mut page);
-        home.controlled = true;
-        assert_eq!(home.readings(), Readings::default());
-        assert_eq!(Home::default().readings(), Readings::default());
     }
 }

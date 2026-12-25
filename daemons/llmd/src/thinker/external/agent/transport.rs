@@ -174,11 +174,7 @@ impl Worker {
 
     fn remember(&mut self, id: u64) -> Result<(), String> {
         self.delivering.remove(&id);
-        self.device.remember(&self.path, id)?;
-        self.processed.push_back(id);
-        if self.processed.len() > 1024 {
-            self.processed.pop_front();
-        }
+        self.processed = self.device.remember(&self.path, id)?;
         Ok(())
     }
 
@@ -195,10 +191,7 @@ impl Worker {
                 Ok(Command::SessionEnded(receipt)) => {
                     // The station has already closed the session and dropped
                     // its Outbound. Only the original connection may get the receipt.
-                    if Instant::now() < receipt.deadline
-                        && current.ptr_eq(&receipt.catalog)
-                        && current.strong_count() > 0
-                    {
+                    if Instant::now() < receipt.deadline && current.ptr_eq(&receipt.catalog) {
                         send(ws, receipt.json)?;
                     }
                 }
@@ -210,7 +203,6 @@ impl Worker {
                 }) => {
                     if Instant::now() < deadline
                         && current.ptr_eq(&catalog)
-                        && current.strong_count() > 0
                         && frame.upgrade().is_some_and(|f| f.live())
                     {
                         send(ws, json)?;
@@ -339,25 +331,28 @@ mod tests {
     use std::net::TcpListener;
     use tungstenite::handshake::server::{Request, Response};
 
-    #[test]
-    fn unanswered_probe_hands_an_unsent_request_to_codex() {
+    fn pair(station_device: DeviceCall) -> (Client, Worker) {
         let (commands, rx) = mpsc::channel();
         let (tx, updates) = mpsc::sync_channel(64);
-        let device = Device {
-            device_id: 7,
-            addr: "100.65.0.1:8092".parse().unwrap(),
-            name: "hall".into(),
-        };
-        let mut client = Client::new(commands, updates);
-        let mut worker = Worker {
-            device,
+        let worker = Worker {
+            device: Device {
+                device_id: 7,
+                addr: "100.65.0.1:8092".parse().unwrap(),
+                name: "hall".into(),
+            },
+            station_device,
             path: PathBuf::new(),
             commands: rx,
             updates: tx,
             processed: Default::default(),
             delivering: Default::default(),
-            station_device: Arc::new(|_, _, _| unreachable!()),
         };
+        (Client::new(commands, updates), worker)
+    }
+
+    #[test]
+    fn unanswered_probe_hands_an_unsent_request_to_codex() {
+        let (mut client, mut worker) = pair(Arc::new(|_, _, _| unreachable!()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let pump = std::thread::spawn(move || {
@@ -395,28 +390,12 @@ mod tests {
     fn station_actions_and_terminal_receipt_on_a_live_socket() {
         use serde_json::Value;
 
-        let (commands, rx) = mpsc::channel();
-        let (tx, updates) = mpsc::sync_channel(64);
-        let device = Device {
-            device_id: 7,
-            addr: "100.65.0.1:8092".parse().unwrap(),
-            name: "hall".into(),
-        };
-        let mut client = Client::new(commands, updates);
         let (used, calls) = mpsc::channel();
-        let mut worker = Worker {
-            device,
-            path: PathBuf::new(),
-            commands: rx,
-            updates: tx,
-            processed: Default::default(),
-            delivering: Default::default(),
-            station_device: Arc::new(move |svc, method, args| {
-                used.send((svc.to_owned(), method.to_owned(), args))
-                    .unwrap();
-                Ok(json!({"ok":true,"art_url":"private"}))
-            }),
-        };
+        let (mut client, mut worker) = pair(Arc::new(move |svc, method, args| {
+            used.send((svc.to_owned(), method.to_owned(), args))
+                .unwrap();
+            Ok(json!({"ok":true,"art_url":"private"}))
+        }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let pump = std::thread::spawn(move || {
