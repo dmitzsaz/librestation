@@ -13,3 +13,6 @@ serde_json.workspace = true
 log.workspace = true
 ls-media.workspace = true
 libloading.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

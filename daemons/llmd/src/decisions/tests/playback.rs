@@ -87,6 +87,41 @@ fn an_artist_is_found_by_the_credits_when_the_name_is_spelled_as_heard() {
 }
 
 #[test]
+fn the_newest_release_is_by_the_artist_that_the_user_listens_to() {
+    let artist = |name, id| json!({"kind":"artist","name":name,"ref":id});
+    let status = json!({"players":[],"active":null,"listened":[
+        {"name":"madk1d","ref":"tidal:artist:1"}]});
+    let (device, played) = tidal(status, move |method, params| match method {
+        "music.search" => json!({"artists":{"items":[
+            artist("Matt Kidd", "tidal:artist:2"), artist("madk1d", "tidal:artist:1")]}}),
+        "music.get" => json!({"release_date":match params["ref"].as_str().unwrap() {
+            "tidal:album:20" => "2026-12-25",
+            _ => "2026-03-01",
+        }}),
+        "music.list" => {
+            assert_eq!(params["ref"], "tidal:artist:1");
+            let release = |id, year, available| json!({"kind":"album","title":"x","ref":id,"year":year,"available":available});
+            json!({"items":match params["what"].as_str().unwrap() {
+                "singles" => vec![release("tidal:album:19", 2027, false),
+                    release("tidal:album:20", 2026, true), release("tidal:album:21", 2026, true)],
+                _ => vec![release("tidal:album:10", 2026, true)],
+            }})
+        }
+        _ => panic!("unexpected {method}"),
+    });
+    let run = |kind| {
+        let mut title = Title::new(NamedPlay, kind, "Мэтт Кида".into(), None, None);
+        title.newest = true;
+        let target = Target::Playback(Request::Title(title));
+        let action = Action::prepare(&target, NamedPlay, &device, &nobody()).unwrap();
+        action.execute(&device).unwrap();
+        played.try_recv().unwrap()["ref"].clone()
+    };
+    assert_eq!(run("track"), "tidal:album:20");
+    assert_eq!(run("album"), "tidal:album:10");
+}
+
+#[test]
 fn a_song_is_found_even_if_it_was_taken_for_an_artist() {
     let (tx, searched) = mpsc::channel();
     let (device, played) = tidal(silence(), move |_, params| {

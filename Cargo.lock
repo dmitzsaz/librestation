@@ -1920,6 +1920,7 @@ dependencies = [
  "ls-media",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

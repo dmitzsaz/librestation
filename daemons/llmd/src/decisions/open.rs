@@ -568,6 +568,7 @@ enum Detail {
     Act,
     Name,
     Kind,
+    Newest,
     Clues,
     From,
     Of,
@@ -589,8 +590,8 @@ fn details(intent: Intent) -> &'static [Detail] {
         DeviceOn | DeviceState => &[Device],
         DeviceOff => &[Device, Act],
         DeviceSet => &[Device, Level, Step, Unit, Color],
-        NamedPlay => &[Kind, Clues, Name, From, Of],
-        Enqueue => &[Kind, Clues, Name, From, Of, Position],
+        NamedPlay => &[Kind, Newest, Clues, Name, From, Of],
+        Enqueue => &[Kind, Newest, Clues, Name, From, Of, Position],
         Search => &[Kind, Name],
         Repeat => &[Loop],
         TimerStart | Forward | Back => &[Length],
@@ -673,6 +674,7 @@ fn ask(
             }
             Act => add("act", "What exactly? off: turn it off or close it. stop: halt it half way. pause: pause it. dock: send a vacuum to its base.", labels(&["off", "stop", "pause", "dock"])),
             Kind => add("kind", "What is the named music? favorites means the user's own liked songs, without any name. any if a name is given but it can be a song, an album or an artist. A song from an album is a track: in \"X с альбома Y\" the word album is about Y, not about X. unknown if there is no name: a genre, a mood or a description.", labels(&["track", "album", "artist", "playlist", "favorites", "any", "unknown"])),
+            Newest => add("newest", "Does the user want whatever an artist has released last, without giving its title? yes: последний трек X, новый альбом X, свежее от X, his latest song. no: a title is given, even if it has such a word in it, or nothing is said about how new the music is.", labels(&["no", "yes"])),
             Clues => add("clues", "Is the user trying to recall a certain song, so that somebody has to find out which one it is? talk: they want to be told about music, an album or an artist, its story, facts or meaning, rather than to hear it: расскажи про альбом, который играет. yes: they want to hear it and they tell what it is about, words from it, what happens in its video, when it came out or who sings with whom, even if a title or an artist is named as well, because then that name may be wrong. Also yes if the earlier exchange is such a search and the new request adds or corrects a clue, or only names the artist. no: a plain title, album or artist, the missing artist or album of a title that was asked for without such clues, or they agree to the song that the speaker suggested.", labels(&["yes", "no", "talk"])),
             Of => {
                 for (name, end) in [("only_first", "first"), ("only_last", "last")] {
@@ -1003,6 +1005,9 @@ fn build(
 
 /// Music that the request names itself.
 fn named(pick: &Pick, i: usize, v: &Values) -> Result<music::Request, &'static str> {
+    if let Some(music) = newest(pick, i, v, || None) {
+        return music;
+    }
     let kind = match v.get("kind", i) {
         Some("favorites") if pick.intent == NamedPlay => return Ok(music::Request::Library),
         Some("track") => "track",
@@ -1040,6 +1045,34 @@ fn named(pick: &Pick, i: usize, v: &Values) -> Result<music::Request, &'static s
     Ok(music::Request::Title(title))
 }
 
+/// The last release of an artist, who may have been named only `before`.
+fn newest(
+    pick: &Pick,
+    i: usize,
+    v: &Values,
+    before: impl FnOnce() -> Option<String>,
+) -> Option<Result<music::Request, &'static str>> {
+    let asked = v.get("newest", i) == Some("yes") && pick.intent != Search;
+    let kind = match v.get("kind", i) {
+        _ if !asked => return None,
+        Some("playlist" | "favorites") => return None,
+        Some("album") => "album",
+        _ => "track",
+    };
+    let named = v.of(i).or_else(|| v.name("", i, &v.lines));
+    let playing = named.is_none() && v.get("from", i) == Some("artist");
+    let (from, query) = match named {
+        _ if playing => (Some("artist"), String::new()),
+        name => match name.or_else(before) {
+            Some(artist) => (None, artist),
+            None => return Some(Err(UNCLEAR_MUSIC)),
+        },
+    };
+    let mut title = music::Title::new(pick.intent, kind, query, from, None);
+    title.newest = true;
+    Some(Ok(music::Request::Title(title)))
+}
+
 /// Music for which the earlier exchange has a part of the name.
 fn referred(
     pick: &Pick,
@@ -1050,6 +1083,14 @@ fn referred(
     let (user, reply) = (lines(&earlier.user), lines(&earlier.reply));
     let title = || v.name("title_", WAS, &user);
     let kind = v.get("kind", i);
+    // "Это старый трек, мне нужен последний": the artist is the same.
+    let artist = || {
+        let of = v.name("reply_of_", WAS, &reply);
+        of.or_else(|| v.name("of_", WAS, &user))
+    };
+    if let Some(music) = newest(pick, i, v, artist) {
+        return music;
+    }
     match v.get("reference", WAS) {
         // "Включи его": only the last reply has the name.
         Some("mentioned") => {

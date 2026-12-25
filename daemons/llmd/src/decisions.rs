@@ -411,6 +411,7 @@ const READS: &[(&str, &str)] = &[
     ("mediad", "music.providers"),
     ("mediad", "music.queue"),
     ("mediad", "music.list"),
+    ("mediad", "music.get"),
     ("mediad", "music.search"),
     ("maind", "alarm.list"),
     ("maind", "timer.list"),
@@ -445,7 +446,7 @@ pub(super) fn check(cfg: &crate::Config, agent: ureq::Agent) -> Result<(), Strin
             .map_err(|e| e.to_string())?;
         // The live service also waits longer for the music catalog.
         let timeout = match method {
-            "music.search" | "music.list" => BUDGET,
+            "music.search" | "music.list" | "music.get" => BUDGET,
             _ => DISCOVERY,
         };
         let result = client.call(method, params, timeout);

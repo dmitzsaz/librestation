@@ -389,6 +389,34 @@ fn a_reference_takes_the_names_from_the_earlier_exchange() {
 }
 
 #[test]
+fn the_newest_music_needs_only_the_artist() {
+    let run = |earlier, text, script: &Script| {
+        let base = [
+            ("source", "sound"),
+            ("sound_op", "named_play"),
+            ("newest_0", "yes"),
+        ];
+        commands_after(earlier, text, &[script, &base].concat()).map(title)
+    };
+    let short = |t: music::Title| (t.newest, t.kind, t.query, t.from);
+    let drake = [("of_first_0", "Дрейка"), ("of_last_0", "Дрейка")];
+    let song = run(None, "Включи последний трек Дрейка", &drake).unwrap();
+    assert_eq!(short(song), (true, "track", "Дрейка".into(), None));
+    let album = [&drake[..], &[("kind_0", "album")]].concat();
+    let album = run(None, "Включи новый альбом Дрейка", &album).unwrap();
+    assert_eq!(short(album), (true, "album", "Дрейка".into(), None));
+    // The artist was named before, or plays now.
+    let earlier = Some(("Включи Дрейка", "Включил старую песню."));
+    let before = [("of_first_9", "Дрейка"), ("of_last_9", "Дрейка")];
+    let song = run(earlier, "Мне нужен последний трек", &before).unwrap();
+    assert_eq!(short(song), (true, "track", "Дрейка".into(), None));
+    let song = run(None, "Включи его последний трек", &[("from_0", "artist")]).unwrap();
+    assert_eq!(short(song), (true, "track", String::new(), Some("artist")));
+    let nobody = run(None, "Включи последний трек", &[]);
+    assert_eq!(nobody.err(), Some(UNCLEAR_MUSIC));
+}
+
+#[test]
 fn a_title_is_the_answer_to_the_question_about_it() {
     let asked = Some(("Включи песню", "Как она называется?"));
     // Without the question these words stop the music.

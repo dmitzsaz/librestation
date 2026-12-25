@@ -15,6 +15,7 @@
 
 mod coordinator;
 mod ducker;
+mod listened;
 mod music;
 mod output;
 mod visual;
@@ -44,6 +45,8 @@ struct Config {
     duck_ramp_ms: u64,
     music: MusicConfig,
     music_output: Option<output::Config>,
+    /// Remembers whose music is listened to. Without it, only until a restart.
+    listened_state_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -64,6 +67,7 @@ impl Default for Config {
             duck_ramp_ms: 300,
             music: MusicConfig::default(),
             music_output: None,
+            listened_state_file: None,
         }
     }
 }
@@ -77,6 +81,7 @@ struct Daemon {
     api: Server,
     coord: Coordinator,
     visuals: visual::Visuals,
+    listened: listened::Listened,
     music: Music,
     ducker: ducker::Ducker,
     maind: Link,
@@ -134,7 +139,9 @@ impl Daemon {
                 }
                 Effect::Emit { event, data } => {
                     if event == "media.changed" {
-                        if let Some(v) = self.visuals.changed(self.coord.active(), Instant::now()) {
+                        let now = Instant::now();
+                        self.listened.observe(self.coord.active(), now);
+                        if let Some(v) = self.visuals.changed(self.coord.active(), now) {
                             self.api.emit("media.visual", v);
                         }
                     }
@@ -416,7 +423,12 @@ impl Daemon {
                 .as_mut()
                 .ok_or_else(|| RpcError::refused("music output is disabled"))?
                 .room(client, method, p, &self.api),
-            "media.status" => Ok(self.coord.status()),
+            "media.status" => {
+                self.listened.observe(self.coord.active(), Instant::now());
+                let mut status = self.coord.status();
+                status["listened"] = json!(self.listened.artists());
+                Ok(status)
+            }
             "focus.acquire" => {
                 #[derive(Deserialize)]
                 struct P {
@@ -505,6 +517,7 @@ fn main() {
         api,
         coord: Coordinator::new(cfg.duck_fraction),
         visuals: visual::Visuals::default(),
+        listened: listened::Listened::load(cfg.listened_state_file),
         music: Music::new(&cfg.music.default_provider),
         ducker: ducker::Ducker::new(mixer, Duration::from_millis(cfg.duck_ramp_ms)),
         maind,

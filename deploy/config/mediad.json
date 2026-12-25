@@ -3,5 +3,6 @@
   "outputs": { "mixer": true },
   "duck_fraction": 0.5,
   "duck_ramp_ms": 300,
-  "music": { "default_provider": "tidal" }
+  "music": { "default_provider": "tidal" },
+  "listened_state_file": "/data/librestation/var/listened.json"
 }

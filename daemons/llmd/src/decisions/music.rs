@@ -41,6 +41,8 @@ pub(super) struct Title {
     pub from: Option<&'static str>,
     /// The album or the artist that the user named together with the song.
     pub of: Option<String>,
+    /// Whatever this artist has released last. The query is the artist.
+    pub newest: bool,
 }
 
 pub(super) struct Plan {
@@ -180,6 +182,7 @@ impl Title {
             after: false,
             from,
             of,
+            newest: false,
         }
     }
 
@@ -232,9 +235,12 @@ impl Title {
             choose: choose.clone(),
             main: main["name"].clone(),
             others,
+            listened: status["listened"].as_array().cloned().unwrap_or_default(),
         };
         let mut album = None;
-        let hit = if self.kind == "playlist" || self.intent == Search {
+        let hit = if self.newest {
+            catalog.newest(self, &status["item"])?
+        } else if self.kind == "playlist" || self.intent == Search {
             let found = catalog.search(&self.query, &catalog.main, &[self.kind], 5)?;
             let items = found[format!("{}s", self.kind)]["items"].as_array()?;
             if self.intent == Search {
@@ -416,6 +422,8 @@ struct Catalog {
     choose: Choose,
     main: Value,
     others: Vec<Value>,
+    /// The artists that were listened to here, the latest first.
+    listened: Vec<Value>,
 }
 
 impl Catalog {
@@ -456,7 +464,7 @@ impl Catalog {
 
     fn list(&self, of: &str, what: &str) -> Option<Vec<Value>> {
         let args = match what {
-            "albums" => json!({"ref":of,"what":what,"limit":100}),
+            "albums" | "singles" => json!({"ref":of,"what":what,"limit":100}),
             _ => json!({"ref":of,"limit":100}),
         };
         match self.call("music_list", &args)?["items"].take() {
@@ -472,6 +480,85 @@ impl Catalog {
             ("album", false) => self.list(place["ref"].as_str()?, "albums"),
             _ => self.list(place["ref"].as_str()?, "tracks"),
         }
+    }
+
+    /// The last release: an album, or a single as well if any music will do.
+    fn newest(&self, wanted: &Title, now: &Value) -> Option<Value> {
+        let artist = match wanted.from {
+            Some(_) => now["artists"][0].clone(),
+            None => self.artist(&wanted.query)?,
+        };
+        let artist = artist["ref"].as_str()?;
+        let kinds: &[&str] = match wanted.kind {
+            "album" => &["albums"],
+            _ => &["singles", "albums"],
+        };
+        // Each list begins with the latest one.
+        let lists = std::thread::scope(|scope| {
+            let running: Vec<_> = kinds
+                .iter()
+                .map(|kind| scope.spawn(|| self.list(artist, kind)))
+                .collect();
+            running
+                .into_iter()
+                .map(|list| list.join().ok()?)
+                .collect::<Option<Vec<_>>>()
+        })?;
+        let mut last = lists
+            .into_iter()
+            .filter_map(|list| list.into_iter().find(|v| usable(v, "album")));
+        let first = last.next()?;
+        let Some(second) = last.next() else {
+            return Some(first);
+        };
+        let later = |a: &Value, b: &Value| match a["year"].as_u64().cmp(&b["year"].as_u64()) {
+            std::cmp::Ordering::Equal => self.released(a) >= self.released(b),
+            order => order.is_gt(),
+        };
+        Some(if later(&first, &second) {
+            first
+        } else {
+            second
+        })
+    }
+
+    /// The full date, such as 2026-12-25. The lists have only the year.
+    fn released(&self, album: &Value) -> Option<String> {
+        let details = (self.device)("mediad", "music.get", json!({"ref":album["ref"]})).ok()?;
+        Some(details["release_date"].as_str()?.to_owned())
+    }
+
+    /// The artist with this name, however it is spelled.
+    fn artist(&self, heard: &str) -> Option<Value> {
+        if let Some(artist) = self.familiar(heard) {
+            return Some(artist);
+        }
+        let mut queries = vec![heard.to_owned()];
+        queries.extend(latin(heard));
+        let found = self.searches(&queries);
+        let mut all: Vec<_> = found.iter().flatten().flat_map(credited).collect();
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|(_, a)| seen.insert(a["ref"].to_string()));
+        if let Some((_, artist)) = all.iter().find(|(_, v)| named(v, heard)) {
+            return Some(artist.clone());
+        }
+        let names: Vec<_> = all.iter().map(|(name, _)| name.clone()).collect();
+        let picked = (!names.is_empty()).then(|| (self.choose)("artist", heard, &names))?;
+        log::info!("decisions: artist={picked:?} candidates={}", names.len());
+        Some(all.swap_remove(picked?).1)
+    }
+
+    /// The artist that was listened to here and sounds the same. That is a
+    /// better guess than a stranger whose name is spelled closer: "Мэтт Кид" is
+    /// madk1d, not Matt Kidd.
+    fn familiar(&self, heard: &str) -> Option<Value> {
+        let sound = sound(heard)?;
+        let mut known = self.listened.iter().filter(|a| a["ref"].is_string());
+        let artist = known.find(|a| called(a).and_then(self::sound).as_ref() == Some(&sound))?;
+        log::info!("decisions: familiar artist");
+        let mut artist = artist.clone();
+        artist["kind"] = json!("artist");
+        Some(artist)
     }
 
     /// None if the catalog has nothing at all to choose from.
@@ -595,6 +682,11 @@ impl Catalog {
             log::info!("decisions: exact kind={}", hit["kind"]);
             return Some((Some((hit.clone(), true)), Vec::new()));
         }
+        if matches!(kind, "artist" | "any") {
+            if let Some(artist) = self.familiar(heard) {
+                return Some((Some((artist, true)), Vec::new()));
+            }
+        }
         let mut all: Vec<(String, Value)> = Vec::new();
         for (name, item) in std::iter::once(found)
             .chain(results.flatten())
@@ -675,13 +767,15 @@ impl Catalog {
         // "Дрейк" is Drake, though the catalog has a Dreik as well.
         let mut names = near.iter().filter_map(called);
         let literal = names.any(|name| normalize(name) == normalize(of));
-        let picked = (!literal && !all.is_empty())
-            .then(|| {
-                let names: Vec<_> = all.iter().map(|(name, _)| name.clone()).collect();
-                let place = &all.get((self.choose)("album or artist", of, &names)?)?.1;
-                (!near.iter().any(|p| p["ref"] == place["ref"])).then(|| place.clone())
-            })
-            .flatten();
+        let choose = || {
+            let names: Vec<_> = all.iter().map(|(name, _)| name.clone()).collect();
+            let picked = (self.choose)("album or artist", of, &names)?;
+            Some(all.get(picked)?.1.clone())
+        };
+        let picked = self
+            .familiar(of)
+            .or_else(|| (!literal && !all.is_empty()).then(choose).flatten())
+            .filter(|place| !near.iter().any(|p| p["ref"] == place["ref"]));
         // The place that the model has picked comes first.
         let first = picked.clone().and_then(list);
         let found = first.into_iter().chain(gather(&lists, LISTS)).flatten();
@@ -931,6 +1025,41 @@ fn latin(s: &str) -> Option<String> {
     found.then_some(out)
 }
 
+/// What is left of a name when it is said aloud and heard by somebody who does
+/// not know it: the consonants, without their voice. None if that is too little
+/// to tell names apart.
+fn sound(name: &str) -> Option<String> {
+    let name = latin(name).unwrap_or_else(|| name.to_lowercase());
+    let name = [
+        ("sh", "ш"),
+        ("ch", "ч"),
+        ("zh", "ш"),
+        ("ts", "ц"),
+        ("ph", "f"),
+        ("th", "t"),
+        ("x", "ks"),
+    ]
+    .iter()
+    .fold(name, |name, (from, to)| name.replace(from, to));
+    let mut out = String::new();
+    for c in name.chars() {
+        let c = match c {
+            'b' => 'p',
+            'd' | '7' => 't',
+            'g' | 'c' | 'q' => 'k',
+            'v' | 'w' => 'f',
+            'z' | '$' | '5' => 's',
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'h' | '0' | '1' | '3' | '4' => continue,
+            c if c.is_alphanumeric() => c,
+            _ => continue,
+        };
+        if !out.ends_with(c) {
+            out.push(c);
+        }
+    }
+    (out.chars().count() >= 3).then_some(out)
+}
+
 /// The catalog may know a name only in its original spelling. A search for
 /// "Пинк Флойд" finds no artist, but it does find the albums of Pink Floyd.
 fn credited(found: &Value) -> Vec<(String, Value)> {
@@ -1030,7 +1159,28 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
-    use super::distance;
+    use super::{distance, sound};
+
+    #[test]
+    fn a_name_nobody_knows_is_heard_as_another_one() {
+        for (heard, name) in [
+            ("Мэтт Кида", "madk1d"),
+            ("Дона Таливера", "Don Toliver"),
+            ("Трэвис Скотт", "Travis Scott"),
+        ] {
+            assert_eq!(sound(heard), sound(name), "{heard}");
+        }
+        for (heard, name) in [
+            ("Дрейка", "Don Toliver"),
+            ("Дона Омара", "Don Toliver"),
+            ("Трэвиса Баркера", "Travis Scott"),
+            ("Мэтта Деймона", "madk1d"),
+            ("Мадонну", "madk1d"),
+        ] {
+            assert_ne!(sound(heard), sound(name), "{heard}");
+        }
+        assert_eq!(sound("Кино"), None);
+    }
 
     #[test]
     fn names_are_compared_by_sound() {
