@@ -68,7 +68,7 @@ index c6b4b62..5f79ca3 100644
      loop_->start();
      manager_->start(core::service::speaker);
 diff --git a/src/core/MessageIds.hpp b/src/core/MessageIds.hpp
-index 3b90ba3..dfaaf6c 100644
+index 3b90ba3..48ab2ee 100644
 --- a/src/core/MessageIds.hpp
 +++ b/src/core/MessageIds.hpp
 @@ -14,6 +14,7 @@ inline constexpr const char* queue = "queue";
@@ -109,7 +109,7 @@ index 3b90ba3..dfaaf6c 100644
  inline constexpr std::uint32_t QueueNotifyLoaded = 0x40401;
  inline constexpr std::uint32_t QueueNotifyLoadError = 0x40402;
  inline constexpr std::uint32_t QueueNotifyQueueItemsChanged = 0x40403;
-@@ -56,6 +73,10 @@ inline constexpr std::uint32_t PlaybackSetServerInfo = 0x80202;
+@@ -56,10 +73,15 @@ inline constexpr std::uint32_t PlaybackSetServerInfo = 0x80202;
  inline constexpr std::uint32_t PlaybackSetMedia = 0x80203;
  inline constexpr std::uint32_t PlaybackSetNextMedia = 0x80204;
  inline constexpr std::uint32_t PlaybackInterruptSpeaker = 0x80205;
@@ -120,7 +120,12 @@ index 3b90ba3..dfaaf6c 100644
  inline constexpr std::uint32_t PlaybackNotifyPrepared = 0x80401;
  inline constexpr std::uint32_t PlaybackNotifyPreparedNext = 0x80402;
  inline constexpr std::uint32_t PlaybackNotifyMpCompleted = 0x80403;
-@@ -72,6 +93,14 @@ inline constexpr std::uint32_t MdnsSetConfig = 0x200201;
+ inline constexpr std::uint32_t PlaybackNotifyMpRequestNextMedia = 0x80404;
++inline constexpr std::uint32_t PlaybackNotifyMpError = 0x80405;  // TCNG
+ // speaker
+ inline constexpr std::uint32_t SpeakerSetVolume = 0x100101;
+ inline constexpr std::uint32_t SpeakerSetMute = 0x100102;
+@@ -72,6 +94,14 @@ inline constexpr std::uint32_t MdnsSetConfig = 0x200201;
  inline constexpr std::uint32_t MdnsStartServer = 0x200202;
  inline constexpr std::uint32_t MdnsStopServer = 0x200203;
  inline constexpr std::uint32_t MdnsChangeFriendlyName = 0x200204;
@@ -890,10 +895,18 @@ index 0000000..50f9734
 +
 +}  // namespace tcng::core
 diff --git a/src/core/PlaybackController.cpp b/src/core/PlaybackController.cpp
-index 6b0b232..79939de 100644
+index 6b0b232..f55fbac 100644
 --- a/src/core/PlaybackController.cpp
 +++ b/src/core/PlaybackController.cpp
-@@ -37,6 +37,34 @@ int convertTrackStatus(int status) {
+@@ -11,6 +11,7 @@ namespace {
+ constexpr int kResultSuccess = 0;
+ constexpr int kResultIllegalState = 1002;
+ constexpr int kErrorContentServer = 1012;
++constexpr auto kRefreshInterval = std::chrono::seconds(30);  // TCNG
+ 
+ const char* stateName(PlaybackController::State s) {
+     switch (s) {
+@@ -37,6 +38,34 @@ int convertTrackStatus(int status) {
  
  const std::vector<std::string> kAppAndSpeaker{service::clientcomm, service::speaker};
  
@@ -928,7 +941,7 @@ index 6b0b232..79939de 100644
  }  // namespace
  
  // Forwards engine callbacks to the controller (the engine holds it weakly).
-@@ -126,6 +154,9 @@ void PlaybackController::handleMessage(std::uint32_t id, const Json& j) {
+@@ -126,6 +155,9 @@ void PlaybackController::handleMessage(std::uint32_t id, const Json& j) {
      case msg::PlaybackPause: procPause(j); break;
      case msg::PlaybackStop: procStop(j); break;
      case msg::PlaybackSeek: procSeek(j); break;
@@ -938,9 +951,11 @@ index 6b0b232..79939de 100644
      case msg::PlaybackReset: procReset(); break;
      case msg::PlaybackSetServerInfo: procSetServerInfo(j); break;
      case msg::PlaybackSetMedia: procSetMedia(j); break;
-@@ -136,6 +167,11 @@ void PlaybackController::handleMessage(std::uint32_t id, const Json& j) {
+@@ -135,7 +167,13 @@ void PlaybackController::handleMessage(std::uint32_t id, const Json& j) {
+     case msg::PlaybackNotifyPreparedNext: procNotifyPreparedNext(j); break;
      case msg::PlaybackNotifyMpCompleted: procNotifyMpCompleted(j); break;
      case msg::PlaybackNotifyMpRequestNextMedia: procNotifyMpRequestNextMedia(j); break;
++    case msg::PlaybackNotifyMpError: procNotifyMpError(j); break;
      case msg::NotifySessionState: procNotifySessionState(j); break;
 +    case msg::PlaybackLocalIds:
 +        localItemIds_ = j;
@@ -950,40 +965,78 @@ index 6b0b232..79939de 100644
      case msg::RequestStatusNotification: procRequestStatusNotification(); break;
      default: log::get()->warn("playback: unhandled message 0x{:08x}", id); break;
      }
-@@ -203,6 +239,7 @@ void PlaybackController::onPrepareError(std::uint32_t seq, Engine::RecoveryActio
-         postMessage(msg::PlaybackStop, {{"mediaSeqNo", seq}, {"isNextMedia", false}});
+@@ -200,9 +238,10 @@ void PlaybackController::onAudioFormatUpdated(const media::AudioFormat& f) {
+ void PlaybackController::onPrepareError(std::uint32_t seq, Engine::RecoveryAction action,
+                                         const util::HttpResponse& response) {
+     if (action == Engine::RecoveryAction::Default) {
+-        postMessage(msg::PlaybackStop, {{"mediaSeqNo", seq}, {"isNextMedia", false}});
++        postMessage(msg::PlaybackStop, {{"mediaSeqNo", seq}, {"isNextMedia", false}, {"failedAt", progress_.load()}});
          appNotifyContentServerError(response);
          queueSend(msg::QueueNotifyTokenExpired, {{"isNextMedia", false}});
 +        queueSend(msg::QueueNotifyPlaybackError, failureFor(seq, response));  // TCNG: the local queue skips
      } else if (action == Engine::RecoveryAction::SkipTrack) {
          queueSend(msg::QueueNext, {{"mediaSeqNo", seq}});
      }
-@@ -222,6 +259,10 @@ void PlaybackController::onPlaybackError(std::uint32_t seq, const media::Playbac
+@@ -220,8 +259,41 @@ void PlaybackController::onPlaybackError(std::uint32_t seq, const media::Playbac
+         log::get()->info("old notify. wait={}, recv={}", mediaSeqNo_.load(), seq);
+         return;
      }
-     postMessage(msg::PlaybackStop, {{"mediaSeqNo", seq}, {"isNextMedia", false}});
-     appNotifyPlaybackError(error);
+-    postMessage(msg::PlaybackStop, {{"mediaSeqNo", seq}, {"isNextMedia", false}});
+-    appNotifyPlaybackError(error);
++    postMessage(msg::PlaybackNotifyMpError, {{"mediaSeqNo", seq},
++                                             {"trackStatus", error.trackStatus},
++                                             {"httpStatus", error.httpStatus},
++                                             {"description", error.description},
++                                             {"positionMs", error.positionMs}});
++}
++
++// TCNG: the stream links of a track expire in about an hour, so after a long pause (or in a long
++// track) the rest of it answers 403. The queue then loads the track again, with new links, at the
++// position heard so far. An error soon after that is a real one.
++void PlaybackController::procNotifyMpError(const Json& j) {
++    const auto seq = static_cast<std::uint32_t>(jv::number(j, "mediaSeqNo"));
++    if (state_ != State::Started || seq != mediaSeqNo_) {
++        log::get()->debug("This message is old. state_={}, wait={}, recv={}", stateName(state_), mediaSeqNo_.load(), seq);
++        return;
++    }
++    const auto position = static_cast<std::uint64_t>(jv::number(j, "positionMs"));
++    const int httpStatus = jv::integer(j, "httpStatus");
++    const auto now = std::chrono::steady_clock::now();
++    if (httpStatus >= 400 && httpStatus < 500 && (!refreshedAt_ || now - *refreshedAt_ > kRefreshInterval)) {
++        log::get()->info("stream links refused ({}): loading the track again at {} ms", httpStatus, position);
++        refreshedAt_ = now;
++        updateState(State::Preparing);  // reported as BUFFERING until the queue sets the media
++        activeEngine_->stop();
++        progress_ = position;
++        queueSend(msg::QueueMusicReplay, {{"position_ms", position}, {"refresh", true}});
++        return;
++    }
++    const auto description = jv::string(j, "description");
++    procStop({{"mediaSeqNo", seq}, {"isNextMedia", false}, {"failedAt", position}});
++    appNotifyPlaybackError({jv::integer(j, "trackStatus"), httpStatus, description});
 +    queueSend(msg::QueueNotifyPlaybackError,  // TCNG: the local queue skips
 +              {{"mediaSeqNo", seq},
 +               {"reason", "provider_error"},
-+               {"message", error.description.empty() ? "playback failed" : error.description}});
++               {"message", description.empty() ? "playback failed" : description}});
  }
  
  // --- Commands ------------------------------------------------------------------------
-@@ -232,6 +273,13 @@ void PlaybackController::procPlay(const Json& j) {
+@@ -232,6 +304,14 @@ void PlaybackController::procPlay(const Json& j) {
          appNotifyRequestResult(j, kResultIllegalState);
          return;
      }
-+    if (state_ == State::Completed && jv::at(j, "socketId").is_number()) {
++    if ((state_ == State::Completed || failed_) && jv::at(j, "socketId").is_number()) {
 +        // TCNG: play after the end (the app's play, "resume"): the pipeline is gone, so the queue
-+        // loads the last track again from the start and answers the request.
++        // loads the last track again from the start and answers the request. After an error it
++        // goes on where it stopped.
 +        updatePlayState(PlayState::Play);
-+        queueSend(msg::QueueMusicReplay, {{"position_ms", 0}, {"app", j}});
++        queueSend(msg::QueueMusicReplay, {{"position_ms", failed_ ? progress_.load() : 0}, {"app", j}});
 +        return;
 +    }
      if (playState_ != PlayState::Play) {
          updatePlayState(PlayState::Play);
          if (state_ == State::Started)
-@@ -259,6 +307,8 @@ void PlaybackController::procPause(const Json& j) {
+@@ -259,6 +339,8 @@ void PlaybackController::procPause(const Json& j) {
  }
  
  void PlaybackController::procStop(const Json& j) {
@@ -992,7 +1045,21 @@ index 6b0b232..79939de 100644
      const State s = state_;
      if (s == State::NoEngine || s == State::Idle) {
          log::get()->warn("Illegal state: {}", stateName(s));
-@@ -278,24 +328,121 @@ void PlaybackController::procStop(const Json& j) {
+@@ -267,8 +349,13 @@ void PlaybackController::procStop(const Json& j) {
+     }
+     if (s != State::Stopped) {
+         mediaSeqNo_ = 0;
++        // TCNG: the local queue ("item") goes on by itself after an error.
++        const Json& failedAt = jv::at(j, "failedAt");
++        failed_ = failedAt.is_number() && !currentMedia_.contains("item");
+         updateState(State::Stopped);
+         activeEngine_->stop();
++        if (failed_)
++            progress_ = static_cast<std::uint64_t>(jv::number(failedAt));
+         appNotifyPlayerStatusChanged();
+         currentMedia_ = nextMedia_ = Json();
+         pendingSeek_ = 0;
+@@ -278,29 +365,127 @@ void PlaybackController::procStop(const Json& j) {
  
  void PlaybackController::procSeek(const Json& j) {
      const auto position = static_cast<std::uint64_t>(std::max(0.0, jv::number(jv::at(j, "packet"), "position")));
@@ -1119,15 +1186,21 @@ index 6b0b232..79939de 100644
  }
  
  void PlaybackController::resetMedia() {
-@@ -308,6 +455,7 @@ void PlaybackController::resetMedia() {
+     currentMedia_ = nextMedia_ = Json();
+     pendingSeek_ = 0;
++    failed_ = false;
+     playerState_ = media::playstate_t::Idle;
+     progress_ = 0;
+     duration_ = 0;
+@@ -308,6 +493,7 @@ void PlaybackController::resetMedia() {
  }
-
+ 
  void PlaybackController::procReset() {
 +    localItemIds_.clear();
      if (state_ == State::NoEngine || state_ == State::Idle) {
          log::get()->warn("Illegal state: {}", stateName(state_));
          return;
-@@ -349,14 +497,21 @@ void PlaybackController::prepare(const Json& mediaInfo, bool next) {
+@@ -349,22 +535,32 @@ void PlaybackController::prepare(const Json& mediaInfo, bool next) {
  void PlaybackController::procSetMedia(const Json& j) {
      if (state_ == State::NoEngine) {
          log::get()->error("[ASSERT] procSetMedia: state NO_ENGINE");
@@ -1148,8 +1221,10 @@ index 6b0b232..79939de 100644
 +            sendMessage(service::speaker, msg::SendPacket, {{"packet", then}});
          return;
      }
++    failed_ = false;
      currentMedia_ = mediaInfo;
-@@ -365,6 +520,8 @@ void PlaybackController::procSetMedia(const Json& j) {
+     nextMedia_ = Json();
+     pendingSeek_ = static_cast<std::uint64_t>(std::max(0, jv::integer(j, "position")));
      progress_ = pendingSeek_;
      duration_ = static_cast<std::uint64_t>(std::max(0, jv::integer(jv::at(mediaInfo, "metadata"), "duration")));
      appNotifyMediaChanged(currentMedia_);
@@ -1158,7 +1233,7 @@ index 6b0b232..79939de 100644
      updateState(State::Preparing);
      if (playState_ == PlayState::None)
          updatePlayState(PlayState::Pause);
-@@ -429,7 +586,12 @@ void PlaybackController::procNotifyMpCompleted(const Json& j) {
+@@ -429,7 +625,12 @@ void PlaybackController::procNotifyMpCompleted(const Json& j) {
          log::get()->debug("This message is old. state_={}, wait={}, recv={}", stateName(state_), mediaSeqNo_.load(), seq);
          return;
      }
@@ -1172,10 +1247,19 @@ index 6b0b232..79939de 100644
      if (jv::boolean(j, "hasNextMedia")) {
          currentMedia_ = nextMedia_;
          nextMedia_ = Json();
-@@ -506,13 +668,23 @@ void PlaybackController::appNotifyPlayerStatusChanged() {
+@@ -496,7 +697,7 @@ void PlaybackController::appNotifyPlayerStatusChanged() {
+     case State::Started: playerState = media::toString(playerState_.load()); break;
+     case State::Completed: playerState = "PAUSED"; break;
+     case State::Preparing:
+-    case State::Stopped: playerState = playState_ == PlayState::Play ? "BUFFERING" : "PAUSED"; break;
++    case State::Stopped: playerState = playState_ == PlayState::Play && !failed_ ? "BUFFERING" : "PAUSED"; break;
+     }
+     const bool idle = playerState == "IDLE";
+     sendMessage(kAppAndSpeaker, msg::SendPacket,
+@@ -506,13 +707,23 @@ void PlaybackController::appNotifyPlayerStatusChanged() {
                               {"duration", idle ? 0 : duration_.load()}}}});
  }
-
+ 
 -void PlaybackController::appNotifyMediaChanged(const Json& mediaInfo) {
 +void PlaybackController::appNotifyMediaChanged(const Json& mediaInfo, bool appOnly) {
      if (mediaInfo.is_null()) {
@@ -1197,13 +1281,21 @@ index 6b0b232..79939de 100644
 +    }
 +    sendMessage(service::clientcomm, msg::SendPacket, {{"packet", packet}});
  }
-
+ 
  void PlaybackController::appNotifyPlaybackError(const media::PlaybackError& error) {
 diff --git a/src/core/PlaybackController.hpp b/src/core/PlaybackController.hpp
-index 2c9e5a7..7fbc255 100644
+index 2c9e5a7..8255b71 100644
 --- a/src/core/PlaybackController.hpp
 +++ b/src/core/PlaybackController.hpp
-@@ -57,6 +57,10 @@ private:
+@@ -4,6 +4,7 @@
+ // the app and the speaker controller.
+ 
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <map>
+ #include <memory>
+@@ -57,6 +58,10 @@ private:
      void procPause(const Json& j);
      void procStop(const Json& j);
      void procSeek(const Json& j);
@@ -1214,8 +1306,16 @@ index 2c9e5a7..7fbc255 100644
      void procReset();
      void procSetServerInfo(const Json& j);
      void procSetMedia(const Json& j);
-@@ -78,7 +82,7 @@ private:
-
+@@ -66,6 +71,7 @@ private:
+     void procNotifyPreparedNext(const Json& j);
+     void procNotifyMpCompleted(const Json& j);
+     void procNotifyMpRequestNextMedia(const Json& j);
++    void procNotifyMpError(const Json& j);  // TCNG
+     void procNotifySessionState(const Json& j);
+     void procRequestStatusNotification();
+ 
+@@ -78,7 +84,7 @@ private:
+ 
      // Outbound
      void appNotifyPlayerStatusChanged();
 -    void appNotifyMediaChanged(const Json& mediaInfo);
@@ -1223,14 +1323,23 @@ index 2c9e5a7..7fbc255 100644
      void appNotifyPlaybackError(const media::PlaybackError& error);
      void appNotifyContentServerError(const util::HttpResponse& response);
      void appNotifyRequestResult(const Json& req, int code);
-@@ -99,6 +103,7 @@ private:
+@@ -96,12 +102,16 @@ private:
+     std::atomic<media::playstate_t> playerState_{media::playstate_t::Idle};
+     std::atomic<std::uint64_t> progress_{0};
+     std::atomic<std::uint64_t> duration_{0};
++    std::atomic<bool> failed_{false};  // TCNG: Stopped by an error at progress_, "play" tries again
      std::mutex notifyMutex_;  // serialises appNotifyPlayerStatusChanged
-
+ 
      // Playback thread only.
 +    Json localItemIds_;  // local index → Connect item ID, used only on the app wire
      Json currentMedia_;
      Json nextMedia_;
      std::uint64_t pendingSeek_ = 0;
++    // TCNG: when the expired links of a track were last fetched anew.
++    std::optional<std::chrono::steady_clock::time_point> refreshedAt_;
+     std::optional<media::ServerInfo> serverInfo_;
+ };
+ 
 diff --git a/src/core/SessionManager.cpp b/src/core/SessionManager.cpp
 index f98439d..ad88712 100644
 --- a/src/core/SessionManager.cpp
@@ -1576,10 +1685,18 @@ index 9f6ce23..f7d5a2c 100644
      audio/AACDecoder.cpp
      audio/AudioDecoderFactory.cpp
 diff --git a/src/media/IMediaPlayer.hpp b/src/media/IMediaPlayer.hpp
-index c1def38..55ed0f5 100644
+index c1def38..e7fa219 100644
 --- a/src/media/IMediaPlayer.hpp
 +++ b/src/media/IMediaPlayer.hpp
-@@ -122,6 +122,9 @@ public:
+@@ -92,6 +92,7 @@ struct PlaybackError {
+     int trackStatus = 0;      // track_status::*
+     int httpStatus = 0;       // -> details.subCode when != 0
+     std::string description;  // -> details.description
++    std::uint64_t positionMs = 0;  // TCNG: heard so far, to go on from there
+ };
+ 
+ class IMediaPlayer {
+@@ -122,6 +123,9 @@ public:
      virtual int seekTo(std::uint64_t positionMs) = 0;
      virtual int getStatus(PlayStatus& status) = 0;
      virtual int interrupt(bool on) = 0;                     // no-op
@@ -1590,7 +1707,7 @@ index c1def38..55ed0f5 100644
  
  }  // namespace tcng::media
 diff --git a/src/media/MediaPlayer.cpp b/src/media/MediaPlayer.cpp
-index 8b9e5c8..eb8db00 100644
+index 8b9e5c8..ec0d00f 100644
 --- a/src/media/MediaPlayer.cpp
 +++ b/src/media/MediaPlayer.cpp
 @@ -64,6 +64,24 @@ int MediaPlayer::prepareNext(const AudioItem& item) {
@@ -1618,6 +1735,24 @@ index 8b9e5c8..eb8db00 100644
  int MediaPlayer::play() {
      post([this] { play_(); });
      return kSuccess;
+@@ -133,6 +151,8 @@ void MediaPlayer::dispatchState_() {
+ }
+ 
+ std::uint64_t MediaPlayer::positionMs_() const {
++    if (const std::uint64_t seekMs = pendingSeekMs_; seekMs != 0)
++        return seekMs;  // the audio callback has not taken it over yet
+     const unsigned rate = outputRate_;
+     return rate ? framesPlayed_.load() * 1000 / rate : 0;
+ }
+@@ -350,7 +370,7 @@ void MediaPlayer::work_() {
+     } else if (current_->maxConnectionsReached()) {
+         const auto& mc = current_->maxConnectionsStatus();
+         if (Delegate* d = delegate_)
+-            d->onPlaybackError({track_status::kMaxConnections, static_cast<int>(mc.status), mc.message});
++            d->onPlaybackError({track_status::kMaxConnections, static_cast<int>(mc.status), mc.message, positionMs_()});
+         changeToNextAudioPipeline();
+     } else if (current_->complete() && current_->drained()) {
+         const unsigned rate = outputRate_;
 diff --git a/src/media/MediaPlayer.hpp b/src/media/MediaPlayer.hpp
 index dc50b25..41f7c28 100644
 --- a/src/media/MediaPlayer.hpp
@@ -3916,6 +4051,60 @@ index 00f3101..9d981ab 100644
      p = sub.add_parser("login", help="log in (PKCE) and save the session file")
      p.add_argument("--session", required=True)
      p.set_defaults(fn=login)
+diff --git a/src/media/stream/Operation.cpp b/src/media/stream/Operation.cpp
+index e398fa1..21a2a81 100644
+--- a/src/media/stream/Operation.cpp
++++ b/src/media/stream/Operation.cpp
+@@ -98,16 +98,7 @@ void Operation::send(const std::string& url, const std::map<std::string, std::st
+     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+     curl_easy_setopt(curl, CURLOPT_USERAGENT, USER_AGENT);
+     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+-    // Same TLS policy as HttpClient (always verify; --web-ca-path if given).
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+-    const std::string ca = util::HttpClient::caPath();
+-    if (!ca.empty())
+-        curl_easy_setopt(curl, CURLOPT_CAPATH, ca.c_str());
+-#ifdef _WIN32
+-    else
+-        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+-#endif
++    util::HttpClient::configureTls(curl);
+ 
+     const CURLcode rc = curl_easy_perform(curl);
+     Status result = Status::Ok;
+diff --git a/src/net/UnixServer.cpp b/src/net/UnixServer.cpp
+index 2104d1f..279e5d8 100644
+--- a/src/net/UnixServer.cpp
++++ b/src/net/UnixServer.cpp
+@@ -115,9 +115,9 @@ int UnixServer::handle(lws* wsi, int reason, void* user, void* in, std::size_t l
+         std::vector<unsigned char> buf(LWS_PRE + bytes.size());
+         std::copy(bytes.begin(), bytes.end(), buf.begin() + LWS_PRE);
+         const int n = lws_write(wsi, buf.data() + LWS_PRE, bytes.size(), LWS_WRITE_RAW);
+-        conn->outbox.pop_front();
+-        if (n < static_cast<int>(bytes.size()))
++        if (n < 0 || static_cast<std::size_t>(n) < bytes.size())
+             return -1;
++        conn->outbox.pop_front();
+         if (!conn->outbox.empty() || conn->closing)
+             lws_callback_on_writable(wsi);
+         return 0;
+diff --git a/src/net/WebsocketServer.cpp b/src/net/WebsocketServer.cpp
+index a6ceeca..80f7883 100644
+--- a/src/net/WebsocketServer.cpp
++++ b/src/net/WebsocketServer.cpp
+@@ -136,9 +136,9 @@ int WebsocketServer::handle(lws* wsi, int reason, void* user, void* in, std::siz
+         std::vector<unsigned char> buf(LWS_PRE + text.size());
+         std::copy(text.begin(), text.end(), buf.begin() + LWS_PRE);
+         const int n = lws_write(wsi, buf.data() + LWS_PRE, text.size(), LWS_WRITE_TEXT);
+-        conn->outbox.pop_front();
+-        if (n < static_cast<int>(text.size()))
++        if (n < 0 || static_cast<std::size_t>(n) < text.size())
+             return -1;
++        conn->outbox.pop_front();
+         if (!conn->outbox.empty() || conn->closing)
+             lws_callback_on_writable(wsi);
+         return 0;
 diff --git a/src/queue/LocalQueue.cpp b/src/queue/LocalQueue.cpp
 new file mode 100644
 index 0000000..873c038
@@ -4283,7 +4472,7 @@ index 0000000..21673b2
 +
 +}  // namespace tcng::queue
 diff --git a/src/queue/QueueManager.cpp b/src/queue/QueueManager.cpp
-index e1ff6ae..58c7a60 100644
+index e1ff6ae..6e38253 100644
 --- a/src/queue/QueueManager.cpp
 +++ b/src/queue/QueueManager.cpp
 @@ -1,7 +1,9 @@
@@ -4299,7 +4488,7 @@ index e1ff6ae..58c7a60 100644
 @@ -24,6 +26,11 @@ constexpr int kResultCancelled = 1004;
  constexpr int kResultInvalidItems = 1097;
  constexpr int kResultIllegalReport = 1099;
-
+ 
 +bool needsMedia(const QueueItem& item, const Json& ended) {
 +    const auto buffered = jv::string(ended, "nextItemId");
 +    return !jv::boolean(ended, "hasNextMedia") || (!buffered.empty() && buffered != item.getItemId());
@@ -4311,7 +4500,7 @@ index e1ff6ae..58c7a60 100644
 @@ -49,9 +56,23 @@ private:
      QueueManager& m_;
  };
-
+ 
 -class QueueManager::LoaderDelegate : public QueueWindowLoader::Delegate {
 +class QueueManager::LoaderDelegate : public QueueWindowLoader::Delegate, public util::AsyncHttpClientDelegate {
  public:
@@ -4453,7 +4642,7 @@ index e1ff6ae..58c7a60 100644
      resetPlaybackMedia();
 @@ -268,6 +376,7 @@ void QueueManager::procPrevious(const Json& j) {
  }
-
+ 
  void QueueManager::procSelectQueueItem(const Json& j) {
 +    finishAppAppend();  // the selection owns the next load
      if (state_ == State::Idle) {
@@ -4461,7 +4650,7 @@ index e1ff6ae..58c7a60 100644
          appNotifyRequestResult(j, kResultIllegalState);
 @@ -325,6 +434,7 @@ void QueueManager::procSelectQueueItem(const Json& j) {
  }
-
+ 
  void QueueManager::procRefreshQueue(const Json& j) {
 +    finishAppAppend();
      const auto socketId = static_cast<std::uint32_t>(jv::number(j, "socketId"));
@@ -4469,7 +4658,7 @@ index e1ff6ae..58c7a60 100644
      case State::Idle:
 @@ -355,6 +465,7 @@ void QueueManager::procRefreshQueue(const Json& j) {
  }
-
+ 
  void QueueManager::reloadWith(const Json& j, const std::function<void(const std::shared_ptr<QueueWindow>&)>& load) {
 +    finishAppAppend();
      if (state_ == State::Loading) {
@@ -4485,7 +4674,7 @@ index e1ff6ae..58c7a60 100644
      setState(State::Idle);
      util::HttpClient::globalCloseAllKeepalive();
 @@ -453,11 +566,11 @@ void QueueManager::procPurgeQueue() {
-
+ 
  void QueueManager::procNotifyMediaEnded(const Json& j) {
      const auto seq = static_cast<std::uint32_t>(jv::number(j, "mediaSeqNo"));
 -    const bool hasNextMedia = jv::boolean(j, "hasNextMedia");
@@ -4537,7 +4726,7 @@ index e1ff6ae..58c7a60 100644
 +    syncCloudNext();
 +    finishAppAppend();
  }
-
+ 
  void QueueManager::procNotifyLoadError(const Json& j) {
      const int action = jv::integer(j, "recovery_action");
      const int status = jv::integer(j, "status_code");
@@ -4576,7 +4765,7 @@ index e1ff6ae..58c7a60 100644
              break;
 @@ -714,6 +844,7 @@ void QueueManager::cancelLoading() {
  }
-
+ 
  void QueueManager::clearQueueWindow() {
 +    failAppAppend("superseded", "the app queue was closed");
      playbackReset();
@@ -4584,13 +4773,13 @@ index e1ff6ae..58c7a60 100644
          loader_->reset();
 @@ -769,15 +900,49 @@ void QueueManager::playbackSetMedia(const Json& mediaInfo, bool newQueue, int po
  }
-
+ 
  void QueueManager::playbackSetNextMediaInfo(const QueueItem& item) {
 +    cloudNextId_ = item.getItemId();
      sendMessage(svc::playback, msg::PlaybackSetNextMedia,
                  {{"mediaSeqNo", mediaSeqNo_}, {"mediaInfo", item.makeMediaInfo()}});
  }
-
+ 
 +void QueueManager::syncCloudNext() {
 +    if (!active_ || state_ != State::Loaded || nextRequestedSeq_ != mediaSeqNo_)
 +        return;
@@ -4610,7 +4799,7 @@ index e1ff6ae..58c7a60 100644
 +}
 +
  // --- App -------------------------------------------------------------------------------
-
+ 
  void QueueManager::appNotifyRequestResult(const Json& req, int code) {
      if (req.is_null())
          return;
@@ -4632,7 +4821,7 @@ index e1ff6ae..58c7a60 100644
      const Json& socketId = jv::at(req, "socketId");
      const bool fromController = jv::number(socketId) == 0;
      sendMessage(fromController ? svc::speaker : svc::clientcomm, msg::SendPacket,
-@@ -860,4 +1025,835 @@ QueueWindowLoader::ServerInfo QueueManager::parseServerInfo(const Json& j) {
+@@ -860,4 +1025,837 @@ QueueWindowLoader::ServerInfo QueueManager::parseServerInfo(const Json& j) {
      return info;
  }
  
@@ -5394,8 +5583,10 @@ index e1ff6ae..58c7a60 100644
 +    const int requestId = jv::integer(j, "requestId");
 +    const int position = std::max(0, jv::integer(j, "position_ms"));
 +    const Json& app = jv::at(j, "app");
++    const bool refresh = jv::boolean(j, "refresh");  // playback asks for new stream links: no answer
 +    if (local_) {
-+        localFailures_ = 0;
++        if (!refresh)
++            localFailures_ = 0;
 +        atEnd_ = false;  // radio still coming is appended, not started
 +        ++mediaSeqNo_;
 +        playLocalCurrent(position);
@@ -5406,13 +5597,13 @@ index e1ff6ae..58c7a60 100644
 +    } else {
 +        if (app.is_object())
 +            appNotifyRequestResult(app, kResultIllegalState);
-+        else
++        else if (!refresh)
 +            musicError(requestId, "nothing_playing", "nothing is playing");
 +        return;
 +    }
 +    if (app.is_object())
 +        appNotifyRequestResult(app, kResultSuccess);
-+    else
++    else if (!refresh)
 +        musicReply(requestId, {{"position_ms", position}});
 +}
 +
@@ -5586,6 +5777,102 @@ index 592c39d..8b4d513 100644
      // Read by the loader thread (requestQueueItems goes to the loading socket).
      std::atomic<std::uint32_t> loadRequestSocketId_{0};
  };
+diff --git a/src/queue/QueueWindowLoader.cpp b/src/queue/QueueWindowLoader.cpp
+index 5149918..6409215 100644
+--- a/src/queue/QueueWindowLoader.cpp
++++ b/src/queue/QueueWindowLoader.cpp
+@@ -44,7 +44,24 @@ bool QueueWindowLoader::isIdle() const {
+     return state_ == State::Idle;
+ }
+ 
++std::uint32_t QueueWindowLoader::editQueue(const std::string& queueId, HttpRequest request,
++                                           const std::shared_ptr<util::AsyncHttpClientDelegate>& callback) {
++    std::lock_guard lock(mutex_);
++    if (!isCloud_ || server_.serverUrl.empty() || queueId.empty() ||
++        queueId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
++        return 0;
++    const bool write = request.method == HttpMethod::Put;
++    request.url = server_.serverUrl + "/" + queueId;
++    if (write || !request.query.empty())
++        request.url += "/items";
++    const auto auth = headers(write);
++    request.headers.insert(request.headers.end(), auth.begin(), auth.end());
++    request.timeoutSeconds = 4;
++    return http_->request(request, callback);
++}
++
+ void QueueWindowLoader::backToIdle() {
++    afterEdit_ = false;
+     taskId_ = 0;
+     loading_.reset();
+     state_ = State::Idle;
+@@ -75,16 +92,20 @@ std::uint32_t QueueWindowLoader::send(const util::HttpRequest& request) {
+     return id;
+ }
+ 
+-void QueueWindowLoader::load(const std::shared_ptr<QueueWindow>& window) {
++void QueueWindowLoader::load(const std::shared_ptr<QueueWindow>& window, bool afterEdit) {
+     std::shared_ptr<QueueWindow> askApp;
+     {
+         std::lock_guard lock(mutex_);
+         cancelLoading();
+         loading_ = window;
+         state_ = State::Loading;
+-        if (isCloud_)
+-            taskId_ = send(buildGetWindowRequest(*loading_));
+-        else
++        if (isCloud_) {
++            auto request = buildGetWindowRequest(*loading_);
++            afterEdit_ = afterEdit;
++            if (afterEdit_)
++                request.timeoutSeconds = 4;
++            taskId_ = send(request);
++        } else
+             askApp = loading_;
+     }
+     if (askApp)
+@@ -202,7 +223,7 @@ void QueueWindowLoader::onReceived(std::uint32_t id, const util::HttpResponse& r
+         log::get()->debug("recv data={}", response.bodyString());
+         const int status = response.status;
+         if (status != 200 && status != 204) {
+-            if (status == 400 || status == 404 || status == 500) {
++            if (status == 400 || status == 404 || status == 500 || (afterEdit_ && status != 401)) {
+                 then = Then::LoadError;
+                 action = RecoveryAction::Reset;
+             } else if (status == 401) {
+diff --git a/src/queue/QueueWindowLoader.hpp b/src/queue/QueueWindowLoader.hpp
+index 7bfe9b3..29e4450 100644
+--- a/src/queue/QueueWindowLoader.hpp
++++ b/src/queue/QueueWindowLoader.hpp
+@@ -47,7 +47,7 @@ public:
+ 
+     void setServerInfo(const ServerInfo& info);
+     void enableServerVerification(bool enable);
+-    void load(const std::shared_ptr<QueueWindow>& window);
++    void load(const std::shared_ptr<QueueWindow>& window, bool afterEdit = false);
+     void loadWithRepeatMode(const std::shared_ptr<QueueWindow>& window, RepeatMode mode);
+     void loadWithShuffle(const std::shared_ptr<QueueWindow>& window, bool shuffle);
+     void respondQueueItems(const std::vector<QueueItem>& items, bool hasBegin, bool hasEnd);
+@@ -56,6 +56,11 @@ public:
+     void reset();
+     bool isIdle() const;
+ 
++    // Voice edits use the same server and authorization as this phone's window.
++    // Their replies run independently of prefetch and navigation.
++    std::uint32_t editQueue(const std::string& queueId, util::HttpRequest request,
++                            const std::shared_ptr<util::AsyncHttpClientDelegate>& callback);
++
+     void onReceived(std::uint32_t id, const util::HttpResponse& response) override;
+ 
+     // Request builders (exposed for tests).
+@@ -87,6 +92,7 @@ private:
+     std::shared_ptr<util::AsyncHttpClient> http_;
+     State state_ = State::Idle;
+     bool isCloud_ = false;
++    bool afterEdit_ = false;
+     std::uint32_t taskId_ = 0;
+     std::map<std::uint32_t, DeleteTrackInfo> deletes_;
+     ServerInfo server_;
 diff --git a/src/spkcon/SpeakerCommunicator.cpp b/src/spkcon/SpeakerCommunicator.cpp
 index 5f1c479..930cb10 100644
 --- a/src/spkcon/SpeakerCommunicator.cpp
@@ -5743,15 +6030,139 @@ index f00afa1..fa15dde 100644
      void handleCmdStartService(const core::Json& j);
      void handleCmdStopService();
      void handleCmdCommon(const std::string& cmd, const core::Json& j);
+diff --git a/src/util/AsyncHttpClient.cpp b/src/util/AsyncHttpClient.cpp
+index 9264b96..cb0eb5c 100644
+--- a/src/util/AsyncHttpClient.cpp
++++ b/src/util/AsyncHttpClient.cpp
+@@ -9,6 +9,7 @@ HttpTask::HttpTask(HttpRequest request, bool verifyServer)
+ 
+ void HttpTask::execute() {
+     auto client = std::make_shared<HttpClient>(true);
++    client->setTimeout(request_.timeoutSeconds);
+     client->enableServerVerification(verifyServer_);
+     {
+         std::lock_guard lock(mutex_);
+diff --git a/src/util/HttpClient.cpp b/src/util/HttpClient.cpp
+index 4515ee5..68163c9 100644
+--- a/src/util/HttpClient.cpp
++++ b/src/util/HttpClient.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <filesystem>
+ #include <vector>
+ 
+ #include <curl/curl.h>
+@@ -31,6 +32,7 @@ namespace {
+ 
+ std::mutex g_caMutex;
+ std::string g_caPath;
++CURLoption g_caOption = CURLOPT_CAINFO;
+ 
+ std::mutex g_poolMutex;
+ std::vector<std::shared_ptr<HttpClient::Session>> g_keepaliveServers;
+@@ -62,8 +64,10 @@ std::size_t onReceiveBody(char* data, std::size_t size, std::size_t nmemb, void*
+ void HttpClient::globalInit(const std::string& caPath) {
+     curl_global_init(CURL_GLOBAL_ALL);
+     std::lock_guard lock(g_caMutex);
+-    if (!caPath.empty())
+-        g_caPath = caPath;
++    g_caPath = caPath;
++    std::error_code ec;
++    g_caOption = !caPath.empty() && std::filesystem::is_directory(caPath, ec)
++                     ? CURLOPT_CAPATH : CURLOPT_CAINFO;
+     log::get()->info("certification path: {}", g_caPath.empty() ? "<system default>" : g_caPath);
+ }
+ 
+@@ -79,9 +83,16 @@ void HttpClient::globalCloseAllKeepalive() {
+         s->state = Session::Destroyed;
+ }
+ 
+-std::string HttpClient::caPath() {
++void HttpClient::configureTls(CURL* curl) {
+     std::lock_guard lock(g_caMutex);
+-    return g_caPath;
++    if (!g_caPath.empty())
++        curl_easy_setopt(curl, g_caOption, g_caPath.c_str());
++#ifdef _WIN32
++    else
++        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
++#endif
++    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
++    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+ }
+ 
+ HttpClient::HttpClient(bool keepAlive) : keepAlive_(keepAlive) {}
+@@ -161,15 +172,7 @@ void HttpClient::configure(Session& session) {
+     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &onProgressNotify);
+     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &session);
+-    const std::string ca = caPath();
+-    if (!ca.empty())
+-        curl_easy_setopt(curl, CURLOPT_CAPATH, ca.c_str());  // copied by libcurl
+-#ifdef _WIN32
+-    else
+-        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+-#endif
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
++    configureTls(curl);
+     curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(timeout_));
+     if (!userAgent_.empty())
+         curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent_.c_str());
+diff --git a/src/util/HttpClient.hpp b/src/util/HttpClient.hpp
+index ca02502..18f86aa 100644
+--- a/src/util/HttpClient.hpp
++++ b/src/util/HttpClient.hpp
+@@ -5,6 +5,8 @@
+ // Peer and host verification are always on; with an empty --web-ca-path curl's/the OS
+ // default CA store is used.
+ 
++#include <curl/curl.h>
++
+ #include <atomic>
+ #include <memory>
+ #include <mutex>
+@@ -16,14 +18,12 @@ namespace tcng::util {
+ 
+ class HttpClient {
+ public:
+-    // curl_global_init(CURL_GLOBAL_ALL); caPath (--web-ca-path) becomes CURLOPT_CAPATH
+-    // for every request when non-empty. Call once before any request.
++    // Call once before any request. Accept a CA bundle or a hashed CA directory.
+     static void globalInit(const std::string& caPath);
+     static void globalDeinit();
+     // Destroys all pooled keep-alive handles.
+     static void globalCloseAllKeepalive();
+-    // The CA path given to globalInit ("" = curl default store).
+-    static std::string caPath();
++    static void configureTls(CURL* curl);
+ 
+     explicit HttpClient(bool keepAlive);
+     ~HttpClient();
+diff --git a/src/util/HttpTypes.hpp b/src/util/HttpTypes.hpp
+index 2f56c53..101aac7 100644
+--- a/src/util/HttpTypes.hpp
++++ b/src/util/HttpTypes.hpp
+@@ -20,6 +20,7 @@ struct HttpRequest {
+     std::map<std::string, std::string> query;
+     std::vector<std::string> headers;  // verbatim "Name: value" lines
+     std::string body;
++    unsigned timeoutSeconds = 0;
+ };
+ 
+ // Pseudo statuses besides real HTTP codes:
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index f0022a0..34b9dd9 100644
+index f0022a0..d49d0e3 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -7,6 +7,7 @@ add_executable(tcng-tests
+@@ -7,6 +7,8 @@ add_executable(tcng-tests
      message_core_test.cpp
      net_test.cpp
      spkcon_packet_test.cpp
 +    local_queue_test.cpp
++    playback_test.cpp
      queue_test.cpp
      session_test.cpp
      speaker_test.cpp)
@@ -6005,14 +6416,14 @@ index aa50774..fd7185b 100644
 +#include <future>
  #include <string>
  #include <thread>
-
+ 
 @@ -12,6 +13,7 @@
  #include "FakePlayer.hpp"
  #include "media/PlaybackEngineTidal.hpp"
  #include "media/PythonTidalFetchTask.hpp"
 +#include "media/PythonTidalWorker.hpp"
  #include "util/Subprocess.hpp"
-
+ 
  using namespace tcng::media;
 @@ -69,9 +71,64 @@ class Track:
  class Session:
@@ -6083,7 +6494,7 @@ index aa50774..fd7185b 100644
 @@ -227,6 +284,75 @@ TEST_CASE("python-tidal: helper output -> AudioItem / response") {
      }
  }
-
+ 
 +#ifndef _WIN32
 +TEST_CASE("python-tidal: refresh paged Connect edits only from a consistent snapshot") {
 +    using namespace std::chrono_literals;
@@ -6156,192 +6567,183 @@ index aa50774..fd7185b 100644
  TEST_CASE("python-tidal: the embedded helper against a fake tidalapi") {
      FakePythonTidal fake;
      if (!fake.available)
-diff --git a/src/queue/QueueWindowLoader.cpp b/src/queue/QueueWindowLoader.cpp
-index 5149918..6409215 100644
---- a/src/queue/QueueWindowLoader.cpp
-+++ b/src/queue/QueueWindowLoader.cpp
-@@ -44,7 +44,24 @@ bool QueueWindowLoader::isIdle() const {
-     return state_ == State::Idle;
- }
-
-+std::uint32_t QueueWindowLoader::editQueue(const std::string& queueId, HttpRequest request,
-+                                           const std::shared_ptr<util::AsyncHttpClientDelegate>& callback) {
-+    std::lock_guard lock(mutex_);
-+    if (!isCloud_ || server_.serverUrl.empty() || queueId.empty() ||
-+        queueId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
-+        return 0;
-+    const bool write = request.method == HttpMethod::Put;
-+    request.url = server_.serverUrl + "/" + queueId;
-+    if (write || !request.query.empty())
-+        request.url += "/items";
-+    const auto auth = headers(write);
-+    request.headers.insert(request.headers.end(), auth.begin(), auth.end());
-+    request.timeoutSeconds = 4;
-+    return http_->request(request, callback);
-+}
-+
- void QueueWindowLoader::backToIdle() {
-+    afterEdit_ = false;
-     taskId_ = 0;
-     loading_.reset();
-     state_ = State::Idle;
-@@ -75,16 +92,20 @@ std::uint32_t QueueWindowLoader::send(const util::HttpRequest& request) {
-     return id;
- }
-
--void QueueWindowLoader::load(const std::shared_ptr<QueueWindow>& window) {
-+void QueueWindowLoader::load(const std::shared_ptr<QueueWindow>& window, bool afterEdit) {
-     std::shared_ptr<QueueWindow> askApp;
-     {
-         std::lock_guard lock(mutex_);
-         cancelLoading();
-         loading_ = window;
-         state_ = State::Loading;
--        if (isCloud_)
--            taskId_ = send(buildGetWindowRequest(*loading_));
--        else
-+        if (isCloud_) {
-+            auto request = buildGetWindowRequest(*loading_);
-+            afterEdit_ = afterEdit;
-+            if (afterEdit_)
-+                request.timeoutSeconds = 4;
-+            taskId_ = send(request);
-+        } else
-             askApp = loading_;
+diff --git a/tests/net_test.cpp b/tests/net_test.cpp
+index 09fb00b..f5567f5 100644
+--- a/tests/net_test.cpp
++++ b/tests/net_test.cpp
+@@ -77,6 +77,11 @@ TEST_CASE("UnixServer exchanges bytes with a client") {
+         std::unique_lock l(m);
+         REQUIRE(cv.wait_for(l, 2s, [&] { return peer != 0 && received == "ping"; }));
      }
-     if (askApp)
-@@ -202,7 +223,7 @@ void QueueWindowLoader::onReceived(std::uint32_t id, const util::HttpResponse& r
-         log::get()->debug("recv data={}", response.bodyString());
-         const int status = response.status;
-         if (status != 200 && status != 204) {
--            if (status == 400 || status == 404 || status == 500) {
-+            if (status == 400 || status == 404 || status == 500 || (afterEdit_ && status != 401)) {
-                 then = Then::LoadError;
-                 action = RecoveryAction::Reset;
-             } else if (status == 401) {
-diff --git a/src/queue/QueueWindowLoader.hpp b/src/queue/QueueWindowLoader.hpp
-index 7bfe9b3..29e4450 100644
---- a/src/queue/QueueWindowLoader.hpp
-+++ b/src/queue/QueueWindowLoader.hpp
-@@ -47,7 +47,7 @@ public:
-
-     void setServerInfo(const ServerInfo& info);
-     void enableServerVerification(bool enable);
--    void load(const std::shared_ptr<QueueWindow>& window);
-+    void load(const std::shared_ptr<QueueWindow>& window, bool afterEdit = false);
-     void loadWithRepeatMode(const std::shared_ptr<QueueWindow>& window, RepeatMode mode);
-     void loadWithShuffle(const std::shared_ptr<QueueWindow>& window, bool shuffle);
-     void respondQueueItems(const std::vector<QueueItem>& items, bool hasBegin, bool hasEnd);
-@@ -56,6 +56,11 @@ public:
-     void reset();
-     bool isIdle() const;
-
-+    // Voice edits use the same server and authorization as this phone's window.
-+    // Their replies run independently of prefetch and navigation.
-+    std::uint32_t editQueue(const std::string& queueId, util::HttpRequest request,
-+                            const std::shared_ptr<util::AsyncHttpClientDelegate>& callback);
-+
-     void onReceived(std::uint32_t id, const util::HttpResponse& response) override;
-
-     // Request builders (exposed for tests).
-@@ -87,6 +92,7 @@ private:
-     std::shared_ptr<util::AsyncHttpClient> http_;
-     State state_ = State::Idle;
-     bool isCloud_ = false;
-+    bool afterEdit_ = false;
-     std::uint32_t taskId_ = 0;
-     std::map<std::uint32_t, DeleteTrackInfo> deletes_;
-     ServerInfo server_;
-diff --git a/src/util/AsyncHttpClient.cpp b/src/util/AsyncHttpClient.cpp
-index 9264b96..cb0eb5c 100644
---- a/src/util/AsyncHttpClient.cpp
-+++ b/src/util/AsyncHttpClient.cpp
-@@ -9,6 +9,7 @@ HttpTask::HttpTask(HttpRequest request, bool verifyServer)
-
- void HttpTask::execute() {
-     auto client = std::make_shared<HttpClient>(true);
-+    client->setTimeout(request_.timeoutSeconds);
-     client->enableServerVerification(verifyServer_);
-     {
-         std::lock_guard lock(mutex_);
-diff --git a/src/util/HttpTypes.hpp b/src/util/HttpTypes.hpp
-index 2f56c53..101aac7 100644
---- a/src/util/HttpTypes.hpp
-+++ b/src/util/HttpTypes.hpp
-@@ -20,6 +20,7 @@ struct HttpRequest {
-     std::map<std::string, std::string> query;
-     std::vector<std::string> headers;  // verbatim "Name: value" lines
-     std::string body;
-+    unsigned timeoutSeconds = 0;
- };
-
- // Pseudo statuses besides real HTTP codes:
-diff --git a/tests/test_util/MiniHttpServer.hpp b/tests/test_util/MiniHttpServer.hpp
-index c7301a9..eca0583 100644
---- a/tests/test_util/MiniHttpServer.hpp
-+++ b/tests/test_util/MiniHttpServer.hpp
-@@ -59,9 +59,14 @@ public:
- #endif
-     }
-
--    void serve(const std::string& path, std::string body) {
-+    void serve(const std::string& path, std::string body, std::string etag = {}) {
-         std::lock_guard l(m_);
-         bodies_[path] = std::move(body);
-+        etags_[path] = std::move(etag);
++    // Cross multiple outbox blocks. Popping the last string may release its storage.
++    for (int i = 0; i < 128; ++i) {
++        client.write("ping");
++        REQUIRE(client.readExactly(9, 2s) == "pong:ping");
 +    }
-+    std::string lastPut() {
-+        std::lock_guard l(m_);
-+        return lastPut_;
-     }
-     void setDelay(std::chrono::milliseconds delay) { delayMs_ = delay.count(); }
-     std::string url(const std::string& path) const { return "http://127.0.0.1:" + std::to_string(port_) + path; }
-@@ -95,19 +100,32 @@ private:
-         const auto sp1 = req.find(' ');
-         const auto sp2 = req.find(' ', sp1 + 1);
-         const std::string path = req.substr(sp1 + 1, sp2 - sp1 - 1);
--        std::string body;
-+        const auto length = req.find("\r\nContent-Length: ");
-+        if (length != std::string::npos) {
-+            const auto end = req.find("\r\n\r\n") + 4 + std::stoull(req.substr(length + 18));
-+            while (req.size() < end) {
-+                const auto n = ::recv(c, buf, sizeof(buf), 0);
-+                if (n <= 0)
-+                    return;
-+                req.append(buf, static_cast<std::size_t>(n));
+     client.close();
+     {
+         std::unique_lock l(m);
+diff --git a/tests/playback_test.cpp b/tests/playback_test.cpp
+new file mode 100644
+index 0000000..3483ff6
+--- /dev/null
++++ b/tests/playback_test.cpp
+@@ -0,0 +1,153 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include "core/MessageIds.hpp"
++#include "core/PlaybackController.hpp"
++#include "media/FakePlayer.hpp"
++
++using namespace std::chrono_literals;
++using namespace tcng;
++using core::Json;
++
++namespace {
++
++class Recorder : public core::Service {
++public:
++    using Service::Service;
++    Json waitFor(std::uint32_t id, std::function<bool(const Json&)> pred = {}) {
++        std::unique_lock l(m);
++        Json out;
++        cv.wait_for(l, 2s, [&] {
++            for (auto it = got.begin(); it != got.end(); ++it)
++                if (it->first == id && (!pred || pred(it->second))) {
++                    out = it->second;
++                    got.erase(it);
++                    return true;
++                }
++            return false;
++        });
++        return out;
++    }
++
++protected:
++    void handleMessage(std::uint32_t id, const Json& j) override {
++        std::lock_guard l(m);
++        got.emplace_back(id, j);
++        cv.notify_all();
++    }
++
++private:
++    std::mutex m;
++    std::condition_variable cv;
++    std::vector<std::pair<std::uint32_t, Json>> got;
++};
++
++// Playback of one track, with the player and the queue played by the test.
++struct Rig {
++    std::shared_ptr<test::FakePlayer> player = std::make_shared<test::FakePlayer>();
++    std::shared_ptr<core::PlaybackController> playback = std::make_shared<core::PlaybackController>(player);
++    std::shared_ptr<Recorder> queue = std::make_shared<Recorder>(core::service::queue);
++    std::shared_ptr<Recorder> speaker = std::make_shared<Recorder>(core::service::speaker);
++    std::shared_ptr<Recorder> app = std::make_shared<Recorder>(core::service::clientcomm);
++    std::shared_ptr<core::ServiceManager> manager = std::make_shared<core::ServiceManager>();
++    bool local;
++
++    explicit Rig(bool local) : local(local) {
++        for (std::shared_ptr<core::Service> s : {std::shared_ptr<core::Service>(playback), std::shared_ptr<core::Service>(queue),
++                                                 std::shared_ptr<core::Service>(speaker), std::shared_ptr<core::Service>(app)})
++            manager->registerService(s);
++        manager->startAll();
++        playback->postMessage(core::msg::NotifySessionState, {{"state", 2}, {"appInfo", {{"appId", "x"}}}});
++        setMedia(1, 0);
++        play();
++        REQUIRE(reported("BUFFERING"));
++        REQUIRE(called("play"));
++    }
++    ~Rig() { manager->finishAll(); }
++
++    void setMedia(int seq, int position) {
++        Json info{{"itemId", "0"}, {"srcUrl", "http://track"}, {"metadata", {{"duration", 200000}}}};
++        if (local)
++            info["item"] = Json::object();
++        playback->postMessage(core::msg::PlaybackSetMedia,
++                              {{"mediaSeqNo", seq}, {"mediaInfo", info}, {"position", position}});
++    }
++    void play() {
++        playback->postMessage(core::msg::PlaybackPlay, {{"socketId", 0}, {"packet", {{"command", "play"}, {"requestId", 9}}}});
++    }
++    void fail(int httpStatus, std::uint64_t position) {
++        player->delegate->onPlaybackError({media::track_status::kMaxConnections, httpStatus, "", position});
++    }
++    bool reported(const std::string& state, std::uint64_t progress = 0) {
++        return !speaker
++                    ->waitFor(core::msg::SendPacket,
++                              [&](const Json& j) {
++                                  const Json& p = j["packet"];
++                                  return p["command"] == "notifyPlayerStatusChanged" && p["playerState"] == state &&
++                                         p["progress"] == progress;
++                              })
++                    .is_null();
++    }
++    // Waits for the call, then forgets the calls up to it.
++    bool called(const std::string& call) {
++        for (const auto end = std::chrono::steady_clock::now() + 2s; std::chrono::steady_clock::now() < end;
++             std::this_thread::sleep_for(2ms)) {
++            std::lock_guard l(player->m);
++            auto& calls = player->calls;
++            if (const auto it = std::find(calls.begin(), calls.end(), call); it != calls.end()) {
++                calls.erase(calls.begin(), it + 1);
++                return true;
 +            }
 +        }
-+        std::string body, extra;
-         bool found = false;
-         {
-             std::lock_guard l(m_);
-+            if (req.starts_with("PUT "))
-+                lastPut_ = req;
-             if (auto it = bodies_.find(path); it != bodies_.end()) {
-                 body = it->second;
-+                if (!etags_[path].empty())
-+                    extra = "\r\nETag: " + etags_[path];
-                 found = true;
-             }
-         }
-         if (delayMs_ > 0)
-             std::this_thread::sleep_for(std::chrono::milliseconds(delayMs_.load()));
-         std::string status = found ? "200 OK" : "404 Not Found";
--        std::string extra;
-         std::string lower = req;
-         for (auto& ch : lower)
-             ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-@@ -146,6 +164,8 @@ private:
-     std::atomic<long long> delayMs_{0};
-     std::mutex m_;
-     std::map<std::string, std::string> bodies_;
-+    std::map<std::string, std::string> etags_;
-+    std::string lastPut_;
-     std::thread thread_;
- };
-
++        return false;
++    }
++};
++
++}  // namespace
++
++TEST_CASE("playback: refused stream links are fetched again at the same position") {
++    for (const bool local : {false, true}) {
++        Rig r(local);
++        r.fail(403, 61000);
++        const Json replay = r.queue->waitFor(core::msg::QueueMusicReplay);
++        REQUIRE(replay.is_object());
++        CHECK(replay["position_ms"] == 61000);
++        CHECK(replay["refresh"] == true);
++        r.setMedia(2, 61000);
++        CHECK(r.reported("BUFFERING", 61000));  // never stopped or idle for the controller
++        CHECK_FALSE(r.reported("IDLE"));
++        CHECK(r.called("seekTo:61000"));
++        CHECK(r.called("play"));
++    }
++}
++
++TEST_CASE("playback: a second refusal in a row ends in an error that play recovers from") {
++    Rig r(false);
++    r.fail(403, 61000);
++    REQUIRE(r.queue->waitFor(core::msg::QueueMusicReplay).is_object());
++    r.setMedia(2, 61000);
++    REQUIRE(r.called("seekTo:61000"));
++    REQUIRE(r.called("play"));
++    r.fail(403, 62000);
++    CHECK(r.queue->waitFor(core::msg::QueueNotifyPlaybackError).is_object());
++    CHECK(r.reported("PAUSED", 62000));  // not buffering for ever
++    r.play();
++    const Json replay = r.queue->waitFor(core::msg::QueueMusicReplay);
++    REQUIRE(replay.is_object());
++    CHECK(replay["position_ms"] == 62000);
++    CHECK(replay["app"]["packet"]["requestId"] == 9);
++}
++
++TEST_CASE("playback: other errors do not load the track again") {
++    Rig r(true);
++    r.fail(0, 5000);
++    CHECK(r.queue->waitFor(core::msg::QueueNotifyPlaybackError).is_object());  // the local queue skips
++    CHECK_FALSE(r.reported("PAUSED", 5000));
++}
 diff --git a/tests/queue_test.cpp b/tests/queue_test.cpp
-index a1bcbd1..c3dd372 100644
+index a1bcbd1..ccb79f6 100644
 --- a/tests/queue_test.cpp
 +++ b/tests/queue_test.cpp
 @@ -10,6 +10,7 @@
@@ -6349,10 +6751,10 @@ index a1bcbd1..c3dd372 100644
  #include "queue/QueueWindow.hpp"
  #include "queue/QueueWindowLoader.hpp"
 +#include "test_util/MiniHttpServer.hpp"
-
+ 
  using namespace std::chrono_literals;
  using namespace tcng;
-@@ -222,3 +223,487 @@ TEST_CASE("local queue: load, requestQueueItems, respond, next") {
+@@ -222,3 +223,501 @@ TEST_CASE("local queue: load, requestQueueItems, respond, next") {
      CHECK(q->getState() == queue::QueueManager::State::Loaded);
      manager->finishAll();
  }
@@ -6521,6 +6923,20 @@ index a1bcbd1..c3dd372 100644
 +    CHECK(r.speaker->waitFor(core::msg::SendPacket, nullptr, [](const Json& j) {
 +        return j["packet"]["command"] == "notifyCommandResult" && j["packet"]["requestId"] == 7 && j["packet"]["ok"] == true;
 +    }));
++}
++
++TEST_CASE("playContent queue: expired stream links load the track again without an answer") {
++    LocalRig r(1, "off");
++    r.q->postMessage(core::msg::QueueMusicReplay, {{"position_ms", 42000}, {"refresh", true}});
++    Json setMedia;
++    REQUIRE(r.playback->waitFor(core::msg::PlaybackSetMedia, &setMedia));
++    CHECK(setMedia["mediaInfo"]["itemId"] == "0");
++    CHECK(setMedia["mediaSeqNo"] != r.seq);
++    CHECK(setMedia["position"] == 42000);
++    r.q->postMessage(core::msg::QueueMusicReplay, {{"requestId", 7}, {"position_ms", 0}});
++    Json answer;
++    REQUIRE(r.speaker->waitFor(core::msg::SendPacket, &answer, packetCommand("notifyCommandResult")));
++    CHECK(answer["packet"]["requestId"] == 7);
 +}
 +
 +TEST_CASE("playContent queue: an app seek after the end reloads the track and answers the app") {
@@ -6898,172 +7314,67 @@ index 1b04023..97f2071 100644
 +    writeJson(client, {{"command", "duck"}, {"requestId", 5}, {"level", 0.3}});
 +    CHECK(readFrame(client)["resultCode"] == 1002);
 +}
-diff --git a/src/media/stream/Operation.cpp b/src/media/stream/Operation.cpp
-index e398fa1..21a2a81 100644
---- a/src/media/stream/Operation.cpp
-+++ b/src/media/stream/Operation.cpp
-@@ -98,16 +98,7 @@ void Operation::send(const std::string& url, const std::map<std::string, std::st
-     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
-     curl_easy_setopt(curl, CURLOPT_USERAGENT, USER_AGENT);
-     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
--    // Same TLS policy as HttpClient (always verify; --web-ca-path if given).
--    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
--    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
--    const std::string ca = util::HttpClient::caPath();
--    if (!ca.empty())
--        curl_easy_setopt(curl, CURLOPT_CAPATH, ca.c_str());
--#ifdef _WIN32
--    else
--        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
--#endif
-+    util::HttpClient::configureTls(curl);
-
-     const CURLcode rc = curl_easy_perform(curl);
-     Status result = Status::Ok;
-diff --git a/src/net/UnixServer.cpp b/src/net/UnixServer.cpp
-index 2104d1f..279e5d8 100644
---- a/src/net/UnixServer.cpp
-+++ b/src/net/UnixServer.cpp
-@@ -115,9 +115,9 @@ int UnixServer::handle(lws* wsi, int reason, void* user, void* in, std::size_t l
-         std::vector<unsigned char> buf(LWS_PRE + bytes.size());
-         std::copy(bytes.begin(), bytes.end(), buf.begin() + LWS_PRE);
-         const int n = lws_write(wsi, buf.data() + LWS_PRE, bytes.size(), LWS_WRITE_RAW);
--        conn->outbox.pop_front();
--        if (n < static_cast<int>(bytes.size()))
-+        if (n < 0 || static_cast<std::size_t>(n) < bytes.size())
-             return -1;
-+        conn->outbox.pop_front();
-         if (!conn->outbox.empty() || conn->closing)
-             lws_callback_on_writable(wsi);
-         return 0;
-diff --git a/src/net/WebsocketServer.cpp b/src/net/WebsocketServer.cpp
-index a6ceeca..80f7883 100644
---- a/src/net/WebsocketServer.cpp
-+++ b/src/net/WebsocketServer.cpp
-@@ -136,9 +136,9 @@ int WebsocketServer::handle(lws* wsi, int reason, void* user, void* in, std::siz
-         std::vector<unsigned char> buf(LWS_PRE + text.size());
-         std::copy(text.begin(), text.end(), buf.begin() + LWS_PRE);
-         const int n = lws_write(wsi, buf.data() + LWS_PRE, text.size(), LWS_WRITE_TEXT);
--        conn->outbox.pop_front();
--        if (n < static_cast<int>(text.size()))
-+        if (n < 0 || static_cast<std::size_t>(n) < text.size())
-             return -1;
-+        conn->outbox.pop_front();
-         if (!conn->outbox.empty() || conn->closing)
-             lws_callback_on_writable(wsi);
-         return 0;
-diff --git a/src/util/HttpClient.cpp b/src/util/HttpClient.cpp
-index 4515ee5..68163c9 100644
---- a/src/util/HttpClient.cpp
-+++ b/src/util/HttpClient.cpp
-@@ -2,6 +2,7 @@
-
- #include <algorithm>
- #include <cctype>
-+#include <filesystem>
- #include <vector>
-
- #include <curl/curl.h>
-@@ -31,6 +32,7 @@ namespace {
-
- std::mutex g_caMutex;
- std::string g_caPath;
-+CURLoption g_caOption = CURLOPT_CAINFO;
-
- std::mutex g_poolMutex;
- std::vector<std::shared_ptr<HttpClient::Session>> g_keepaliveServers;
-@@ -62,8 +64,10 @@ std::size_t onReceiveBody(char* data, std::size_t size, std::size_t nmemb, void*
- void HttpClient::globalInit(const std::string& caPath) {
-     curl_global_init(CURL_GLOBAL_ALL);
-     std::lock_guard lock(g_caMutex);
--    if (!caPath.empty())
--        g_caPath = caPath;
-+    g_caPath = caPath;
-+    std::error_code ec;
-+    g_caOption = !caPath.empty() && std::filesystem::is_directory(caPath, ec)
-+                     ? CURLOPT_CAPATH : CURLOPT_CAINFO;
-     log::get()->info("certification path: {}", g_caPath.empty() ? "<system default>" : g_caPath);
- }
-
-@@ -79,9 +83,16 @@ void HttpClient::globalCloseAllKeepalive() {
-         s->state = Session::Destroyed;
- }
-
--std::string HttpClient::caPath() {
-+void HttpClient::configureTls(CURL* curl) {
-     std::lock_guard lock(g_caMutex);
--    return g_caPath;
-+    if (!g_caPath.empty())
-+        curl_easy_setopt(curl, g_caOption, g_caPath.c_str());
-+#ifdef _WIN32
-+    else
-+        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
-+#endif
-+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
- }
-
- HttpClient::HttpClient(bool keepAlive) : keepAlive_(keepAlive) {}
-@@ -161,15 +172,7 @@ void HttpClient::configure(Session& session) {
-     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &onProgressNotify);
-     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &session);
--    const std::string ca = caPath();
--    if (!ca.empty())
--        curl_easy_setopt(curl, CURLOPT_CAPATH, ca.c_str());  // copied by libcurl
--#ifdef _WIN32
--    else
--        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
--#endif
--    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
--    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-+    configureTls(curl);
-     curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(timeout_));
-     if (!userAgent_.empty())
-         curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent_.c_str());
-diff --git a/src/util/HttpClient.hpp b/src/util/HttpClient.hpp
-index ca02502..18f86aa 100644
---- a/src/util/HttpClient.hpp
-+++ b/src/util/HttpClient.hpp
-@@ -5,6 +5,8 @@
- // Peer and host verification are always on; with an empty --web-ca-path curl's/the OS
- // default CA store is used.
-
-+#include <curl/curl.h>
-+
- #include <atomic>
- #include <memory>
- #include <mutex>
-@@ -16,14 +18,12 @@ namespace tcng::util {
-
- class HttpClient {
- public:
--    // curl_global_init(CURL_GLOBAL_ALL); caPath (--web-ca-path) becomes CURLOPT_CAPATH
--    // for every request when non-empty. Call once before any request.
-+    // Call once before any request. Accept a CA bundle or a hashed CA directory.
-     static void globalInit(const std::string& caPath);
-     static void globalDeinit();
-     // Destroys all pooled keep-alive handles.
-     static void globalCloseAllKeepalive();
--    // The CA path given to globalInit ("" = curl default store).
--    static std::string caPath();
-+    static void configureTls(CURL* curl);
-
-     explicit HttpClient(bool keepAlive);
-     ~HttpClient();
-diff --git a/tests/net_test.cpp b/tests/net_test.cpp
-index 09fb00b..f5567f5 100644
---- a/tests/net_test.cpp
-+++ b/tests/net_test.cpp
-@@ -77,6 +77,11 @@ TEST_CASE("UnixServer exchanges bytes with a client") {
-         std::unique_lock l(m);
-         REQUIRE(cv.wait_for(l, 2s, [&] { return peer != 0 && received == "ping"; }));
+diff --git a/tests/test_util/MiniHttpServer.hpp b/tests/test_util/MiniHttpServer.hpp
+index c7301a9..eca0583 100644
+--- a/tests/test_util/MiniHttpServer.hpp
++++ b/tests/test_util/MiniHttpServer.hpp
+@@ -59,9 +59,14 @@ public:
+ #endif
      }
-+    // Cross multiple outbox blocks. Popping the last string may release its storage.
-+    for (int i = 0; i < 128; ++i) {
-+        client.write("ping");
-+        REQUIRE(client.readExactly(9, 2s) == "pong:ping");
+ 
+-    void serve(const std::string& path, std::string body) {
++    void serve(const std::string& path, std::string body, std::string etag = {}) {
+         std::lock_guard l(m_);
+         bodies_[path] = std::move(body);
++        etags_[path] = std::move(etag);
 +    }
-     client.close();
-     {
-         std::unique_lock l(m);
++    std::string lastPut() {
++        std::lock_guard l(m_);
++        return lastPut_;
+     }
+     void setDelay(std::chrono::milliseconds delay) { delayMs_ = delay.count(); }
+     std::string url(const std::string& path) const { return "http://127.0.0.1:" + std::to_string(port_) + path; }
+@@ -95,19 +100,32 @@ private:
+         const auto sp1 = req.find(' ');
+         const auto sp2 = req.find(' ', sp1 + 1);
+         const std::string path = req.substr(sp1 + 1, sp2 - sp1 - 1);
+-        std::string body;
++        const auto length = req.find("\r\nContent-Length: ");
++        if (length != std::string::npos) {
++            const auto end = req.find("\r\n\r\n") + 4 + std::stoull(req.substr(length + 18));
++            while (req.size() < end) {
++                const auto n = ::recv(c, buf, sizeof(buf), 0);
++                if (n <= 0)
++                    return;
++                req.append(buf, static_cast<std::size_t>(n));
++            }
++        }
++        std::string body, extra;
+         bool found = false;
+         {
+             std::lock_guard l(m_);
++            if (req.starts_with("PUT "))
++                lastPut_ = req;
+             if (auto it = bodies_.find(path); it != bodies_.end()) {
+                 body = it->second;
++                if (!etags_[path].empty())
++                    extra = "\r\nETag: " + etags_[path];
+                 found = true;
+             }
+         }
+         if (delayMs_ > 0)
+             std::this_thread::sleep_for(std::chrono::milliseconds(delayMs_.load()));
+         std::string status = found ? "200 OK" : "404 Not Found";
+-        std::string extra;
+         std::string lower = req;
+         for (auto& ch : lower)
+             ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+@@ -146,6 +164,8 @@ private:
+     std::atomic<long long> delayMs_{0};
+     std::mutex m_;
+     std::map<std::string, std::string> bodies_;
++    std::map<std::string, std::string> etags_;
++    std::string lastPut_;
+     std::thread thread_;
+ };
+ 
