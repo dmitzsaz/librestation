@@ -37,15 +37,29 @@ switch=
 [ -e /etc/init.d/S97quasar ] && switch=1 && need=1
 [ -n "$need" ] || { echo "boot: librestation, stock Quasar off (no change)"; exit 0; }
 
+scripts="S96librestation S41ls-bled"
+undo() { # nothing half-installed: an update keeps the old scripts, a switch keeps stock Quasar
+  echo "enable: $1; the station boots as before" >&2
+  for f in $scripts; do
+    rm -f "/etc/init.d/$f.new"
+    [ -z "$switch" ] || rm -f "/etc/init.d/$f"
+  done
+  sync
+  mount -o remount,ro /
+  exit 1
+}
 mount -o remount,rw / || { echo "enable: cannot remount / read-write" >&2; exit 1; }
-for f in S96librestation S41ls-bled; do
-  if ! same "$B/$f" "/etc/init.d/$f"; then
-    cp "$B/$f" "/etc/init.d/$f.new" && chmod 755 "/etc/init.d/$f.new" &&
-      mv -f "/etc/init.d/$f.new" "/etc/init.d/$f" && echo "boot: /etc/init.d/$f updated"
-  fi
+for f in $scripts; do
+  cp "$B/$f" "/etc/init.d/$f.new" && chmod 755 "/etc/init.d/$f.new" &&
+    same "$B/$f" "/etc/init.d/$f.new" || undo "cannot write /etc/init.d/$f"
 done
+for f in $scripts; do
+  mv -f "/etc/init.d/$f.new" "/etc/init.d/$f" || undo "cannot replace /etc/init.d/$f"
+done
+echo "boot: librestation scripts updated"
 if [ -n "$switch" ]; then
-  mv -f /etc/init.d/S97quasar /etc/init.d/off.S97quasar && echo "boot: stock Quasar disabled"
+  mv -f /etc/init.d/S97quasar /etc/init.d/off.S97quasar || undo "cannot disable stock Quasar"
+  echo "boot: stock Quasar disabled"
 fi
 sync
 mount -o remount,ro / || echo "enable: / stays read-write until reboot" >&2
@@ -55,5 +69,15 @@ if [ -n "$switch" ]; then
   /system/vendor/quasar/q stop >/dev/null 2>&1
   /etc/init.d/S41ls-bled start
   /etc/init.d/S96librestation start
+  i=0
+  until /data/librestation/bin/lsctl maind volume.get >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ $i -ge 15 ]; then
+      echo "enable: ls-maind does not answer, see /data/librestation/log;" >&2
+      echo "        back to stock Quasar: deploy/rollback.sh <ssh target>" >&2
+      exit 1
+    fi
+    sleep 1
+  done
   echo "running: librestation"
 fi

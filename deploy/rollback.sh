@@ -6,5 +6,10 @@ set -eu
 T=${1:?usage: $0 <ssh target, e.g. root@station>}
 ssh -o BatchMode=yes "$T" '
   [ -x /data/librestation/init/rollback.sh ] || { echo "no rollback.sh on the station" >&2; exit 1; }
-  nohup sh /data/librestation/init/rollback.sh > /data/librestation/var/rollback.log 2>&1 < /dev/null &
-  sleep 8; cat /data/librestation/var/rollback.log'
+  log=/data/librestation/var/rollback.log
+  rm -f "$log"
+  nohup sh -c "sh /data/librestation/init/rollback.sh; echo exit \$?" > "$log" 2>&1 < /dev/null &
+  i=0
+  until grep -q "^exit " "$log" 2>/dev/null || [ $i -ge 90 ]; do sleep 1; i=$((i + 1)); done
+  cat "$log"
+  grep -q "^exit 0$" "$log" || { echo "rollback did not finish, see $log on the station" >&2; exit 1; }'
