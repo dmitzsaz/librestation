@@ -1,7 +1,7 @@
 //! One socket and one refresh writer. No network or disk waits on the voice loop.
 use super::{
     profile::Device,
-    station::{Call, Catalog, SessionEnded, MAX_FRAME},
+    station::{Call, Catalog, Receipt, MAX_FRAME},
     Event,
 };
 use crate::thinker::DeviceCall;
@@ -69,7 +69,7 @@ pub(super) enum Command {
     // The conversation owns the frame until acceptance, timeout or cancellation.
     Send(Weak<Outbound>),
     Handled(u64),
-    SessionEnded(SessionEnded),
+    Receipt(Receipt),
     ToolResult {
         deadline: Instant,
         catalog: Weak<Catalog>,
@@ -161,9 +161,7 @@ impl Worker {
                             log::warn!("Agent: {e}");
                         }
                     }
-                    Ok(
-                        Command::Send(_) | Command::ToolResult { .. } | Command::SessionEnded(_),
-                    ) => {}
+                    Ok(Command::Send(_) | Command::ToolResult { .. } | Command::Receipt(_)) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                 }
@@ -188,9 +186,9 @@ impl Worker {
                         }
                     }
                 }
-                Ok(Command::SessionEnded(receipt)) => {
-                    // The station has already closed the session and dropped
-                    // its Outbound. Only the original connection may get the receipt.
+                Ok(Command::Receipt(receipt)) => {
+                    // There is no Outbound any more. Only the original
+                    // connection may get the receipt.
                     if Instant::now() < receipt.deadline && current.ptr_eq(&receipt.catalog) {
                         send(ws, receipt.json)?;
                     }
@@ -496,7 +494,7 @@ mod tests {
                 assert!(matches!(&reply.action, Action::Done(Answer::Speak(t)) if t == "Готово"));
                 client
                     .commands
-                    .send(Command::SessionEnded(SessionEnded {
+                    .send(Command::Receipt(Receipt {
                         deadline: until,
                         catalog: Arc::downgrade(&old),
                         json: "stale".into(),

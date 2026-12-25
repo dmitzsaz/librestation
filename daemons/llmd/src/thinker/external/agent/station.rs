@@ -116,12 +116,24 @@ pub(super) struct Call {
     #[serde(skip, default = "Instant::now")]
     received: Instant,
     pub request_id: String,
-    call_id: String,
+    pub call_id: String,
     name: String,
     arguments: Value,
 }
 
 impl Call {
+    /// Nothing is waiting for this call here. Silence would look like a command
+    /// that may have worked, and would cost the agent its connection.
+    pub fn refuse(&self, catalog: Weak<Catalog>) -> Receipt {
+        Receipt {
+            catalog,
+            deadline: self.received + CALL_TIMEOUT,
+            json: self.result(Err(
+                "The speaker no longer accepts commands for this request. Nothing was done.",
+            )),
+        }
+    }
+
     fn result(&self, result: Result<Value, &'static str>) -> String {
         let mut frame =
             json!({"type":"tool_result","request_id":self.request_id,"call_id":self.call_id});
@@ -185,9 +197,9 @@ fn execute(home: &mut hass::Home, device: &DeviceCall, call: &Call) -> Result<Va
     }
 }
 
-/// The only tool receipt that outlives the voice request it just closed.
-/// It is still bound to the original socket and call deadline.
-pub(super) struct SessionEnded {
+/// An answer to a call that has no live voice request: the call has just closed
+/// it, or came too late. It is still bound to its socket and deadline.
+pub(super) struct Receipt {
     pub catalog: Weak<Catalog>,
     pub deadline: Instant,
     pub json: String,
@@ -216,7 +228,7 @@ impl Turn {
         catalog: Weak<Catalog>,
         frame: Weak<Outbound>,
         can_end_session: bool,
-    ) -> Option<SessionEnded> {
+    ) -> Option<Receipt> {
         if self.state.is_none()
             || self.seen.len() >= MAX_CALLS
             || !(1..=80).contains(&call.call_id.len())
@@ -240,7 +252,7 @@ impl Turn {
             }
             if tools.validate(&call.name, &call.arguments).is_ok() {
                 let json = call.result(Ok(json!({"ended":true})));
-                return Some(SessionEnded {
+                return Some(Receipt {
                     catalog,
                     deadline: deadline.min(request.deadline),
                     json,

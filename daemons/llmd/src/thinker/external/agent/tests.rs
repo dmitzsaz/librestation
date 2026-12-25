@@ -61,6 +61,20 @@ fn result(c: &mut Client, rx: &Receiver<Command>) -> Value {
     }
 }
 
+/// The ids of the calls that the station has refused to run.
+fn refused(rx: &Receiver<Command>) -> Vec<String> {
+    rx.try_iter()
+        .map(|command| {
+            let Command::Receipt(receipt) = command else {
+                panic!("expected a refusal")
+            };
+            let v: Value = serde_json::from_str(&receipt.json).unwrap();
+            assert!(v["error"].as_str().unwrap().contains("Nothing was done"));
+            v["call_id"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
 fn offer(tx: &Sender<Update>, device: crate::thinker::DeviceCall) -> Arc<station::Catalog> {
     let catalog = Arc::new(station::Catalog::new(device, true));
     tx.send(Update::Online(Arc::downgrade(&catalog))).unwrap();
@@ -198,8 +212,10 @@ fn station_tools_require_an_accepted_live_voice_request_on_this_socket() {
             assert_eq!(request["station_tools"], true);
             assert_eq!(request["text"], "Громкость");
         }
-        let call = || tool_call(rid, "call-1", "volume_get", json!({}));
-        tx.send(tool_call(rid, "early", "volume_set", json!({"level":10})))
+        let [early, other, bad, last] =
+            ["early", "other", "bad id", "call"].map(|id| format!("{id}-{mode}"));
+        let call = || tool_call(rid, &last, "volume_get", json!({}));
+        tx.send(tool_call(rid, &early, "volume_set", json!({"level":10})))
             .unwrap();
         send(
             &tx,
@@ -207,12 +223,12 @@ fn station_tools_require_an_accepted_live_voice_request_on_this_socket() {
         );
         tx.send(tool_call(
             &json!("foreign"),
-            "other",
+            &other,
             "volume_set",
             json!({"level":20}),
         ))
         .unwrap();
-        tx.send(tool_call(rid, "bad id", "volume_get", json!({})))
+        tx.send(tool_call(rid, &bad, "volume_get", json!({})))
             .unwrap();
         let done = || send(&tx, json!({"type":"answer","request_id":rid,"text":"ok"}));
         match mode {
@@ -230,10 +246,17 @@ fn station_tools_require_an_accepted_live_voice_request_on_this_socket() {
         } else {
             now
         });
+        // A malformed call of a live request gets no answer.
+        let expected = match mode {
+            "ok" => vec![early, other],
+            "disconnect" | "completed" => vec![early, other, last.clone()],
+            _ => vec![early, other, bad, last.clone()],
+        };
+        assert_eq!(refused(&rx), expected, "{mode}");
         if mode == "ok" {
             assert_eq!(
                 result(&mut c, &rx),
-                json!({"type":"tool_result","request_id":rid,"call_id":"call-1","result":{"level":15}})
+                json!({"type":"tool_result","request_id":rid,"call_id":last,"result":{"level":15}})
             );
             assert_eq!(calls.try_recv().unwrap(), "volume.get");
             tx.send(call()).unwrap();
@@ -551,7 +574,7 @@ fn station_stop_is_silent_and_bound_to_the_current_request() {
     assert!(d.cancelled.load(Ordering::Acquire));
     assert_eq!(d.assistant.delegations(), 0);
     assert!(matches!(commands.try_recv(), Ok(Command::Handled(4))));
-    assert!(matches!(commands.try_recv(), Ok(Command::SessionEnded(_))));
+    assert!(matches!(commands.try_recv(), Ok(Command::Receipt(_))));
     assert!(commands.try_recv().is_err());
 
     d.input(Input::Activate);
@@ -1316,4 +1339,98 @@ fn the_dialogue_is_always_on_record() {
     assert_eq!(find("route")["reason"], "other");
     assert_eq!(find("route")["route"], "thinker");
     d.input(Input::Cancel);
+}
+
+/// The speaker asks which artist is meant, and the user types the name.
+#[test]
+fn an_answer_in_telegram_lets_the_same_request_use_the_station() {
+    let (mut c, tx, rx) = fixture();
+    let (used, calls) = mpsc::channel();
+    let _catalog = online(
+        &mut c,
+        &tx,
+        Arc::new(move |_, method, args| {
+            used.send((method.to_owned(), args)).unwrap();
+            Ok(json!({"now":{"display":"Song"}}))
+        }),
+    );
+    c.submit(
+        1,
+        Some("d".into()),
+        "Включи последний трек",
+        Default::default(),
+    )
+    .unwrap();
+    let rid = &frame(&rx)["request_id"];
+    let play = |id| tool_call(rid, id, "music_play", json!({"query":"Artist"}));
+    let ask = |id| {
+        send(
+            &tx,
+            json!({"type":"clarification","request_id":rid,"clarification_id":id,"text":"Кто?"}),
+        );
+    };
+    let close = |id| {
+        send(
+            &tx,
+            json!({"type":"clarification_closed","clarification_id":id}),
+        );
+    };
+    send(&tx, json!({"type":"accepted","request_id":rid}));
+    ask("q1");
+    assert_eq!(c.poll(Instant::now()).len(), 1);
+    // Nobody has answered yet.
+    tx.send(play("early")).unwrap();
+    c.poll(Instant::now());
+    assert_eq!(refused(&rx), ["early"]);
+    // The first answer was not enough.
+    close("q1");
+    ask("q2");
+    assert!(c.poll(Instant::now()).is_empty());
+    assert!(c.take_notice().is_some());
+    c.finish_notice(true);
+    close("q2");
+    tx.send(play("a")).unwrap();
+    assert_eq!(result(&mut c, &rx)["result"]["now"]["display"], "Song");
+    assert_eq!(calls.try_recv().unwrap().0, "music.play");
+    send(
+        &tx,
+        json!({"type":"answer","request_id":rid,"event_id":7,"text":"Включил"}),
+    );
+    tx.send(play("late")).unwrap();
+    assert!(c.poll(Instant::now()).is_empty());
+    assert_eq!(c.take_notice().as_deref(), Some("Включил"));
+    assert_eq!(refused(&rx), ["late"]);
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn a_closed_question_gives_no_access_after_a_minute_or_on_another_socket() {
+    for lost in [false, true] {
+        let (mut c, tx, rx) = fixture();
+        let catalog = online(&mut c, &tx, Arc::new(|_, _, _| unreachable!()));
+        c.submit(1, Some("d".into()), "Включи трек", Default::default())
+            .unwrap();
+        let rid = &frame(&rx)["request_id"];
+        send(&tx, json!({"type":"accepted","request_id":rid}));
+        send(
+            &tx,
+            json!({"type":"clarification","request_id":rid,"clarification_id":"q","text":"Какой?"}),
+        );
+        send(
+            &tx,
+            json!({"type":"clarification_closed","clarification_id":"q"}),
+        );
+        let mut now = Instant::now();
+        c.poll(now);
+        if lost {
+            tx.send(Update::Offline("lost".into())).unwrap();
+            tx.send(Update::Online(Arc::downgrade(&catalog))).unwrap();
+        } else {
+            now += Duration::from_secs(65);
+        }
+        tx.send(tool_call(rid, "a", "music_play", json!({"query":"Artist"})))
+            .unwrap();
+        c.poll(now);
+        assert_eq!(refused(&rx), ["a"]);
+    }
 }

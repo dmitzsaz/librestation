@@ -98,6 +98,14 @@ impl Pending {
     }
 }
 
+/// A question about this request was answered in Telegram. The agent goes on
+/// with the request, though nobody waits for the reply by voice.
+struct Resumed {
+    request_id: String,
+    frame: Arc<Outbound>,
+    tools: station::Turn,
+}
+
 // Error codes come from the peer. Log only a plain identifier.
 fn error_label(code: &str) -> &str {
     if code.len() <= 40 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
@@ -122,7 +130,10 @@ pub(super) struct Client {
     pending: Option<Pending>,
     announcing: Option<Notice>,
     questions: Vec<Question>,
+    resumed: Vec<Resumed>,
     asked: VecDeque<String>,
+    /// Calls that have got a receipt.
+    settled: VecDeque<String>,
     ignored: VecDeque<String>,
     notices: VecDeque<Notice>,
 }
@@ -207,7 +218,9 @@ impl Client {
             pending: None,
             announcing: None,
             questions: Vec::new(),
+            resumed: Vec::new(),
             asked: VecDeque::new(),
+            settled: VecDeque::new(),
             ignored: VecDeque::new(),
             notices: VecDeque::new(),
         }
@@ -318,23 +331,71 @@ impl Client {
         }
         self.error = Some(reason);
         self.questions.clear();
+        self.resumed.clear();
         self.notices.retain(|n| n.question.is_empty());
     }
 
+    /// The question is closed. If it was not answered by voice, it still has the
+    /// tools of its request, which has got as much time again.
+    fn close_question(&mut self, id: &str) {
+        let Some(at) = self
+            .questions
+            .iter()
+            .position(|q| q.event.clarification_id == id)
+        else {
+            return;
+        };
+        let question = self.questions.remove(at);
+        if let Some(tools) = question.tools {
+            self.resumed.push(Resumed {
+                request_id: question.event.request_id,
+                frame: Arc::new(Outbound::new(String::new(), Arc::default())),
+                tools,
+            });
+        }
+    }
+
+    fn finish_resumed(&mut self, request_id: &str) -> Option<station::Turn> {
+        let mut all = self.resumed.iter();
+        let at = all.position(|r| r.request_id == request_id)?;
+        Some(self.resumed.swap_remove(at).tools)
+    }
+
     fn station_call(&mut self, call: station::Call, now: Instant) -> Option<Reply> {
-        let p = self.pending.as_mut().filter(|p| {
-            p.accepted
-                && p.request_id == call.request_id
-                && now < p.frame.deadline
-                && p.frame.live()
-        })?;
+        let live = |id: &str, frame: &Outbound| {
+            id == call.request_id && now < frame.deadline && frame.live()
+        };
+        if let Some(r) = self
+            .resumed
+            .iter_mut()
+            .find(|r| live(&r.request_id, &r.frame))
+        {
+            r.tools
+                .start(call, self.catalog.clone(), Arc::downgrade(&r.frame), false);
+            return None;
+        }
+        let pending = self.pending.as_mut();
+        let Some(p) =
+            pending.filter(|p| p.accepted && p.tools.is_some() && live(&p.request_id, &p.frame))
+        else {
+            // A second answer to one call would be a protocol error.
+            if !self.settled.contains(&call.call_id) {
+                log::warn!("Agent: station tool refused, no live request");
+                let receipt = call.refuse(self.catalog.clone());
+                let _ = self.commands.send(Command::Receipt(receipt));
+                recent(&mut self.settled, call.call_id);
+            }
+            return None;
+        };
+        let call_id = call.call_id.clone();
         let receipt = p.tools.as_mut()?.start(
             call,
             self.catalog.clone(),
             Arc::downgrade(&p.frame),
             p.can_end_session,
         )?;
-        let _ = self.commands.send(Command::SessionEnded(receipt));
+        let _ = self.commands.send(Command::Receipt(receipt));
+        recent(&mut self.settled, call_id);
         let p = self.pending.take().unwrap();
         recent(&mut self.ignored, p.request_id);
         Some(Reply {
@@ -353,6 +414,9 @@ impl Client {
         });
         let text = e.speech();
         let event_id = e.event_id;
+        if matches!(e.kind.as_str(), "answer" | "error") {
+            self.finish_resumed(&e.request_id);
+        }
         match e.kind.as_str() {
             "accepted" | "duplicate" => {
                 if let Some(p) = self.pending.as_mut().filter(|_| matching) {
@@ -363,8 +427,7 @@ impl Client {
                 }
             }
             "clarification_closed" if !e.clarification_id.is_empty() => {
-                self.questions
-                    .retain(|q| q.event.clarification_id != e.clarification_id);
+                self.close_question(&e.clarification_id);
                 self.notices.retain(|n| n.question != e.clarification_id);
             }
             "clarification" if self.ignored.contains(&e.request_id) => {}
@@ -374,7 +437,9 @@ impl Client {
                     .pending
                     .as_mut()
                     .filter(|p| matching && p.accepted && p.question.as_ref() != Some(&key))
-                    .and_then(|p| p.tools.take());
+                    .and_then(|p| p.tools.take())
+                    // The agent may ask again after an answer from Telegram.
+                    .or_else(|| self.finish_resumed(&e.request_id));
                 if let Some(q) = self
                     .questions
                     .iter_mut()
@@ -649,6 +714,12 @@ impl Backend for Client {
             replies.push(fallback(p.gen, p.id, &p.original));
         } else if let Some(p) = &mut self.pending {
             if let Some(command) = p.tools.as_mut().and_then(station::Turn::poll) {
+                let _ = self.commands.send(command);
+            }
+        }
+        self.resumed.retain(|r| now < r.frame.deadline);
+        for r in &mut self.resumed {
+            if let Some(command) = r.tools.poll() {
                 let _ = self.commands.send(command);
             }
         }

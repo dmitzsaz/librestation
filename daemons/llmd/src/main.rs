@@ -791,6 +791,7 @@ impl Daemon {
             return;
         };
         self.next_announcement = now + Duration::from_secs(15);
+        self.journal_text("notice", None, announcement.text());
         self.announcement = Some(announcement);
         self.input(Input::Activate);
     }
