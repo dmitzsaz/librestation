@@ -542,6 +542,9 @@ impl Catalog {
         if let Some((_, artist)) = all.iter().find(|(_, v)| named(v, heard)) {
             return Some(artist.clone());
         }
+        if let Some(artist) = self.listened_to(heard, 1) {
+            return Some(artist);
+        }
         let names: Vec<_> = all.iter().map(|(name, _)| name.clone()).collect();
         let picked = (!names.is_empty()).then(|| (self.choose)("artist", heard, &names))?;
         log::info!("decisions: artist={picked:?} candidates={}", names.len());
@@ -552,11 +555,25 @@ impl Catalog {
     /// better guess than a stranger whose name is spelled closer: "Мэтт Кид" is
     /// madk1d, not Matt Kidd.
     fn familiar(&self, heard: &str) -> Option<Value> {
+        self.listened_to(heard, 0)
+    }
+
+    /// `most` is how many consonants may be misheard: "Маккида" is still madk1d.
+    fn listened_to(&self, heard: &str, most: usize) -> Option<Value> {
         let sound = sound(heard)?;
-        let mut known = self.listened.iter().filter(|a| a["ref"].is_string());
-        let artist = known.find(|a| called(a).and_then(self::sound).as_ref() == Some(&sound))?;
-        log::info!("decisions: familiar artist");
+        let artist = self.listened.iter().find(|a| {
+            let known = called(a).and_then(self::sound);
+            known.is_some_and(|known| alike(&known, &sound, most))
+        })?;
+        log::info!("decisions: familiar artist misheard<={most}");
         let mut artist = artist.clone();
+        if !artist["ref"].is_string() {
+            // Music from a phone comes with the bare names of its artists.
+            let name = called(&artist)?;
+            let found = self.search(name, &self.main, &["artist"], 5)?;
+            let mut same = found["artists"]["items"].as_array()?.iter();
+            artist = same.find(|v| named(v, name))?.clone();
+        }
         artist["kind"] = json!("artist");
         Some(artist)
     }
@@ -683,7 +700,8 @@ impl Catalog {
             return Some((Some((hit.clone(), true)), Vec::new()));
         }
         if matches!(kind, "artist" | "any") {
-            if let Some(artist) = self.familiar(heard) {
+            let most = usize::from(kind == "artist");
+            if let Some(artist) = self.listened_to(heard, most) {
                 return Some((Some((artist, true)), Vec::new()));
             }
         }
@@ -933,7 +951,11 @@ fn distance(a: &str, b: &str) -> Option<usize> {
         latin(&s).unwrap_or(s).chars().collect()
     };
     let (a, b) = (plain(a), plain(b));
-    // Edit distance, one row at a time.
+    Some(edits(&a, &b)).filter(|d| *d <= a.len().max(b.len()) / 3)
+}
+
+/// Edit distance, one row at a time.
+fn edits(a: &[char], b: &[char]) -> usize {
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.iter().enumerate() {
         let mut corner = std::mem::replace(&mut row[0], i + 1);
@@ -942,7 +964,7 @@ fn distance(a: &str, b: &str) -> Option<usize> {
             corner = std::mem::replace(&mut row[j + 1], next);
         }
     }
-    Some(row[b.len()]).filter(|d| *d <= a.len().max(b.len()) / 3)
+    row[b.len()]
 }
 
 /// Did the user name an artist of this very item?
@@ -1060,6 +1082,13 @@ fn sound(name: &str) -> Option<String> {
     (out.chars().count() >= 3).then_some(out)
 }
 
+/// Is this the `known` sound, up to `most` misheard consonants? A short one
+/// has too little left to compare then.
+fn alike(known: &str, heard: &str, most: usize) -> bool {
+    let (known, heard): (Vec<_>, Vec<_>) = (known.chars().collect(), heard.chars().collect());
+    known == heard || known.len() >= 4 && edits(&known, &heard) <= most
+}
+
 /// The catalog may know a name only in its original spelling. A search for
 /// "Пинк Флойд" finds no artist, but it does find the albums of Pink Floyd.
 fn credited(found: &Value) -> Vec<(String, Value)> {
@@ -1159,7 +1188,7 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
-    use super::{distance, sound};
+    use super::{alike, distance, sound};
 
     #[test]
     fn a_name_nobody_knows_is_heard_as_another_one() {
@@ -1180,6 +1209,12 @@ mod tests {
             assert_ne!(sound(heard), sound(name), "{heard}");
         }
         assert_eq!(sound("Кино"), None);
+        let nearly = |heard, name| alike(&sound(name).unwrap(), &sound(heard).unwrap(), 1);
+        assert!(nearly("Маккида", "madk1d"));
+        for heard in ["Мадонну", "Макана", "Металлику", "Мэтта Деймона"]
+        {
+            assert!(!nearly(heard, "madk1d"), "{heard}");
+        }
     }
 
     #[test]

@@ -245,7 +245,9 @@ fn station_tools() -> Vec<Value> {
              For unnamed music, discover personal mixes or favorite tracks with music_providers. Give either ref (from a search or list; \
              or current / current:album / current:artist for what plays now) or query (+ kind; same transliteration \
              rules and alt_queries as music_search). kind any (default) takes the best hit. For an artist, mode: \
-             top_tracks (default), radio (similar music), all (whole discography), latest (newest album). \
+             top_tracks (default), radio (similar music), all (whole discography), latest (newest full album only, never a single). \
+             For the last track or release of an artist, music_list both singles and albums, compare the first of each \
+             by date and play the newer ref. \
              start: {index} (0-based) or {ref} of a track inside an album/playlist. For a single numbered song, \
              find the album, use music_list to get that track, then play its ref. then: stop (default) — set radio ONLY \
              if the user asked to continue with similar music. takeover defaults to true (a phone casting gets \

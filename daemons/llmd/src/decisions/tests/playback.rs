@@ -90,7 +90,7 @@ fn an_artist_is_found_by_the_credits_when_the_name_is_spelled_as_heard() {
 fn the_newest_release_is_by_the_artist_that_the_user_listens_to() {
     let artist = |name, id| json!({"kind":"artist","name":name,"ref":id});
     let status = json!({"players":[],"active":null,"listened":[
-        {"name":"madk1d","ref":"tidal:artist:1"}]});
+        {"name":"madk1d"}]});
     let (device, played) = tidal(status, move |method, params| match method {
         "music.search" => json!({"artists":{"items":[
             artist("Matt Kidd", "tidal:artist:2"), artist("madk1d", "tidal:artist:1")]}}),
@@ -109,16 +109,17 @@ fn the_newest_release_is_by_the_artist_that_the_user_listens_to() {
         }
         _ => panic!("unexpected {method}"),
     });
-    let run = |kind| {
-        let mut title = Title::new(NamedPlay, kind, "Мэтт Кида".into(), None, None);
+    let run = |kind, heard: &str| {
+        let mut title = Title::new(NamedPlay, kind, heard.into(), None, None);
         title.newest = true;
         let target = Target::Playback(Request::Title(title));
         let action = Action::prepare(&target, NamedPlay, &device, &nobody()).unwrap();
         action.execute(&device).unwrap();
         played.try_recv().unwrap()["ref"].clone()
     };
-    assert_eq!(run("track"), "tidal:album:20");
-    assert_eq!(run("album"), "tidal:album:10");
+    assert_eq!(run("track", "Мэтт Кида"), "tidal:album:20");
+    assert_eq!(run("track", "Маккида"), "tidal:album:20");
+    assert_eq!(run("album", "Мэтт Кида"), "tidal:album:10");
 }
 
 #[test]

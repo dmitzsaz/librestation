@@ -90,8 +90,8 @@ const FAMILIES: &[Family] = &[
         topic: "sound",
         with: "with music or volume",
         operations: &[
-            (Play, "Play or bring back music without naming any and without a genre, mood or purpose"),
-            (NamedPlay, "Play a named track, artist, album, playlist or the user's favorites"),
+            (Play, "Play or bring back music without naming any and without a genre, mood, purpose or how new it is"),
+            (NamedPlay, "Play a named track, artist, album, playlist, the user's favorites or the last release of an artist, who may be known from the earlier exchange"),
             (Resume, "Continue after a pause"),
             (Pause, "Pause: поставь на паузу"),
             (Stop, "Stop or turn off music, enough music"),
