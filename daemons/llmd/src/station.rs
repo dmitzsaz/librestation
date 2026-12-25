@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn overriding_the_clock_keeps_the_city_and_overriding_the_city_drops_old_coordinates() {
         let mut v = json!({"geo":{"city":"First","lat":11.123,"lon":-24.562,"country":"AA","timezone":"Europe/Amsterdam"},
-             "tz_source":"config","home_timezone":"Asia/Nicosia","tz":"EET-2EEST,M3.5.0/3,M10.5.0/4"});
+             "tz_source":"config","home_timezone":"Europe/Lisbon","tz":"WET0WEST,M3.5.0/1,M10.5.0"});
         let p = Place::from_geo(&v);
         assert_eq!(p.city.as_deref(), Some("First"));
         assert_eq!(p.coords, Some((11.1, -24.6)));

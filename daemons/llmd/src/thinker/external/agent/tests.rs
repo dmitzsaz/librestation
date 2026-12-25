@@ -1035,8 +1035,8 @@ fn overlapping_station_actions_wait_for_each_other_and_never_resubmit() {
 
 #[test]
 fn a_forecast_waits_for_the_words_of_the_user_but_new_speech_does_not_drop_it() {
-    const DELEGATION: &str = "Погода в Никосии сегодня";
-    const SPOKEN: &str = "Какая погода в Никосии послезавтра?";
+    const DELEGATION: &str = "Погода в Риме сегодня";
+    const SPOKEN: &str = "Какая погода в Риме послезавтра?";
     for (late, interrupt) in [(true, false), (false, false), (true, true)] {
         let (_dir, mut d, _updates, commands) = daemon();
         d.decisions = Some(crate::decisions::Router::scripted(
@@ -1046,8 +1046,8 @@ fn a_forecast_waits_for_the_words_of_the_user_but_new_speech_does_not_drop_it() 
                     ("source", "weather"),
                     ("period", "day_after_tomorrow"),
                     ("place", "named"),
-                    ("city_first", "Никосии"),
-                    ("city_last", "Никосии"),
+                    ("city_first", "Риме"),
+                    ("city_last", "Риме"),
                 ],
                 false => &[("source", "weather"), ("period", "today")],
             },
@@ -1057,7 +1057,7 @@ fn a_forecast_waits_for_the_words_of_the_user_but_new_speech_does_not_drop_it() 
             lookup.send(args).unwrap();
             match tool {
                 "openmeteo_search_locations" => json!({"results":[
-                    {"name":"Никосия","latitude":35.17,"longitude":33.36}]}),
+                    {"name":"Рим","latitude":41.89,"longitude":12.48}]}),
                 _ => json!({
                     "daily":[{},{},{"temperature_2m_min":6,"temperature_2m_max":17,"weather_code":1,"precipitation_probability_max":8}],
                     "daily_units":{"temperature_2m_min":"°C","temperature_2m_max":"°C","precipitation_probability_max":"%"}}),

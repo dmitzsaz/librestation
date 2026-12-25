@@ -77,7 +77,7 @@ the most recent startup error. Updates spanning multiple owners are sequential.
 ### City and time zone
 
 `PATCH /api/v1/settings` accepts either or both fields, for example
-`{"city":"Никосия","timezone":"Asia/Nicosia"}`. The city is used for local
+`{"city":"Лиссабон","timezone":"Europe/Lisbon"}`. The city is used for local
 forecasts. Use 2–64 characters, with letters, single spaces, hyphens and
 apostrophes. The time zone controls the clock, alarms and DND schedule. Choose
 it from `GET /api/v1/timezones`. Each setting takes effect immediately.

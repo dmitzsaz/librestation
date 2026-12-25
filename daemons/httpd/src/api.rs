@@ -643,13 +643,16 @@ mod tests {
             }
             is_direct(&h)
         };
-        assert!(direct("10.2.0.206:8484", None));
+        assert!(direct("192.168.1.50:8484", None));
         assert!(direct("librestation-a1b2c3.local.:8484", None));
         assert!(direct("[fd00::1]:8484", None));
         // React Native's WebSocket sends the address it connects to.
-        assert!(direct("10.2.0.206:8484", Some("http://10.2.0.206:8484")));
-        assert!(!direct("10.2.0.206:8484", Some("http://evil.example")));
-        assert!(!direct("10.2.0.206:8484", Some("null")));
+        assert!(direct(
+            "192.168.1.50:8484",
+            Some("http://192.168.1.50:8484")
+        ));
+        assert!(!direct("192.168.1.50:8484", Some("http://evil.example")));
+        assert!(!direct("192.168.1.50:8484", Some("null")));
         assert!(!direct(
             "evil.example:8484",
             Some("http://evil.example:8484")

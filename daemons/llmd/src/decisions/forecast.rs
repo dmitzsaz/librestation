@@ -207,7 +207,7 @@ impl Request {
             self.city.clone_from(&previous.city);
             self.coords = previous.coords;
             if previous.fallback == Fallback::Ask {
-                // The city is still not known: "Погода на Кипре", "На завтра".
+                // The city is still not known: "Погода на Сицилии", "На завтра".
                 self.fallback = Fallback::Ask;
             }
         }
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn rain_guidance_uses_the_requested_days_precipitation_not_humidity() {
         let mut req = Request::new(None, Period::Tomorrow);
-        req.coords = Some((35.17, 33.36));
+        req.coords = Some((41.89, 12.48));
         req.for_rain_protection();
         for (code, pct, expected) in [
             (0, 3, "вряд ли"),
@@ -721,7 +721,7 @@ mod tests {
         let mut next = Request::new(None, Period::Tomorrow);
         next.inherit(&before, false);
         assert_eq!((next.city.as_deref(), next.window), (Some("Рим"), None));
-        // "Погода на Кипре" is neither the last city nor the local one.
+        // "Погода на Сицилии" is neither the last city nor the local one.
         let mut region = Request::new(None, Period::Today);
         region.scope("region");
         region.inherit(&before, false);
@@ -743,7 +743,7 @@ mod tests {
             next.inherit(&umbrella, true);
             assert_eq!(next.rain_protection, rain);
         }
-        // "Погода на Кипре", "На завтра": the city is still not known.
+        // "Погода на Сицилии", "На завтра": the city is still not known.
         let mut later = Request::new(None, Period::Tomorrow);
         later.inherit(&region, false);
         later.local(&Place {

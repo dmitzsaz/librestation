@@ -154,7 +154,7 @@ def check_music(api, ipc):
 
 def check_location(http, api, config, cache):
     zones = api("timezones")
-    assert "Asia/Nicosia" in zones and "Europe/Moscow" in zones and "UTC" in zones
+    assert "Europe/Lisbon" in zones and "Europe/Moscow" in zones and "UTC" in zones
     before = config.read_bytes()
     for bad in ({"city": "Москва", "timezone": "Nowhere/City"}, {"city": "a\nb"},
                 {"city": "Berlin 123"}, {"city": "A" * 65}, {"timezone": "UTC+9"}):
@@ -178,15 +178,15 @@ def check_location(http, api, config, cache):
                 if event["key"] == "geo":
                     return settings, event["value"]
 
-        settings, geo = change(city="  Никосия ", timezone="Asia/Nicosia")
-        assert geo["city_override"] == settings["city"] == "Никосия"
-        assert geo["home_timezone"] == settings["timezone"] == "Asia/Nicosia"
+        settings, geo = change(city="  Лиссабон ", timezone="Europe/Lisbon")
+        assert geo["city_override"] == settings["city"] == "Лиссабон"
+        assert geo["home_timezone"] == settings["timezone"] == "Europe/Lisbon"
         assert geo["tz_source"] == "config" and geo["geo"] == initial["geo"]
         saved = json.loads(config.read_text())
-        assert saved["geo"]["city"] == "Никосия" and saved["display"]["tz"] == "Asia/Nicosia"
+        assert saved["geo"]["city"] == "Лиссабон" and saved["display"]["tz"] == "Europe/Lisbon"
         settings, geo = change(timezone="")
         assert settings["timezone"] == "" and geo["home_timezone"] == "Europe/Berlin"
-        assert geo["city_override"] == "Никосия"
+        assert geo["city_override"] == "Лиссабон"
         settings, geo = change(city="")
         assert settings["city"] == "" and geo == initial
         assert json.loads(cache.read_text()) == initial["geo"]
