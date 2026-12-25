@@ -21,6 +21,7 @@ lsctl mcp reload                    Reload the file after manual edits
 Options for add/set:
   --description TEXT                Override the MCP description ('' resets)
   --allow TOOL,TOOL                 Allow only these names (default '*' = all)
+  --read-only TOOL,TOOL             Safe to retry once on temporary failure ('' resets)
   --timeout-ms N                    Request deadline (default 15000)
   --wake own|all|project:ID|thread:ID|off
                                     Announce T3 Code completions (default off)
@@ -64,7 +65,7 @@ fn settings(server: &mut Server, mut args: &[&str]) -> Result<()> {
                     return Err("choose one authentication method".into());
                 }
             }
-            "--description" | "--allow" | "--timeout-ms" | "--wake" => {
+            "--description" | "--allow" | "--read-only" | "--timeout-ms" | "--wake" => {
                 let (&value, rest) = args.split_first().ok_or(HELP)?;
                 args = rest;
                 match flag {
@@ -82,7 +83,8 @@ fn settings(server: &mut Server, mut args: &[&str]) -> Result<()> {
                         }
                     }
                     "--allow" if value == "*" => server.allowed_tools = None,
-                    "--allow" => {
+                    "--read-only" if value.is_empty() => server.read_only_tools.clear(),
+                    "--allow" | "--read-only" => {
                         let names: Vec<_> = value.split(',').map(str::trim).collect();
                         if names
                             .iter()
@@ -90,8 +92,12 @@ fn settings(server: &mut Server, mut args: &[&str]) -> Result<()> {
                         {
                             return Err("use comma-separated tool names".into());
                         }
-                        server.allowed_tools =
-                            Some(names.into_iter().map(str::to_string).collect());
+                        let tools = names.into_iter().map(str::to_string).collect();
+                        if flag == "--read-only" {
+                            server.read_only_tools = tools;
+                        } else {
+                            server.allowed_tools = Some(tools);
+                        }
                     }
                     _ => server.timeout_ms = value.parse().map_err(|_| "invalid timeout")?,
                 }
@@ -139,7 +145,8 @@ fn summary(name: &str, s: &Server) -> Result<Value> {
     };
     Ok(
         json!({"name":name,"origin":s.origin()?,"enabled":s.enabled,"auth":auth,
-        "description":s.description,"allowed_tools":s.allowed_tools,"timeout_ms":s.timeout_ms,"wake":s.wake}),
+        "description":s.description,"allowed_tools":s.allowed_tools,"read_only_tools":s.read_only_tools,
+        "timeout_ms":s.timeout_ms,"wake":s.wake}),
     )
 }
 
@@ -244,6 +251,47 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_declarations_are_exact_private_settings_and_do_not_grant_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store(dir.path().join("mcp.json"));
+        edit(
+            &store,
+            &["add", "notes", "https://example.org", "--allow", "search"],
+        )
+        .unwrap();
+        assert!(store
+            .read()
+            .unwrap()
+            .get("notes")
+            .unwrap()
+            .read_only_tools
+            .is_empty());
+        edit(&store, &["set", "notes", "--read-only", "search, read"]).unwrap();
+        let cfg = store.read().unwrap();
+        let server = cfg.get("notes").unwrap();
+        assert_eq!(
+            server.read_only_tools,
+            ["search".into(), "read".into()].into()
+        );
+        assert!(!server.allows("read"));
+        assert_eq!(
+            summary("notes", server).unwrap()["read_only_tools"],
+            json!(["read", "search"])
+        );
+        for bad in ["*", "a,*", "read,"] {
+            assert!(edit(&store, &["set", "notes", "--read-only", bad]).is_err());
+        }
+        edit(&store, &["set", "notes", "--read-only", ""]).unwrap();
+        assert!(store
+            .read()
+            .unwrap()
+            .get("notes")
+            .unwrap()
+            .read_only_tools
+            .is_empty());
+    }
 
     #[test]
     fn config_edits_are_private_and_reject_invalid_updates() {

@@ -22,6 +22,9 @@ pub struct Grant {
     access_token: String,
     refresh_token: Option<String>,
     expires_at: Option<u64>,
+    /// Changes on login, not on token rotation.
+    #[serde(default)]
+    pub(super) login: String,
 }
 
 fn now() -> u64 {
@@ -282,6 +285,7 @@ impl Login {
                 access_token: String::new(),
                 refresh_token: None,
                 expires_at: None,
+                login: random()?,
             },
         })
     }
@@ -373,8 +377,8 @@ impl Grant {
         http: &ureq::Agent,
         rejected: bool,
     ) -> Result<&str> {
-        let expired = self.expires_at.is_some_and(|t| t <= now() + 15);
-        if rejected || (expired && self.refresh_token.is_some()) {
+        let expired = |g: &Self| g.expires_at.is_some_and(|t| t <= now() + 15);
+        if rejected || (expired(self) && self.refresh_token.is_some()) {
             *self = store.edit(|cfg| {
                 let server = cfg.servers.get_mut(name).ok_or(LOGIN)?;
                 let Auth::OAuth(Some(current)) = &mut server.auth else {
@@ -388,7 +392,7 @@ impl Grant {
                     return Err(LOGIN.into());
                 }
                 // A concurrent lsctl/llmd process may have spent our refresh token already.
-                if current == self {
+                if current == self || expired(current) {
                     let token = current.refresh_token.clone().ok_or(LOGIN)?;
                     current.exchange(
                         http,
@@ -421,6 +425,7 @@ mod tests {
                 access_token: String::new(),
                 expires_at: None,
                 refresh_token: None,
+                login: String::new(),
                 resource: "https://example.org/mcp".into(),
                 client_id: "client".into(),
                 token_endpoint: String::new(),

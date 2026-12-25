@@ -3,7 +3,7 @@
 mod client;
 pub mod oauth;
 
-pub use client::{follow, Completion, Outcome, Session, Tool};
+pub use client::{follow, Completion, DataError, Outcome, Session, Tool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -44,6 +44,9 @@ pub struct Server {
     pub enabled: bool,
     pub description: String,
     pub allowed_tools: Option<BTreeSet<String>>,
+    /// Local safety declaration, independent of discovery and access control.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub read_only_tools: BTreeSet<String>,
     pub timeout_ms: u64,
     pub auth: Auth,
     pub wake: Wake,
@@ -56,6 +59,7 @@ impl Default for Server {
             enabled: true,
             description: String::new(),
             allowed_tools: None,
+            read_only_tools: BTreeSet::new(),
             timeout_ms: 15000,
             auth: Auth::None,
             wake: Wake::Off,
@@ -86,6 +90,11 @@ impl Server {
         if !(100..=120000).contains(&self.timeout_ms) {
             return Err("timeout must be 100–120000 ms".into());
         }
+        if self.read_only_tools.iter().any(|name| {
+            name.is_empty() || name.len() > 256 || name == "*" || name.chars().any(char::is_control)
+        }) {
+            return Err("read-only tools require exact tool names".into());
+        }
         match &self.auth {
             Auth::OAuth(grant) => {
                 oauth::validate_url(&url)?;
@@ -101,6 +110,17 @@ impl Server {
 
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms)
+    }
+
+    /// Rotated OAuth tokens are not a settings change. Grant::access rereads them.
+    pub fn same_settings(&self, new: &Self) -> bool {
+        let mut new = new.clone();
+        if let (Auth::OAuth(Some(a)), Auth::OAuth(Some(b))) = (&self.auth, &new.auth) {
+            if a.login == b.login {
+                new.auth = self.auth.clone();
+            }
+        }
+        *self == new
     }
 
     pub fn available(&self) -> bool {

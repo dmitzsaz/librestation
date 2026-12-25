@@ -15,6 +15,64 @@ const ACCEPT: &str = "application/json, text/event-stream";
 const BAD_REPLY: &str = "invalid or oversized MCP response";
 const SETUP_RETRIES: u8 = 2;
 
+/// Keep structured tool failures separate from transport failures. Tool data
+/// can contain private arguments and must not be logged.
+#[derive(Debug)]
+pub enum DataError {
+    Call(String),
+    Tool(Value),
+}
+
+struct RpcError {
+    message: String,
+    retry: Option<&'static str>,
+}
+
+impl RpcError {
+    fn temporary(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retry: Some(reason),
+        }
+    }
+}
+
+impl From<String> for RpcError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry: None,
+        }
+    }
+}
+
+impl From<&str> for RpcError {
+    fn from(s: &str) -> Self {
+        s.to_owned().into()
+    }
+}
+
+impl From<RpcError> for String {
+    fn from(e: RpcError) -> Self {
+        e.message
+    }
+}
+
+type RpcResult<T> = std::result::Result<T, RpcError>;
+
+fn retry_reason(result: &RpcResult<Value>) -> Option<&'static str> {
+    match result {
+        Err(e) => e.retry,
+        Ok(v)
+            if v["isError"] == true
+                && v["structuredContent"]["error"]["data"]["retryable"] == true =>
+        {
+            Some("tool")
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct Tool {
     pub name: String,
@@ -149,8 +207,16 @@ impl Session {
     }
 
     pub fn connect(store: &Store, name: &str, server: &Server) -> Result<Self> {
+        Self::connect_until(store, name, server, Instant::now() + server.timeout())
+    }
+
+    fn connect_until(
+        store: &Store,
+        name: &str,
+        server: &Server,
+        deadline: Instant,
+    ) -> Result<Self> {
         let mut s = Self::new(store, name, server)?;
-        let deadline = Instant::now() + server.timeout();
         let init = s.rpc(
             "initialize",
             json!({
@@ -249,20 +315,35 @@ impl Session {
 
     pub fn call(&mut self, name: &str, arguments: &Value) -> Result<String> {
         let deadline = Instant::now() + self.server.timeout();
-        output(&self.invoke(name, arguments, deadline, 0)?, false)
+        output(&self.invoke(name, arguments, deadline, false)?, false)
     }
 
-    /// Only for a locally allowlisted, side-effect-free lookup. Reconnect once
-    /// on a broken connection while waiting for HTTP headers. Never infer this
-    /// permission from server-provided descriptions or tool annotations.
+    /// For local callers that independently guarantee the operation is read-only.
+    /// Never derive replay permission from untrusted server annotations.
     pub fn read_only_until(
         &mut self,
         name: &str,
         arguments: &Value,
         deadline: Instant,
     ) -> Result<String> {
-        let end = deadline.min(Instant::now() + self.server.timeout());
-        output(&self.invoke(name, arguments, end, 1)?, true)
+        output(&self.invoke(name, arguments, deadline, true)?, true)
+    }
+
+    /// Machine-readable consumers get complete data within BODY_LIMIT. The
+    /// output format does not authorize retries. Only local policy does.
+    pub fn call_data_until(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        deadline: Instant,
+    ) -> std::result::Result<String, DataError> {
+        let result = self
+            .invoke(name, arguments, deadline, false)
+            .map_err(DataError::Call)?;
+        if result["isError"] == true {
+            return Err(DataError::Tool(result["structuredContent"].clone()));
+        }
+        output(&result, false).map_err(DataError::Call)
     }
 
     fn invoke(
@@ -270,11 +351,51 @@ impl Session {
         name: &str,
         arguments: &Value,
         deadline: Instant,
-        retries: u8,
+        read_only: bool,
     ) -> Result<Value> {
         if !arguments.is_object() {
             return Err("MCP arguments must be a JSON object".into());
         }
+        let start = Instant::now();
+        let end = deadline.min(start + self.server.timeout());
+        let safe = read_only || self.server.read_only_tools.contains(name);
+        // A short caller deadline always wins. Reserve part of it for a
+        // second attempt even if the first stalls while reading the body.
+        let first = if safe {
+            start + end.saturating_duration_since(start) / 2
+        } else {
+            end
+        };
+        let mut result = self.invoke_once(name, arguments, first);
+        if safe && Instant::now() < end {
+            if let Some(reason) = retry_reason(&result) {
+                log::info!(
+                    "mcp: retry=1 reason={reason} elapsed_ms={}",
+                    start.elapsed().as_millis()
+                );
+                if self.expired {
+                    *self = Self::connect_until(&self.store, &self.name, &self.server, end)?;
+                }
+                result = self.invoke_once(name, arguments, end);
+            }
+        }
+        if let Err(e) = &result {
+            log::info!(
+                "mcp: call_failed reason={} elapsed_ms={}",
+                e.retry.unwrap_or("rejected"),
+                start.elapsed().as_millis()
+            );
+        }
+        result.map_err(Into::into)
+    }
+
+    fn invoke_once(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        deadline: Instant,
+    ) -> RpcResult<Value> {
+        // Discovery may have changed on reconnection. Never replay a removed tool.
         if !self.tools.iter().any(|t| t.name == name) {
             return Err("unknown or disallowed MCP tool".into());
         }
@@ -282,7 +403,7 @@ impl Session {
             "tools/call",
             json!({"name":name,"arguments":arguments}),
             deadline,
-            retries,
+            0,
         )
     }
 
@@ -291,8 +412,16 @@ impl Session {
         name: &str,
         arguments: &Value,
     ) -> Result<(String, Option<String>)> {
-        let deadline = Instant::now() + self.server.timeout();
-        let result = self.invoke(name, arguments, deadline, 0)?;
+        self.call_tracked_until(name, arguments, Instant::now() + self.server.timeout())
+    }
+
+    pub fn call_tracked_until(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        deadline: Instant,
+    ) -> Result<(String, Option<String>)> {
+        let result = self.invoke(name, arguments, deadline, false)?;
         let text = output(&result, true)?;
         let run = result["structuredContent"]["runId"]
             .as_str()
@@ -311,7 +440,7 @@ impl Session {
         msg: &Value,
         deadline: Instant,
         mut retries: u8,
-    ) -> Result<Response<ureq::Body>> {
+    ) -> RpcResult<Response<ureq::Body>> {
         let method = msg["method"].as_str().unwrap_or("request");
         let mut rejected = false;
         let mut refreshed = false;
@@ -373,7 +502,25 @@ impl Session {
                     retries -= 1;
                     continue;
                 }
-                Err(e) => return Err(format!("MCP {method}: {}", transport(e))),
+                Err(e) => {
+                    let retry = match &e {
+                        ureq::Error::Timeout(_) => Some("timeout"),
+                        ureq::Error::Io(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            Some("timeout")
+                        }
+                        ureq::Error::Io(_) | ureq::Error::HostNotFound => Some("connection"),
+                        _ => None,
+                    };
+                    return Err(RpcError {
+                        message: format!("MCP {method}: {}", transport(e)),
+                        retry,
+                    });
+                }
                 Ok(response) => response,
             };
             let status = response.status().as_u16();
@@ -384,10 +531,16 @@ impl Session {
             }
             if status == 404 && self.session_id.is_some() {
                 self.expired = true;
-                return Err("MCP session expired".into());
+                return Err(RpcError::temporary("expired", "MCP session expired"));
             }
             if !response.status().is_success() {
-                return Err(format!("MCP HTTP {status}"));
+                let message = format!("MCP HTTP {status}");
+                if matches!(status, 408 | 500 | 502 | 503 | 504)
+                    && !response.headers().contains_key("retry-after")
+                {
+                    return Err(RpcError::temporary("http", message));
+                }
+                return Err(message.into());
             }
             if self.version.is_none() {
                 if let Some(id) = response.headers().get("mcp-session-id") {
@@ -408,7 +561,7 @@ impl Session {
         params: Value,
         deadline: Instant,
         retries: u8,
-    ) -> Result<Value> {
+    ) -> RpcResult<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
@@ -428,19 +581,24 @@ impl Session {
         let mut reply: Value = if sse {
             read_events(BufReader::new(body.reader()), |msg| {
                 Ok((msg["id"] == id && msg.get("method").is_none()).then_some(msg))
-            })?
+            })
+            .map_err(|e| RpcError::temporary("stream", e))?
         } else {
-            body.read_json().map_err(|_| BAD_REPLY)?
+            body.read_json()
+                .map_err(|_| RpcError::temporary("body", BAD_REPLY))?
         };
         if reply["jsonrpc"] != "2.0" || reply["id"] != id || reply.get("method").is_some() {
             return Err("unexpected MCP response ID or version".into());
         }
         if let Some(error) = reply.get("error") {
             // Error messages can echo private headers, URLs or arguments.
-            return Err(format!(
-                "MCP {method} RPC error {}",
-                error["code"].as_i64().unwrap_or(-1)
-            ));
+            return Err(RpcError {
+                message: format!(
+                    "MCP {method} RPC error {}",
+                    error["code"].as_i64().unwrap_or(-1)
+                ),
+                retry: (error["data"]["retryable"] == true).then_some("rpc"),
+            });
         }
         if !reply["result"].is_object() {
             return Err(BAD_REPLY.into());
@@ -650,7 +808,7 @@ fn output(result: &Value, voice: bool) -> Result<String> {
         parts.push("[]".into());
     }
     let mut raw = parts.join("\n");
-    // The CLI gets the complete, parseable result (already bounded by BODY_LIMIT).
+    // Machine-readable consumers need complete JSON (bounded by BODY_LIMIT).
     if !voice && result["isError"] != true {
         return Ok(raw);
     }

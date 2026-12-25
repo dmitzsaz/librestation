@@ -112,6 +112,35 @@ fn connection_loss_retries_discovery_but_never_replays_a_tool() {
 }
 
 #[test]
+fn local_forecast_parser_receives_all_hours_while_voice_output_is_limited() {
+    use std::time::{Duration, Instant};
+    let (url, join) = serve(5, |i, _, req| match i {
+        0 => reply(&req, init()),
+        1 => (202, "X-Test: accepted".into(), String::new()),
+        2 => reply(
+            &req,
+            json!({"tools":[{"name":"forecast","inputSchema":{"type":"object"}}]}),
+        ),
+        _ => {
+            let rows: Vec<_> = (0..168).map(|h| json!({"time":format!("2026-12-{}T{:02}:00+02:00",24+h/24,h%24),"temperature_2m":12.5,"precipitation_probability":15})).collect();
+            reply(&req, json!({"structuredContent":{"hourly":rows}}))
+        }
+    });
+    let server = Server {
+        url,
+        ..Server::default()
+    };
+    let mut s = Session::connect(&Store::default(), "test", &server).unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    let voice = s.read_only_until("forecast", &json!({}), end).unwrap();
+    assert!(voice.ends_with("[truncated]"));
+    let full = s.call_data_until("forecast", &json!({}), end).unwrap();
+    let result: serde_json::Value = serde_json::from_str(&full).unwrap();
+    assert_eq!(result["hourly"][167]["time"], "2026-12-30T23:00+02:00");
+    join.join().unwrap();
+}
+
+#[test]
 fn read_only_lookup_recovers_once_within_its_deadline() {
     use std::time::{Duration, Instant};
     let (url, join) = serve(8, |i, _, req| {
@@ -340,6 +369,10 @@ fn authorization_code_pkce_and_rotating_refresh_on_401() {
         std::fs::metadata(&store.0).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let mut saved = store.read().unwrap().servers.remove("test").unwrap();
+    assert!(s != saved && s.same_settings(&saved));
+    saved.auth = Auth::OAuth(None);
+    assert!(!s.same_settings(&saved));
     join.join().unwrap();
 }
 
@@ -394,5 +427,206 @@ fn t3_stream_filters_and_resumes_from_heartbeat() {
     .unwrap();
     assert_eq!(received.unwrap().outcome, Outcome::Completed);
     assert_eq!(cursor.as_deref(), Some("done"));
+    join.join().unwrap();
+}
+
+fn read_catalog(req: &Request) -> Reply {
+    reply(
+        req,
+        json!({"tools":[
+            {"name":"lookup","inputSchema":{"type":"object"}},
+            {"name":"submit","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+        ]}),
+    )
+}
+
+#[test]
+fn retry_policy_is_local_and_shared_by_cli_voice_and_data_calls() {
+    use std::time::{Duration, Instant};
+    let (url, join) = serve(15, |i, _, req| {
+        if i >= 3 {
+            let params = &req.json()["params"];
+            assert_eq!(
+                params["name"],
+                if i == 11 || i == 12 {
+                    "submit"
+                } else {
+                    "lookup"
+                }
+            );
+            assert_eq!(
+                params["arguments"]["case"],
+                match i {
+                    3 | 4 => "gateway",
+                    5 | 6 => "body",
+                    7 | 8 => "service",
+                    9 => "miss",
+                    10 => "limited",
+                    11 => "write",
+                    12 => "untrusted",
+                    _ => "always_down",
+                }
+            );
+        }
+        match i {
+            0 => reply(&req, init()),
+            1 => (202, "X-Test: accepted".into(), String::new()),
+            2 => read_catalog(&req),
+            3 | 11 | 13 | 14 => (503, "X-Test: unavailable".into(), String::new()),
+            5 => (200, "Content-Type: application/json".into(), "{".into()),
+            7 | 9 | 12 => reply(
+                &req,
+                json!({"isError":true,"structuredContent":{
+                "error":{"data":{"retryable":i != 9,"reason":"no_results"}}}}),
+            ),
+            10 => (503, "Retry-After: 30".into(), String::new()),
+            _ => reply(&req, json!({"structuredContent":{"ok":true}})),
+        }
+    });
+    let server = Server {
+        url,
+        read_only_tools: ["lookup".into()].into(),
+        ..Server::default()
+    };
+    let mut s = Session::connect(&Store::default(), "directory", &server).unwrap();
+    let ok = json!({"ok":true}).to_string();
+    assert_eq!(s.call("lookup", &json!({"case":"gateway"})).unwrap(), ok);
+    assert_eq!(
+        s.call_tracked("lookup", &json!({"case":"body"})).unwrap().0,
+        ok
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(
+        s.call_data_until("lookup", &json!({"case":"service"}), deadline)
+            .unwrap(),
+        ok
+    );
+    assert!(
+        matches!(s.call_data_until("lookup", &json!({"case":"miss"}), deadline),
+        Err(ls_mcp::DataError::Tool(v)) if v["error"]["data"]["reason"] == "no_results")
+    );
+    assert!(s.call("lookup", &json!({"case":"limited"})).is_err());
+    assert!(s.call_tracked("submit", &json!({"case":"write"})).is_err());
+    assert!(s.call("submit", &json!({"case":"untrusted"})).is_err());
+    assert_eq!(
+        s.call("lookup", &json!({"case":"always_down"}))
+            .unwrap_err(),
+        "MCP HTTP 503"
+    );
+    join.join().unwrap();
+}
+
+#[test]
+fn stalled_read_reserves_time_for_one_replay_but_stalled_write_is_not_replayed() {
+    use std::time::{Duration, Instant};
+    let (url, join) = serve(7, |i, _, req| match i {
+        0 => reply(&req, init()),
+        1 => (202, "X-Test: accepted".into(), String::new()),
+        2 => read_catalog(&req),
+        3 | 5 => {
+            assert_eq!(
+                req.json()["params"]["name"],
+                if i == 3 { "lookup" } else { "submit" }
+            );
+            thread::sleep(Duration::from_millis(330));
+            (0, String::new(), String::new())
+        }
+        _ => {
+            assert_eq!(req.json()["params"]["name"], "lookup");
+            assert_eq!(
+                req.json()["params"]["arguments"]["n"],
+                if i == 4 { 1 } else { 2 }
+            );
+            reply(&req, json!({"structuredContent":{"ok":true}}))
+        }
+    });
+    let server = Server {
+        url,
+        read_only_tools: ["lookup".into()].into(),
+        ..Server::default()
+    };
+    let mut s = Session::connect(&Store::default(), "directory", &server).unwrap();
+    let start = Instant::now();
+    let end = start + Duration::from_millis(500);
+    assert!(s.call_data_until("lookup", &json!({"n":1}), end).is_ok());
+    assert!(start.elapsed() < Duration::from_millis(500));
+    let end = Instant::now() + Duration::from_millis(200);
+    assert!(s.call_tracked_until("submit", &json!({}), end).is_err());
+    assert!(s.call("lookup", &json!({"n":2})).is_ok());
+    join.join().unwrap();
+}
+
+#[test]
+fn expired_session_renegotiates_and_rechecks_the_catalog_before_replay() {
+    for removed in [false, true] {
+        let (url, join) = serve(if removed { 7 } else { 8 }, move |i, _, req| match i {
+            0 => {
+                let mut r = reply(&req, init());
+                r.1.push_str("\r\nMcp-Session-Id: old");
+                r
+            }
+            1 | 5 => (202, "X-Test: accepted".into(), String::new()),
+            2 => read_catalog(&req),
+            3 => {
+                assert!(req.headers.contains("mcp-session-id: old"));
+                (404, "X-Test: expired".into(), String::new())
+            }
+            4 => reply(&req, init()),
+            6 if removed => reply(&req, json!({"tools":[]})),
+            6 => read_catalog(&req),
+            _ => {
+                assert!(!req.headers.contains("mcp-session-id: old"));
+                reply(&req, json!({"structuredContent":{"ok":true}}))
+            }
+        });
+        let server = Server {
+            url,
+            read_only_tools: ["lookup".into()].into(),
+            ..Server::default()
+        };
+        let mut s = Session::connect(&Store::default(), "directory", &server).unwrap();
+        let reply = s.call("lookup", &json!({}));
+        if removed {
+            assert_eq!(reply.unwrap_err(), "unknown or disallowed MCP tool");
+        } else {
+            assert!(reply.is_ok());
+        }
+        join.join().unwrap();
+    }
+}
+
+#[test]
+fn an_idle_client_refreshes_a_rotated_grant_that_expired_too() {
+    let (url, join) = serve(4, |i, _, req| match i {
+        0 => {
+            assert_eq!(req.form("refresh_token"), "rotate1");
+            json_reply(json!({"access_token":"token2","refresh_token":"rotate2",
+                "token_type":"Bearer","expires_in":3600}))
+        }
+        1 => {
+            assert!(req.headers.contains("authorization: bearer token2"));
+            reply(&req, init())
+        }
+        2 => (202, "X-Test: accepted".into(), String::new()),
+        _ => reply(&req, json!({"tools":[]})),
+    });
+    let server = |n: u8| Server {
+        url: format!("{url}/mcp"),
+        auth: serde_json::from_value(json!({"o_auth":{
+            "resource":format!("{url}/mcp"), "client_id":"test-app",
+            "token_endpoint":format!("{url}/token"), "access_token":format!("token{n}"),
+            "refresh_token":format!("rotate{n}"), "expires_at":n}}))
+        .unwrap(),
+        ..Server::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store(dir.path().join("mcp.json"));
+    store
+        .edit(|cfg| {
+            cfg.servers.insert("test".into(), server(1));
+            Ok(())
+        })
+        .unwrap();
+    Session::connect(&store, "test", &server(0)).unwrap();
     join.join().unwrap();
 }
