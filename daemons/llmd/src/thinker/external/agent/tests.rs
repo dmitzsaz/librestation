@@ -1434,3 +1434,103 @@ fn a_closed_question_gives_no_access_after_a_minute_or_on_another_socket() {
         assert_eq!(refused(&rx), ["a"]);
     }
 }
+
+#[test]
+fn a_correction_waits_for_the_agent_and_comes_with_the_conversation() {
+    let (_dir, mut d, updates, commands) = daemon();
+    d.decisions = Some(crate::decisions::Router::scripted(
+        Arc::new(|_, _, _| panic!("unexpected device call")),
+        |_| &[],
+    ));
+    d.input(Input::Activate);
+    d.tick(Instant::now());
+    let (tx, said) = mpsc::channel();
+    d.session = Some(Box::new(Sink(tx)));
+    let say = |d: &mut Daemon, id: &str, text: &str| {
+        d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+        d.session_event(SessionEvent::UserTurn(text.into()), Instant::now(), false);
+        d.delegation(id.into(), text.into());
+    };
+    // The station itself has answered these.
+    d.remember(true, "Включи последний трек Макида".into());
+    d.remember(false, "Включаю Vibratory Levels.".into());
+    say(&mut d, "one", "Мне нужен другой");
+    poll_while(&mut d, |d| d.deciding.is_some());
+    let first = frame(&commands);
+    let text = first["text"].as_str().unwrap();
+    assert!(text.starts_with("Мне нужен другой\n"), "{text}");
+    assert!(text.contains("Пользователь: Включи последний трек Макида\nКолонка: Включаю Vibratory"));
+    assert_eq!(text.matches("Мне нужен другой").count(), 1);
+
+    say(&mut d, "two", "Последняя песня вышла вчера");
+    poll_while(&mut d, |d| d.reading.is_some());
+    d.poll_decisions(Instant::now() + Duration::from_secs(30));
+    assert_eq!((d.deferred.len(), d.assistant.delegations()), (1, 2));
+    assert!(commands.try_recv().is_err() && said.try_recv().is_err());
+
+    let rid = &first["request_id"];
+    send(&updates, json!({"type":"accepted","request_id":rid}));
+    send(
+        &updates,
+        json!({"type":"answer","request_id":rid,"text":"Включил sexyswag."}),
+    );
+    d.poll_thinker(Instant::now());
+    assert_eq!(said.try_recv().unwrap().0, "Включил sexyswag.");
+    poll_while(&mut d, |d| !d.deferred.is_empty() || d.deciding.is_some());
+    let second = frame(&commands);
+    let text = second["text"].as_str().unwrap();
+    assert!(text.starts_with("Последняя песня вышла вчера"), "{text}");
+    // The agent has this already.
+    assert!(!text.contains("Vibratory"), "{text}");
+}
+
+#[test]
+fn the_same_music_asked_for_again_is_not_the_right_one() {
+    let (_dir, mut d, _updates, commands) = daemon();
+    let (tx, rx) = mpsc::channel();
+    d.tx = tx;
+    let (play, played) = mpsc::channel();
+    d.decisions = Some(crate::decisions::Router::scripted(
+        Arc::new(move |_, method, params| {
+            Ok(match method {
+                "media.status" => json!({"players":[],"active":null}),
+                "music.providers" => json!({"default":"tidal","providers":[
+                    {"available":true,"features":["play","search"],"name":"tidal","player":"tidal"}]}),
+                "music.play" => {
+                    play.send(params["ref"].clone()).unwrap();
+                    json!({"now":{"display":"Money"}})
+                }
+                _ => json!({"tracks":{"items":[
+                    {"kind":"track","title":"Money","display":"Money","ref":"tidal:track:5"}]}}),
+            })
+        }),
+        |_| {
+            &[
+                ("source", "sound"),
+                ("sound_op", "named_play"),
+                ("kind_0", "track"),
+                ("first_0", "Money"),
+                ("last_0", "Money"),
+            ]
+        },
+    ));
+    d.input(Input::Activate);
+    d.tick(Instant::now());
+    let say = |d: &mut Daemon, id: &str, text: &str| {
+        d.session_event(SessionEvent::UserSpeaking, Instant::now(), false);
+        d.session_event(SessionEvent::UserTurn(text.into()), Instant::now(), false);
+        d.delegation(id.into(), text.into());
+    };
+    say(&mut d, "one", "Включи Money");
+    assert_eq!(finish(&mut d, &rx, "one"), "Включаю Money.");
+    assert_eq!(played.try_recv().unwrap(), "tidal:track:5");
+
+    let again = "Я просил Money";
+    say(&mut d, "two", again);
+    poll_while(&mut d, |d| d.deciding.is_some());
+    assert!(played.try_recv().is_err());
+    assert!(frame(&commands)["text"]
+        .as_str()
+        .unwrap()
+        .starts_with(again));
+}

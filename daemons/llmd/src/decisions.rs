@@ -333,6 +333,14 @@ impl Command {
         self.key.as_deref()
     }
 
+    /// The one song, album or artist that it starts.
+    pub(super) fn music(&self) -> Option<String> {
+        match &self.action {
+            Action::Playback(plan) if self.intents == [Intent::NamedPlay] => Some(plan.music()),
+            _ => None,
+        }
+    }
+
     /// It only tells a short fact.
     pub(super) fn is_fact(&self) -> bool {
         self.action.outcome() == "live_answer"

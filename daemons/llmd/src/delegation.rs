@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 /// Commands that wait for the running one.
 const QUEUE: usize = 4;
-const QUEUED: Duration = Duration::from_secs(3);
+/// A correction waits for the thinker, which may take a minute.
+const QUEUED: Duration = Duration::from_secs(65);
+/// Who asks for the same music again so soon has got something else.
+const AGAIN: Duration = Duration::from_secs(180);
 
 const DUPLICATE: &str =
     "Duplicate request in the same turn. Wait for or use the original result. Do not retry.";
@@ -241,6 +244,9 @@ impl Daemon {
     }
 
     fn dispatch_thinker(&mut self, id: Option<String>, text: String) {
+        if let Some(id) = id.clone().filter(|_| self.agent_busy()) {
+            return self.defer(id, text);
+        }
         if let Some(backend) = &mut self.external {
             if let Some(reply) = backend.dispatch(self.gen, id, &text, self.cancelled.clone()) {
                 self.external_reply(reply);
@@ -248,6 +254,10 @@ impl Daemon {
         } else {
             self.think_local(id, text, "");
         }
+    }
+
+    fn agent_busy(&self) -> bool {
+        self.external.as_ref().is_some_and(|b| b.busy())
     }
 
     fn run_command(&self, id: String, run: impl FnOnce() -> Answer + Send + 'static) {
@@ -396,6 +406,14 @@ impl Daemon {
         // The voice can ask for the same thing twice in different words.
         if command.key().is_some_and(|key| !self.routing.first(key)) {
             return self.settle_silently(&p.id, DUPLICATE);
+        }
+        if let Some(music) = command.music() {
+            let same = |(last, at): &(String, Instant)| *last == music && at.elapsed() < AGAIN;
+            if self.started.as_ref().is_some_and(same) {
+                self.find_music.insert(p.id.clone());
+                return self.ask_thinker(Some(p.id), p.text, "same_music_again");
+            }
+            self.started = Some((music, Instant::now()));
         }
         if command.is_fact() {
             self.routing.told(&p.id);

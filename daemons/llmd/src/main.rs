@@ -117,6 +117,8 @@ struct Daemon {
     deciding: Option<decisions::Pending>,
     reading: Option<decisions::Pending>,
     deferred: VecDeque<(String, String, Instant)>,
+    /// The music that Decisions started last.
+    started: Option<(String, Instant)>,
     routing: routing_log::Trace,
     voice_request: voice_request::Turn,
     /// Classifies the delegation alone while its transcript is still arriving.
@@ -220,6 +222,7 @@ impl Daemon {
             deciding: None,
             reading: None,
             deferred: VecDeque::new(),
+            started: None,
             routing: Default::default(),
             voice_request: Default::default(),
             early: None,
@@ -668,6 +671,9 @@ impl Daemon {
     fn remember(&mut self, user: bool, text: String) {
         if text.is_empty() {
             return;
+        }
+        if let Some(backend) = &mut self.external {
+            backend.hear(user, &text, Instant::now());
         }
         self.history.push_back(Turn { user, text });
         // One conversation, cleared when it ends. A song quoted at its start

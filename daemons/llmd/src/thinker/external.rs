@@ -30,6 +30,10 @@ pub trait Backend {
     fn connected(&self) -> bool;
     fn voice(&self) -> &'static str;
     fn question_context(&self) -> Option<String>;
+    /// What was said at the speaker. The next request comes with it.
+    fn hear(&mut self, user: bool, text: &str, now: Instant);
+    /// It works on a request and cannot take another one.
+    fn busy(&self) -> bool;
     fn new_turn(&mut self);
     /// Return an immediate decision, or deliver the result via poll.
     fn dispatch(

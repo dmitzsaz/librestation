@@ -1154,6 +1154,10 @@ fn normalize(s: &str) -> String {
 
 impl Plan {
     /// Which service has the music.
+    pub fn music(&self) -> String {
+        self.args.to_string()
+    }
+
     pub fn service(&self) -> Option<&str> {
         service(&self.args)
     }
