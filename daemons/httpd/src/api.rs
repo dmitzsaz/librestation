@@ -145,6 +145,10 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/mcp", get(mcp))
         .route(
+            "/timezones",
+            get(|app: Ctx| rpc(app, "maind", "timezones.list", Value::Null)),
+        )
+        .route(
             "/mcp/{name}",
             put(|name: Path<String>, b: In<Enabled>| {
                 blocking(move || system::mcp_enable(&name.0, b.0.enabled))

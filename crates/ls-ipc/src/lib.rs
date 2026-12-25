@@ -197,6 +197,17 @@ impl Saver {
     }
 }
 
+/// Place names accepted by both station settings and local forecasts.
+pub fn valid_place_name(name: &str) -> bool {
+    (2..=64).contains(&name.chars().count())
+        && name.split(' ').all(|word| {
+            word.starts_with(char::is_alphabetic)
+                && word
+                    .chars()
+                    .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+        })
+}
+
 /// Update only fields approved by the owning service. Keep unknown fields and secrets.
 pub fn save_settings(path: Option<&std::path::Path>, fields: &[(&str, Value)]) -> RpcResult {
     let Some(path) = path else {

@@ -112,9 +112,8 @@ struct Maind {
     volume_restore_at: Option<Instant>,
     anim: screen_anim::ScreenAnim,
     geo: Option<geo::GeoInfo>,
-    /// POSIX rule in effect and where it came from (`config`, `cache`, `geo`, `none`).
-    tz: Option<String>,
-    tz_source: &'static str,
+    /// Origin of the latest provider result, even while a manual zone is active.
+    geo_source: &'static str,
     /// Level last shown on screen (where the volume animation starts from).
     shown_level: u8,
     screen_lut: [u8; 256],
@@ -133,10 +132,6 @@ struct SavedVolume {
     muted: bool,
 }
 
-extern "C" {
-    fn tzset();
-}
-
 /// `out = 255 · (in / 255)^gamma`, keeping 0 → 0, 255 → 255, and any lit pixel lit.
 fn gamma_lut(gamma: f32) -> [u8; 256] {
     let g = if gamma > 0.0 { gamma } else { 1.0 };
@@ -150,40 +145,9 @@ fn gamma_lut(gamma: f32) -> [u8; 256] {
     })
 }
 
-/// IANA name → POSIX rule via the built-in table; anything else is taken as a POSIX rule.
-fn posix_tz(zone: &str) -> Option<String> {
-    match tzdb::posix(zone) {
-        Some(p) => Some(p.to_string()),
-        None if zone.contains('/') => None, // unknown IANA name
-        None => Some(zone.to_string()),
-    }
-}
-
-/// Sets `TZ` for `localtime_r`. Called on the main thread only, while no other thread is
-/// inside libc environment readers (the geo thread is idle when its result arrives).
-fn apply_tz(rule: &str) {
-    std::env::set_var("TZ", rule);
-    // SAFETY: tzset only re-reads TZ into libc's internal state.
-    unsafe { tzset() };
-}
-
-/// Local wall-clock (hour, minute, second).
-fn local_hms(offset_min: Option<i32>) -> (u32, u32, u32) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    if let Some(off) = offset_min {
-        let t = (now + off as i64 * 60).rem_euclid(86400);
-        return ((t / 3600) as u32, (t / 60 % 60) as u32, (t % 60) as u32);
-    }
-    // SAFETY: localtime_r fills the caller's struct; time_t from a valid value.
-    unsafe {
-        let t: libc::time_t = now as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        (tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32)
-    }
+// Hand-written configs can also contain a POSIX rule. The API accepts IANA names only.
+fn posix_tz(zone: &str) -> Option<&str> {
+    tzdb::posix(zone).or_else(|| jiff::tz::TimeZone::posix(zone).ok().map(|_| zone))
 }
 
 impl Maind {
@@ -602,7 +566,16 @@ impl Maind {
                 Ok(json!({ "deleted": deleted }))
             }
             "alarm.dismiss" => Ok(json!({ "dismissed": self.dismiss_alarms() })),
-            "geo.get" => Ok(json!({ "geo": self.geo, "tz": self.tz, "tz_source": self.tz_source })),
+            "timezones.list" => Ok(json!(tzdb::names().collect::<Vec<_>>())),
+            "geo.get" => {
+                let (zone, source) = self.timezone();
+                Ok(json!({
+                    "geo": self.geo, "city_override": self.cfg.geo.city,
+                    "home_timezone": zone, "tz_source": source,
+                    "tz": zone.and_then(posix_tz),
+                    "utc_offset_minutes": self.cfg.display.utc_offset_minutes,
+                }))
+            }
             "voice.status" => match &self.voice_status {
                 Some(s) => Ok(json!(*s.lock().unwrap())),
                 None => Ok(json!({ "running": false, "error": "voice disabled in config" })),
@@ -670,7 +643,7 @@ impl Maind {
     }
 
     fn render(&mut self, now: Instant) {
-        let (h, m, s) = local_hms(self.cfg.display.utc_offset_minutes);
+        let (h, m, s) = self.alarms.local_hms();
         let colon = !self.cfg.display.blink_colon || s % 2 == 0;
         if let Some(f) = self.anim.frame(now) {
             // Re-armed every tick; lapses right after the animation ends.
@@ -758,7 +731,7 @@ impl Maind {
     }
 
     fn local_minute(&self) -> u32 {
-        let (h, m, _) = local_hms(self.cfg.display.utc_offset_minutes);
+        let (h, m, _) = self.alarms.local_hms();
         h * 60 + m
     }
 
@@ -979,20 +952,21 @@ impl Maind {
             .poll(now, "timer state", || timers.save(path));
     }
 
-    fn set_tz(&mut self, zone: &str, source: &'static str) {
-        match posix_tz(zone) {
-            Some(rule) if self.tz.as_deref() != Some(rule.as_str()) => {
-                apply_tz(&rule);
-                log::info!("time zone {zone} → TZ={rule} ({source})");
-                if self.cfg.display.utc_offset_minutes.is_none() {
-                    self.alarms.set_zone(alarm::zone(None, Some(&rule)));
-                    self.alarm_changed(Timestamp::now());
-                }
-                self.tz = Some(rule);
-                self.tz_source = source;
-            }
-            Some(_) => self.tz_source = source,
-            None => log::warn!("unknown time zone {zone}"),
+    fn timezone(&self) -> (Option<&str>, &'static str) {
+        if let Some(zone) = self.cfg.display.tz.as_deref() {
+            (Some(zone), "config")
+        } else if let Some(zone) = self.geo.as_ref().and_then(|g| g.timezone.as_deref()) {
+            (Some(zone), self.geo_source)
+        } else {
+            (None, "none")
+        }
+    }
+
+    fn update_timezone(&mut self) {
+        let rule = self.timezone().0.and_then(posix_tz);
+        let zone = alarm::zone(self.cfg.display.utc_offset_minutes, rule);
+        if self.alarms.set_zone(zone) {
+            self.alarm_changed(Timestamp::now());
         }
     }
 
@@ -1004,13 +978,10 @@ impl Maind {
                 log::warn!("geo cache {path}: {e}");
             }
         }
-        if self.cfg.display.tz.is_none() {
-            if let Some(z) = g.timezone.clone() {
-                self.set_tz(&z, "geo");
-            }
-        }
-        self.emit("geo.changed", json!(g));
         self.geo = Some(g);
+        self.geo_source = "geo";
+        self.update_timezone();
+        self.emit("geo.changed", json!(self.geo));
     }
 
     fn update_brightness(&mut self, now: Instant) {
@@ -1296,8 +1267,7 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
         timers_saver: Default::default(),
         volume_restore_at: None,
         geo: None,
-        tz: None,
-        tz_source: "none",
+        geo_source: "cache",
         anim: screen_anim::ScreenAnim::new(
             screen_anim::Clips::load(cfg.display.animations_dir.as_deref()),
             Duration::from_millis(cfg.volume.overlay_ms),
@@ -1317,22 +1287,16 @@ fn run(cfg: Config, config_path: Option<PathBuf>) -> Result<(), String> {
     };
     d.set_mic_muted(now, mic_muted);
     d.restore_volume(now);
-    // Time zone: manual, else the cached GeoIP result, then live lookups.
-    if let Some(z) = d.cfg.display.tz.clone() {
-        d.set_tz(&z, "config");
-    } else if let Some(g) = d
+    // A clock override must not discard the cached city on an offline
+    // restart. Store raw provider data independently of both overrides.
+    d.geo = d
         .cfg
         .geo
         .cache_file
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<geo::GeoInfo>(&s).ok())
-    {
-        if let Some(z) = g.timezone.clone() {
-            d.set_tz(&z, "cache");
-        }
-        d.geo = Some(g);
-    }
+        .and_then(|s| serde_json::from_str::<geo::GeoInfo>(&s).ok());
+    d.update_timezone();
     d.update_timers(Instant::now());
     d.update_alarms(Instant::now());
     if d.cfg.geo.enabled {

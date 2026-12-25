@@ -157,9 +157,19 @@ impl Alarms {
         }
     }
 
-    pub fn set_zone(&mut self, zone: TimeZone) {
+    pub fn set_zone(&mut self, zone: TimeZone) -> bool {
+        if self.zone == zone {
+            return false;
+        }
         self.zone = zone;
         self.last_checked = None;
+        true
+    }
+
+    /// The display, DND schedule and alarms share the same wall clock.
+    pub fn local_hms(&self) -> (u32, u32, u32) {
+        let t = self.zone.to_datetime(Timestamp::now()).time();
+        (t.hour() as u32, t.minute() as u32, t.second() as u32)
     }
 
     pub fn snapshot(&self, now: Timestamp) -> Value {

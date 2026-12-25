@@ -152,6 +152,46 @@ def check_music(api, ipc):
         assert "result" in json.loads(controller.readline())
 
 
+def check_location(http, api, config, cache):
+    zones = api("timezones")
+    assert "Asia/Nicosia" in zones and "Europe/Moscow" in zones and "UTC" in zones
+    before = config.read_bytes()
+    for bad in ({"city": "Москва", "timezone": "Nowhere/City"}, {"city": "a\nb"},
+                {"city": "Berlin 123"}, {"city": "A" * 65}, {"timezone": "UTC+9"}):
+        try:
+            api("settings", bad, "PATCH")
+        except HTTPError as e:
+            assert e.code == 400
+        else:
+            raise AssertionError(f"accepted invalid location {bad}")
+    assert config.read_bytes() == before
+
+    with connect(f"ws://{http}/api/v1/events", proxy=None, open_timeout=3) as events:
+        initial = json.loads(events.recv(timeout=3))["state"]["geo"]
+        assert initial["geo"]["city"] == "Berlin"
+
+        def change(**fields):
+            settings = api("settings", fields, "PATCH")["settings"]
+            deadline = time.monotonic() + 3
+            while True:
+                event = json.loads(events.recv(timeout=deadline - time.monotonic()))
+                if event["key"] == "geo":
+                    return settings, event["value"]
+
+        settings, geo = change(city="  Никосия ", timezone="Asia/Nicosia")
+        assert geo["city_override"] == settings["city"] == "Никосия"
+        assert geo["home_timezone"] == settings["timezone"] == "Asia/Nicosia"
+        assert geo["tz_source"] == "config" and geo["geo"] == initial["geo"]
+        saved = json.loads(config.read_text())
+        assert saved["geo"]["city"] == "Никосия" and saved["display"]["tz"] == "Asia/Nicosia"
+        settings, geo = change(timezone="")
+        assert settings["timezone"] == "" and geo["home_timezone"] == "Europe/Berlin"
+        assert geo["city_override"] == "Никосия"
+        settings, geo = change(city="")
+        assert settings["city"] == "" and geo == initial
+        assert json.loads(cache.read_text()) == initial["geo"]
+
+
 def check(stack, root):
     env = {"HOME": str(root), "LS_RUN_DIR": str(root), "PATH": os.environ["PATH"]}
 
@@ -169,7 +209,10 @@ def check(stack, root):
 
     check_voice(stack, root, start, ipc)
     # A preference saved on Orion survives a boot without the firmware.
-    start("ls-maind", {"voice": {"enabled": True, "wake_word": "alisa"}})
+    cache = root / "geo.json"
+    cache.write_text(json.dumps({"provider": "test", "city": "Berlin", "timezone": "Europe/Berlin",
+                                 "region": None, "country": "DE", "lat": 52.5, "lon": 13.4, "updated": 1}))
+    start("ls-maind", {"voice": {"enabled": True, "wake_word": "alisa"}, "geo": {"cache_file": str(cache)}})
     # Start with a disconnected HA client to exercise a change after the HTTP snapshot.
     ha_path = root / "hassd.json"
     subprocess.run([BIN / "hassd", "pair", "--config", ha_path], env=env,
@@ -213,6 +256,7 @@ def check(stack, root):
     api("settings", {"wake_word": "custom"}, "PATCH")
     assert json.loads(config.read_text())["voice"]["wake_word"] == "custom"
 
+    check_location(http, api, config, cache)
     check_home_assistant(http, api, ha)
     check_music(api, ipc)
 

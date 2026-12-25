@@ -1,6 +1,6 @@
 //! Live station settings. Keep the current detector until its replacement
 //! has loaded and the new selection has been saved successfully.
-use crate::{config, dnd, spotter, Maind, Msg};
+use crate::{config, dnd, spotter, tzdb, Maind, Msg};
 use ls_ipc::voice::WakeWord;
 use ls_ipc::{params, Request, RpcError, RpcResult};
 use serde::Deserialize;
@@ -11,6 +11,8 @@ use std::time::Instant;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
+    city: Option<String>,
+    timezone: Option<String>,
     time_format: Option<config::TimeFormat>,
     dnd_schedule: Option<Vec<config::DndWindow>>,
     wake_word: Option<WakeWord>,
@@ -39,10 +41,24 @@ impl Maind {
         client: u64,
         req: &Request,
     ) -> Result<Option<Value>, RpcError> {
-        if req.params.get("wake_word").is_some_and(|v| !v.is_string()) {
-            return Err(RpcError::bad_params("wake_word must be a string"));
+        for key in ["wake_word", "city", "timezone"] {
+            if req.params.get(key).is_some_and(|v| !v.is_string()) {
+                return Err(RpcError::bad_params(format!("{key} must be a string")));
+            }
         }
-        let patch: Patch = params(&req.params)?;
+        let mut patch: Patch = params(&req.params)?;
+        if let Some(city) = &mut patch.city {
+            let trimmed = city.trim_matches(' ');
+            if !city.is_empty() && !ls_ipc::valid_place_name(trimmed) {
+                return Err(RpcError::bad_params("invalid city"));
+            }
+            *city = trimmed.to_owned();
+        }
+        if let Some(zone) = &patch.timezone {
+            if !zone.is_empty() && !tzdb::names().any(|name| name == zone) {
+                return Err(RpcError::bad_params("unknown time zone"));
+            }
+        }
         if patch.wake_word.is_some() && self.pending_settings.is_some() {
             return Err(RpcError::refused("wake word change in progress"));
         }
@@ -80,16 +96,15 @@ impl Maind {
     }
 
     pub(super) fn settings(&self) -> Value {
-        json!({"time_format":self.cfg.display.time_format,"dnd_schedule":self.cfg.dnd.schedule,
+        json!({"city":self.cfg.geo.city.as_deref().unwrap_or_default(),
+            "timezone":self.cfg.display.tz.as_deref().unwrap_or_default(),
+            "time_format":self.cfg.display.time_format,"dnd_schedule":self.cfg.dnd.schedule,
             "wake_word":self.active_word(),"wake_word_options":spotter::options(&self.cfg.voice)})
     }
 
     fn set_settings(&mut self, patch: Patch, worker: Option<spotter::Worker>) -> RpcResult {
         let format = patch.time_format.unwrap_or(self.cfg.display.time_format);
-        let schedule = patch
-            .dnd_schedule
-            .as_ref()
-            .unwrap_or(&self.cfg.dnd.schedule);
+        let schedule = patch.dnd_schedule.filter(|s| *s != self.cfg.dnd.schedule);
         let valid = |time: &str| {
             time.len() == 5
                 && time.as_bytes()[2] == b':'
@@ -99,21 +114,37 @@ impl Maind {
                     .all(|(i, b)| i == 2 || b.is_ascii_digit())
                 && dnd::parse_hhmm(time).is_some()
         };
-        if patch.dnd_schedule.is_some()
-            && (schedule.len() > 8
+        if schedule.as_ref().is_some_and(|schedule| {
+            schedule.len() > 8
                 || schedule
                     .iter()
-                    .any(|w| !valid(&w.from) || !valid(&w.to) || w.from == w.to))
-        {
+                    .any(|w| !valid(&w.from) || !valid(&w.to) || w.from == w.to)
+        }) {
             return Err(RpcError::bad_params("invalid DND schedule"));
         }
         let word = patch.wake_word.unwrap_or(self.cfg.voice.wake_word);
         let changed = word != self.cfg.voice.wake_word;
+        // An omitted field keeps its current value. An empty string restores GeoIP.
+        let manual = |s: String| (!s.is_empty()).then_some(s);
+        let city = patch.city.map(manual).filter(|v| v != &self.cfg.geo.city);
+        let timezone = patch
+            .timezone
+            .map(manual)
+            .filter(|v| self.cfg.display.utc_offset_minutes.is_some() || v != &self.cfg.display.tz);
         let mut fields = Vec::new();
+        if let Some(v) = &city {
+            fields.push(("geo.city", json!(v)));
+        }
+        if let Some(v) = &timezone {
+            fields.push(("display.tz", json!(v)));
+            if self.cfg.display.utc_offset_minutes.is_some() {
+                fields.push(("display.utc_offset_minutes", Value::Null));
+            }
+        }
         if format != self.cfg.display.time_format {
             fields.push(("display.time_format", json!(format)));
         }
-        if *schedule != self.cfg.dnd.schedule {
+        if let Some(schedule) = &schedule {
             fields.push(("dnd.schedule", json!(schedule)));
         }
         if changed {
@@ -122,6 +153,17 @@ impl Maind {
         if !fields.is_empty() {
             ls_ipc::save_settings(self.config_path.as_deref(), &fields)?;
         }
+        if city.is_some() || timezone.is_some() {
+            if let Some(v) = city {
+                self.cfg.geo.city = v;
+            }
+            if let Some(v) = timezone {
+                self.cfg.display.tz = v;
+                self.cfg.display.utc_offset_minutes = None;
+                self.update_timezone();
+            }
+            self.emit("geo.changed", json!(self.geo));
+        }
         if changed || worker.is_some() {
             self.cfg.voice.wake_word = word;
             if let Some(hub) = &self.voice_hub {
@@ -129,10 +171,10 @@ impl Maind {
             }
         }
         self.cfg.display.time_format = format;
-        if *schedule != self.cfg.dnd.schedule {
+        if let Some(schedule) = schedule {
             let old = self.dnd.on();
-            self.dnd = dnd::Dnd::new(schedule);
-            self.cfg.dnd.schedule = schedule.clone();
+            self.dnd = dnd::Dnd::new(&schedule);
+            self.cfg.dnd.schedule = schedule;
             self.dnd.update(self.local_minute());
             self.last_dnd = None;
             self.dnd_changed(

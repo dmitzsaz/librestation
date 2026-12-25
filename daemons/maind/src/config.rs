@@ -100,6 +100,8 @@ pub enum TimeFormat {
 #[serde(default)]
 pub struct GeoCfg {
     pub enabled: bool,
+    /// Optional city override for forecasts. GeoIP continues to refresh.
+    pub city: Option<String>,
     /// Tried in order: `ipinfo`, `ip-api`, `ipwho`.
     pub providers: Vec<String>,
     pub refresh_minutes: u64,
@@ -111,6 +113,7 @@ impl Default for GeoCfg {
     fn default() -> Self {
         GeoCfg {
             enabled: false,
+            city: None,
             providers: vec!["ipinfo".into(), "ip-api".into(), "ipwho".into()],
             refresh_minutes: 360,
             cache_file: None,

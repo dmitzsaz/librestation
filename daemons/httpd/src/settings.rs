@@ -4,7 +4,16 @@ use ls_ipc::{RpcError, RpcResult};
 use serde_json::{json, Map, Value};
 
 const OWNERS: &[(&str, &[&str])] = &[
-    ("maind", &["time_format", "dnd_schedule", "wake_word"]),
+    (
+        "maind",
+        &[
+            "city",
+            "timezone",
+            "time_format",
+            "dnd_schedule",
+            "wake_word",
+        ],
+    ),
     (
         "llmd",
         &[

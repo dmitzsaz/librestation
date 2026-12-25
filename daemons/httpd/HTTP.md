@@ -42,6 +42,7 @@ daemon's code; HTTP 400 bad parameters, 409 refused, 502 music provider, 503 the
 | `/usb` | GET PUT | `{"host": bool}`, for the next boot |
 | `/mcp`, `/mcp/<name>` | GET, PUT | `{"enabled": bool}` |
 | `/settings` | GET PATCH | see below |
+| `/timezones` | GET | Array of IANA names and `UTC` supported by the station |
 
 `/events` sends `{"type":"state","state":{…}}`, then `{"type":"patch","key":"volume","value":{…}}`.
 The part of a daemon that is away is `null`.
@@ -72,6 +73,21 @@ apply in `maind` without closing the voice stream. Voice and language changes
 apply to the next conversation. The AirPlay adapter can restart its receiver
 independently. The `airplay` part of `/state` distinguishes enabled, ready and
 the most recent startup error. Updates spanning multiple owners are sequential.
+
+### City and time zone
+
+`PATCH /api/v1/settings` accepts either or both fields, for example
+`{"city":"Никосия","timezone":"Asia/Nicosia"}`. The city is used for local
+forecasts. Use 2–64 characters, with letters, single spaces, hyphens and
+apostrophes. The time zone controls the clock, alarms and DND schedule. Choose
+it from `GET /api/v1/timezones`. Each setting takes effect immediately.
+
+An omitted field stays unchanged. An empty string restores automatic detection
+for that field. `GET /api/v1/settings` returns the stored overrides, with
+`""` for automatic mode. The `geo` part of `/state` and `/events` includes the
+provider result in `geo`, the optional `city_override` and the selected
+`home_timezone`. On stations with a legacy fixed `utc_offset_minutes`, that
+offset takes precedence until the next explicit `timezone` update.
 
 ### Wake word
 
