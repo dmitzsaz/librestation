@@ -36,7 +36,7 @@ impl Daemon {
             let backend = self.thinker.as_ref().map(|_| "codex");
             json!({"backend":backend, "active_backend":backend, "fallback":false})
         };
-        status["decisions"] = json!(self.decisions.is_some());
+        status["decisions"] = json!(self.decisions.as_ref().map(|_| self.cfg.decisions.service));
         status
     }
 

@@ -16,12 +16,14 @@ mod natural;
 mod open;
 mod query;
 mod schedule;
+mod service;
 mod target;
 
 use crate::thinker::DeviceCall;
 use action::Action;
 use api::{Client, Intent, Selection};
 pub(super) use natural::Earlier;
+pub(super) use service::Config;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use target::Target;
@@ -37,8 +39,6 @@ pub(super) const BUSY: &str = "busy_action";
 const DISCOVERY: Duration = Duration::from_millis(850);
 /// For one call of the model.
 const CLASSIFY: Duration = Duration::from_millis(3000);
-/// 95 of 100 answers arrive sooner. Later than this, send a duplicate.
-const HEDGE: Duration = Duration::from_millis(500);
 const ATTEMPTS: usize = 3;
 /// For the whole request.
 const BUDGET: Duration = Duration::from_millis(4500);
@@ -84,12 +84,15 @@ pub(super) struct Router {
 impl Router {
     pub(super) fn new(
         agent: ureq::Agent,
-        path: &str,
+        cfg: &Config,
         device: DeviceCall,
     ) -> Result<Self, &'static str> {
+        let path = cfg
+            .key_file()
+            .ok_or("no key file for the Decisions service")?;
         let key =
             std::fs::read_to_string(path).map_err(|_| "cannot read Decisions API key file")?;
-        let client = Client::new(agent, key)?;
+        let client = Client::new(agent, cfg.service, key)?;
         Ok(Self {
             device,
             classify: Arc::new(move |text, ask| client.classify(text, ask)),
@@ -460,14 +463,10 @@ pub(super) fn check(cfg: &crate::Config, agent: ureq::Agent) -> Result<(), Strin
         let result = client.call(method, params, timeout);
         result.map_err(|e| e.to_string())
     });
-    let path = cfg
-        .decisions_key_file
-        .as_deref()
-        .ok_or("missing decisions_key_file")?;
     let geo = device("maind", "geo.get", serde_json::Value::Null).unwrap_or_default();
     let place = crate::Place::from_geo(&geo);
     crate::station::set_home_zone(&geo);
-    let router = Router::new(agent, path, device)?;
+    let router = Router::new(agent, &cfg.decisions, device)?;
     for line in std::io::stdin().lock().lines() {
         // Tabs separate the turns of one conversation.
         let mut previous = None;

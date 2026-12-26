@@ -101,9 +101,13 @@ pub(super) fn run() -> Result<(), String> {
     d.wake = wake;
     d.thinker = thinker;
     if let Some(t) = &d.thinker {
-        if let Some(path) = &d.cfg.decisions_key_file {
-            match crate::decisions::Router::new(t.agent.clone(), path, t.device.clone()) {
-                Ok(router) => d.decisions = Some(router),
+        let cfg = &d.cfg.decisions;
+        if cfg.key_file().is_some() {
+            match crate::decisions::Router::new(t.agent.clone(), cfg, t.device.clone()) {
+                Ok(router) => {
+                    log::info!("decisions: service={:?}", cfg.service);
+                    d.decisions = Some(router);
+                }
                 Err(e) => log::warn!("decisions disabled: {e}"),
             }
         }

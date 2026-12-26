@@ -1,5 +1,10 @@
 //! The model only selects labels. All tool names, targets and arguments are local.
-use super::{natural::Earlier, open, Ask, Target};
+use super::{
+    natural::Earlier,
+    open,
+    service::{self, Service},
+    Ask, Target,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -92,9 +97,6 @@ pub(super) enum Selection {
     Named(Option<usize>),
 }
 
-const ENDPOINT: &str = "https://api.openai.com/v1/decisions";
-const MODEL: &str = "gpt-6-luna";
-
 fn transport(e: ureq::Error) -> &'static str {
     match e {
         ureq::Error::Timeout(_) => "network_timeout",
@@ -116,6 +118,7 @@ fn transport(e: ureq::Error) -> &'static str {
 /// side effects, so a late duplicate is simply dropped.
 fn hedge<T: Send + 'static>(
     limit: Duration,
+    usual: Duration,
     post: impl Fn(Duration) -> Result<T, &'static str> + Send + Sync + 'static,
 ) -> Result<T, &'static str> {
     use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -134,11 +137,7 @@ fn hedge<T: Send + 'static>(
             });
         }
         let more = sent < super::ATTEMPTS;
-        let wait = if more {
-            left().min(super::HEDGE)
-        } else {
-            left()
-        };
+        let wait = if more { left().min(usual) } else { left() };
         let reason = match rx.recv_timeout(wait) {
             Ok((winner, Ok(answer))) => {
                 if sent > 1 {
@@ -181,21 +180,28 @@ fn hedge<T: Send + 'static>(
 pub(super) struct Client {
     agent: ureq::Agent,
     key: String,
+    service: &'static dyn Service,
     #[cfg(test)]
     endpoint: String,
 }
 
 impl Client {
-    pub(super) fn new(agent: ureq::Agent, key: String) -> Result<Self, &'static str> {
+    pub(super) fn new(
+        agent: ureq::Agent,
+        service: service::Name,
+        key: String,
+    ) -> Result<Self, &'static str> {
         let key = key.trim();
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("invalid API key file");
         }
+        let service = service.service();
         Ok(Self {
             agent,
             key: key.to_owned(),
+            service,
             #[cfg(test)]
-            endpoint: ENDPOINT.to_owned(),
+            endpoint: service.endpoint().to_owned(),
         })
     }
 
@@ -235,12 +241,13 @@ impl Client {
         #[cfg(test)]
         let endpoint = self.endpoint.clone();
         #[cfg(not(test))]
-        let endpoint = ENDPOINT;
-        let (agent, mut body) = (self.agent.clone(), body.clone());
-        body["model"] = json!(MODEL);
-        let auth = format!("Bearer {}", self.key);
+        let endpoint = self.service.endpoint();
+        let asked = body["questions"].as_array().ok_or("invalid_answer")?;
+        let (agent, service) = (self.agent.clone(), self.service);
+        let usual = service.usual();
+        let (body, (header, key)) = (service.request(body), service.auth(&self.key));
         // The entire response, including the body, must arrive on time.
-        let bytes = hedge(left.min(super::CLASSIFY), move |budget| {
+        let bytes = hedge(left.min(super::CLASSIFY), usual, move |budget| {
             let start = Instant::now();
             let mut response = agent
                 .post(&*endpoint)
@@ -248,16 +255,13 @@ impl Client {
                 .timeout_global(Some(budget))
                 .max_redirects(0)
                 .build()
-                .header("Authorization", &auth)
+                .header(header, &key)
                 .send_json(&body)
                 .map_err(transport)?;
             // Tells a slow service from a slow network.
             let waited = start.elapsed();
-            if waited > super::HEDGE {
-                let server = response.headers().get("openai-processing-ms");
-                let server = server
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u32>().ok());
+            if waited > usual {
+                let server = service.took(response.headers());
                 log::info!(
                     "decisions: slow_answer ms={} server_ms={server:?}",
                     waited.as_millis()
@@ -270,14 +274,14 @@ impl Client {
             response
                 .body_mut()
                 .with_config()
-                .limit(32 * 1024)
+                .limit(256 * 1024)
                 .read_to_vec()
                 .map_err(|err| match err {
                     ureq::Error::Timeout(_) | ureq::Error::Io(_) => transport(err),
                     _ => "invalid_answer",
                 })
         })?;
-        serde_json::from_slice(&bytes).map_err(|_| "invalid_answer")
+        self.service.decision(asked, &bytes)
     }
 }
 
@@ -296,7 +300,7 @@ mod tests {
         let ask = Ask::Named("lamp", vec!["Bed".into(), "Desk".into()]);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let agent = ureq::Agent::config_builder().proxy(None).build().into();
-        let mut client = Client::new(agent, "mock".into()).unwrap();
+        let mut client = Client::new(agent, service::Name::OpenAi, "mock".into()).unwrap();
         client.endpoint = format!("http://{}/decisions", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             // Return headers but hold the body of the first response open.
@@ -342,14 +346,12 @@ mod tests {
             }
             drop(stalled);
         });
+        let usual = client.service.usual();
         let start = Instant::now();
         let result = client.classify(text, &ask).unwrap();
         let elapsed = start.elapsed();
         assert_eq!(result, Selection::Named(Some(1)));
-        assert!(
-            elapsed >= super::super::HEDGE && elapsed < super::super::HEDGE * 2,
-            "{elapsed:?}"
-        );
+        assert!(elapsed >= usual && elapsed < usual * 2, "{elapsed:?}");
         server.join().unwrap();
     }
 }
@@ -360,13 +362,14 @@ fn duplicates_overlap_and_only_transport_failures_ask_again() {
         atomic::{AtomicUsize, Ordering::SeqCst},
         Arc,
     };
+    const USUAL: Duration = Duration::from_millis(500);
     // Each step is the delay and the outcome of that attempt.
     type Step = (u64, Result<u8, &'static str>);
     let run = |steps: &'static [Step]| {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let start = Instant::now();
-        let result = hedge(super::CLASSIFY, move |budget| {
+        let result = hedge(super::CLASSIFY, USUAL, move |budget| {
             assert!(budget <= super::CLASSIFY);
             let (delay, result) = steps[count.fetch_add(1, SeqCst)];
             std::thread::sleep(Duration::from_millis(delay).min(budget));
@@ -378,7 +381,7 @@ fn duplicates_overlap_and_only_transport_failures_ask_again() {
     for reason in ["network_error", "network_timeout"] {
         let (result, calls, took) = run([[(0, Err(reason)), (0, Ok(2))]].concat().leak());
         assert_eq!((result, calls), (Ok(2), 2));
-        assert!(took < super::HEDGE);
+        assert!(took < USUAL);
     }
     for reason in ["invalid_answer", "api_rejected", "other"] {
         let (result, calls, _) = run([[(0, Err(reason)), (0, Ok(2))]].concat().leak());
@@ -391,7 +394,7 @@ fn duplicates_overlap_and_only_transport_failures_ask_again() {
     // Two stalls in a row, then everything stalls until the deadline.
     let (result, calls, took) = run(&[(3000, Ok(1)), (3000, Ok(2)), (0, Ok(3))]);
     assert_eq!((result, calls), (Ok(3), 3));
-    assert!(took < super::HEDGE * 3);
+    assert!(took < USUAL * 3);
     let stuck = (4000, Err("network_timeout"));
     let (result, calls, took) = run([stuck; 3].to_vec().leak());
     assert_eq!((result, calls), (Err("network_timeout"), 3));

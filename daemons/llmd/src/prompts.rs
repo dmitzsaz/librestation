@@ -47,7 +47,7 @@ pub(super) fn instructions(cfg: &Config) -> String {
          - For other speaker actions and current events, delegate: \
          delegation is how you ask your client, which can act and look things up. {delegation}\n\
          - Never mention delegation, the client, channels or context messages.",
-        delegation = if cfg.decisions_key_file.is_some() { "Delegate before speaking and wait for the result. Give the result in your own words." } else { "Say a very short ‘one moment’ (in the user's language) and delegate, then say the result as your own words." },
+        delegation = if cfg.decisions.key_file().is_some() { "Delegate before speaking and wait for the result. Give the result in your own words." } else { "Say a very short ‘one moment’ (in the user's language) and delegate, then say the result as your own words." },
         lang = cfg.language,
         style = if cfg.reply.enabled && cfg.reply.whisper {
             "- Speak clearly at normal volume, including short confirmations and replies to quiet or distant speech. Only whisper for a turn when the speaker explicitly signals a detected whisper or the user requests it. Resume normal speech on the next turn. Never describe the change.\n"

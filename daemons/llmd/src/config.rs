@@ -1,4 +1,4 @@
-use crate::{auth, gptlive, reply};
+use crate::{auth, decisions, gptlive, reply};
 use ls_hal::{HwMode, OutputPolicy};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -59,8 +59,8 @@ pub(super) struct Config {
     /// Refresh the sign-in when it nears expiry. Turn off only when `auth_file` is shared with
     /// the Codex CLI (`~/.codex/auth.json`): refresh tokens rotate, one holder signs the other out.
     pub(super) auth_refresh: bool,
-    /// Opt in to Decisions with a separate, private OpenAI API key file.
-    pub(super) decisions_key_file: Option<String>,
+    /// Opt in to Decisions with a separate, private file for the API key of the service.
+    pub(super) decisions: decisions::Config,
     /// Append the dialogue (transcripts, delegations, routes, results) to this private file.
     /// Unset: nothing is stored.
     pub(super) dialogue_log: Option<String>,
@@ -147,7 +147,7 @@ impl Default for Config {
             proxy: None,
             auth_file: None,
             auth_refresh: true,
-            decisions_key_file: None,
+            decisions: decisions::Config::default(),
             dialogue_log: None,
             think_model: "gpt-6.1-terra".into(),
             think_effort: "low".into(),
